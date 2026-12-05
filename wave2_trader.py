@@ -3,6 +3,7 @@ from __future__ import annotations
 import html
 import json
 import os
+import random
 import shutil
 import sqlite3
 import threading
@@ -30,6 +31,11 @@ VM_THRESHOLD_PCT = 85.0
 DAILY_LOSS_LIMIT = -35.0
 COOLDOWN_SECONDS = 2 * 3600.0
 MAX_ROUNDTRIP_LOSS = 0.18
+CLOSE_RETRY_BASE_SEC = 5.0
+CLOSE_RETRY_MAX_BACKOFF_SEC = 30.0
+CLOSE_TRANSIENT_MAX_SEC = 300.0
+CLOSE_NOROUTE_CONFIRM_ATTEMPTS = 2
+CLOSE_NOROUTE_MAX_SEC = 120.0
 ROME_TZ = ZoneInfo("Europe/Rome")
 
 from wallets_config import WALLETS
@@ -38,6 +44,8 @@ from wallets_config import WALLETS
 
 
 _PENDING_CLOSES: list[dict] = []
+_CLOSE_RETRY_STATE: dict[tuple[str, int], dict] = {}
+_DEX_STATUS_CACHE: dict[str, tuple[float, tuple[str, float, float]]] = {}
 _W_ICONS = {"W1": "🤖", "W2": "🧪", "W3": "⚖️", "W4": "🎯", "W5": "⚡", "W6": "🔥"}
 _SEP = "──────────"
 
@@ -521,6 +529,8 @@ def maybe_sl_w6(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> Non
     ).fetchall()
     for row in rows:
         pos_id, token, sym, sz, entry_px, rem_raw, realized_eur = row
+        if (w_cfg["key"], pos_id) in _CLOSE_RETRY_STATE:
+            continue
         cur_px = px_map.get(token)
         if not cur_px or not entry_px or entry_px <= 0:
             continue
@@ -538,6 +548,86 @@ def tier_size_w3(liq: float, vol5: float = 0.0) -> float:
     return 10.0
 
 
+def _fetch_dex_token_status(token: str, now_ts: float | None = None) -> tuple[str, float, float]:
+    """Interroga DexScreener per distinguere pool viva ('ok'), assente ('empty') o errore ('err')."""
+    now_v = now_ts if now_ts is not None else time.time()
+    cached = _DEX_STATUS_CACHE.get(token)
+    if cached:
+        c_ts, c_res = cached
+        ttl = 2.0 if c_res[0] == "err" else 3.0
+        if (now_v - c_ts) <= ttl:
+            return c_res
+    if len(_DEX_STATUS_CACHE) > 200:
+        _DEX_STATUS_CACHE.clear()
+
+    url = f"https://api.dexscreener.com/latest/dex/tokens/{token}"
+    req = urllib.request.Request(url, headers={"User-Agent": "wave2-trader/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=6) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        best_liq = -1.0
+        best_px = 0.0
+        found = False
+        for p in data.get("pairs") or []:
+            if p.get("chainId") not in (None, "solana"):
+                continue
+            addr = (p.get("baseToken") or {}).get("address")
+            if addr != token:
+                continue
+            found = True
+            px = float(p.get("priceUsd") or 0.0)
+            liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+            if liq > best_liq:
+                best_liq = liq
+                best_px = px
+        res = ("ok", best_px, max(0.0, best_liq)) if found else ("empty", 0.0, 0.0)
+    except Exception:
+        res = ("err", 0.0, 0.0)
+
+    _DEX_STATUS_CACHE[token] = (now_v, res)
+    return res
+
+
+def _commit_position_close(
+    wcfg: dict,
+    conn: sqlite3.Connection,
+    pos_id: int,
+    token: str,
+    sym: str,
+    size_eur: float,
+    realized_eur: float,
+    final_eur: float,
+    exit_px: float,
+    now_ts: float,
+    exit_reason: str,
+) -> bool:
+    wk = wcfg["key"]
+    total_out = float(realized_eur or 0.0) + final_eur
+    pnl_eur = total_out - size_eur
+    pnl_pct = (pnl_eur / size_eur) * 100.0 if size_eur > 0 else 0.0
+
+    cur = conn.execute(
+        "UPDATE positions SET status='CLOSED', exit_ts=?, exit_px=?, rem_token_raw=0, "
+        "out_eur=?, pnl_eur=?, pnl_pct=?, exit_reason=? WHERE id=? AND status='OPEN'",
+        (now_ts, exit_px, total_out, pnl_eur, pnl_pct, exit_reason, pos_id),
+    )
+    if cur.rowcount != 1:
+        conn.rollback()
+        _CLOSE_RETRY_STATE.pop((wk, pos_id), None)
+        log(f"{wk} CLOSE_SKIP #{pos_id} {sym} non piu OPEN")
+        return False
+
+    set_cash(conn, get_cash(conn) + final_eur)
+    _CLOSE_RETRY_STATE.pop((wk, pos_id), None)
+    log(f"{wk} CLOSE #{pos_id} {sym} ({exit_reason}) pnl={pnl_eur:+.2f}e ({pnl_pct:+.1f}%)")
+
+    _PENDING_CLOSES.append({
+        "wk": wk, "id": pos_id, "token": token, "sym": sym,
+        "sz": size_eur, "out": total_out, "pnl_eur": pnl_eur, "pnl_pct": pnl_pct, "reason": exit_reason,
+    })
+    return True
+
+
 def close_full_position(
     wcfg: dict,
     conn: sqlite3.Connection,
@@ -545,37 +635,112 @@ def close_full_position(
     row: tuple,
     now_ts: float,
     reason: str,
-) -> None:
+) -> bool:
     pos_id, token, sym, size_eur, entry_px, rem_raw, realized_eur = row
-    out_usdc_raw = 0
-    impact = 0.0
-    q = pt.jupiter_quote(token, pt.USDC_MINT, int(rem_raw), use_cache=False) if rem_raw > 0 else None
-    if q:
-        out_usdc_raw = int(q.get("outAmount", 0))
+    wk = wcfg["key"]
+    rkey = (wk, pos_id)
+    rstate = _CLOSE_RETRY_STATE.get(rkey)
+    if rstate and now_ts < rstate["next_retry_ts"]:
+        return False
+
+    base_reason = rstate["reason"] if rstate else reason
+    rem_int = int(rem_raw or 0)
+    if rem_int <= 0:
+        return _commit_position_close(
+            wcfg, conn, pos_id, token, sym, size_eur,
+            realized_eur, 0.0, 0.0, now_ts, base_reason,
+        )
+
+    q, err_kind, err_detail = pt.jupiter_quote_ex(
+        token, pt.USDC_MINT, rem_int, use_cache=False
+    )
+    if q and int(q.get("outAmount", 0)) > 0:
+        out_usdc_raw = int(q["outAmount"])
         impact = _parse_impact(q)
         schedule_latency_check(
-            lat_conn, wcfg["key"], pos_id, token, "SELL", size_eur,
-            token, pt.USDC_MINT, int(rem_raw), out_usdc_raw, impact,
+            lat_conn, wk, pos_id, token, "SELL", size_eur,
+            token, pt.USDC_MINT, rem_int, out_usdc_raw, impact,
         )
-    final_eur = (out_usdc_raw / 1e6) / EUR_USD if out_usdc_raw > 0 else 0.0
-    exit_px = ((out_usdc_raw / 1e6) / (rem_raw / 1e6)) if (out_usdc_raw > 0 and rem_raw > 0) else 0.0
-    total_out = float(realized_eur or 0.0) + final_eur
-    pnl_eur = total_out - size_eur
-    pnl_pct = (pnl_eur / size_eur) * 100.0 if size_eur > 0 else 0.0
+        final_eur = (out_usdc_raw / 1e6) / EUR_USD
+        exit_px = (out_usdc_raw / 1e6) / (rem_int / 1e6)
+        return _commit_position_close(
+            wcfg, conn, pos_id, token, sym, size_eur,
+            realized_eur, final_eur, exit_px, now_ts, base_reason,
+        )
 
-    conn.execute(
-        "UPDATE positions SET status='CLOSED', exit_ts=?, exit_px=?, rem_token_raw=0, "
-        "out_eur=?, pnl_eur=?, pnl_pct=?, exit_reason=? WHERE id=?",
-        (now_ts, exit_px, total_out, pnl_eur, pnl_pct, reason, pos_id),
+    if rstate is None:
+        rstate = {
+            "first_fail_ts": now_ts,
+            "attempts": 0,
+            "next_retry_ts": 0.0,
+            "reason": base_reason,
+            "alerted": False,
+        }
+        _CLOSE_RETRY_STATE[rkey] = rstate
+    rstate["attempts"] += 1
+    elapsed_fail = now_ts - rstate["first_fail_ts"]
+
+    if err_kind == "no_route" or elapsed_fail >= CLOSE_TRANSIENT_MAX_SEC:
+        dex_st, dex_px, dex_liq = _fetch_dex_token_status(token, now_ts)
+        is_dead_pool = (
+            dex_st == "empty"
+            or (
+                dex_st == "ok"
+                and (
+                    dex_liq < 500.0
+                    or dex_px <= 0.0
+                    or (err_kind == "no_route" and entry_px > 0 and dex_px <= entry_px * 0.05)
+                )
+            )
+        )
+        if err_kind == "no_route" and is_dead_pool and rstate["attempts"] >= CLOSE_NOROUTE_CONFIRM_ATTEMPTS:
+            return _commit_position_close(
+                wcfg, conn, pos_id, token, sym, size_eur,
+                realized_eur, 0.0, 0.0, now_ts, f"{base_reason}_RUG",
+            )
+        if err_kind == "transient" and elapsed_fail >= CLOSE_TRANSIENT_MAX_SEC:
+            if dex_st == "ok" and dex_px > 0.0 and dex_liq >= 500.0:
+                final_eur = max(0.0, ((rem_int / 1e6) * dex_px / EUR_USD) * (1.0 - pt.FALLBACK_FRICTION))
+                return _commit_position_close(
+                    wcfg, conn, pos_id, token, sym, size_eur,
+                    realized_eur, final_eur, dex_px, now_ts, f"{base_reason}_DEXFB",
+                )
+            if is_dead_pool:
+                return _commit_position_close(
+                    wcfg, conn, pos_id, token, sym, size_eur,
+                    realized_eur, 0.0, 0.0, now_ts, f"{base_reason}_RUG",
+                )
+        if err_kind == "no_route" and dex_st == "ok" and not is_dead_pool and elapsed_fail >= CLOSE_NOROUTE_MAX_SEC:
+            final_eur = max(0.0, ((rem_int / 1e6) * dex_px / EUR_USD) * (1.0 - pt.FALLBACK_FRICTION))
+            return _commit_position_close(
+                wcfg, conn, pos_id, token, sym, size_eur,
+                realized_eur, final_eur, dex_px, now_ts, f"{base_reason}_DEXFB",
+            )
+
+    backoff = min(
+        CLOSE_RETRY_MAX_BACKOFF_SEC,
+        CLOSE_RETRY_BASE_SEC * (2 ** min(rstate["attempts"] - 1, 3)),
     )
-    conn.commit()
-    set_cash(conn, get_cash(conn) + final_eur)
-    log(f"{wcfg['key']} CLOSE #{pos_id} {sym} ({reason}) pnl={pnl_eur:+.2f}e ({pnl_pct:+.1f}%)")
-
-    _PENDING_CLOSES.append({
-        "wk": wcfg["key"], "id": pos_id, "token": token, "sym": sym,
-        "sz": size_eur, "out": total_out, "pnl_eur": pnl_eur, "pnl_pct": pnl_pct, "reason": reason,
-    })
+    delay = backoff + random.uniform(0.5, 2.0)
+    rstate["next_retry_ts"] = now_ts + delay
+    log(
+        f"{wk} CLOSE_DEFER #{pos_id} {sym} ({base_reason}) "
+        f"err={err_kind}({err_detail}) att={rstate['attempts']} retry={delay:.1f}s"
+    )
+    if not rstate["alerted"] and elapsed_fail >= 60.0:
+        rstate["alerted"] = True
+        try:
+            from tg_alerts import send_alert
+            send_alert(
+                f"wave2_close_defer_{token[:8]}",
+                f"⚠️ <b>CHIUSURA RINVIATA ({html.escape(wk)})</b>\n"
+                f"Token: <b>{html.escape(str(sym or token[:8]))}</b> #{pos_id}\n"
+                f"Motivo: <code>{html.escape(err_kind)}</code> ({int(elapsed_fail)}s, att={rstate['attempts']})",
+                cooldown_sec=900,
+            )
+        except Exception:
+            pass
+    return False
 
 
 def maybe_scale_w2(
@@ -584,11 +749,14 @@ def maybe_scale_w2(
     lat_conn: sqlite3.Connection,
     dex_prices: dict[str, float],
 ) -> None:
+    now_s = time.time()
     rows = conn.execute(
-        "SELECT id, token, symbol, size_eur, entry_px, token_amount_raw, rem_token_raw, realized_eur, t1_done, t2_done "
+        "SELECT id, token, symbol, size_eur, entry_px, token_amount_raw, rem_token_raw, realized_eur, t1_done, t2_done, exit_due_ts "
         "FROM positions WHERE status='OPEN'"
     ).fetchall()
-    for pos_id, token, sym, size_eur, entry_px, init_raw, rem_raw, realized_eur, t1, t2 in rows:
+    for pos_id, token, sym, size_eur, entry_px, init_raw, rem_raw, realized_eur, t1, t2, exit_due_ts in rows:
+        if exit_due_ts <= now_s or (wcfg["key"], pos_id) in _CLOSE_RETRY_STATE:
+            continue
         cur_px = dex_prices.get(token, 0.0)
         if cur_px <= 0 or entry_px <= 0 or rem_raw <= 0:
             continue
@@ -759,16 +927,35 @@ def main() -> None:
     while True:
         now_ts = time.time()
         try:
-            # 1. Chiudi posizioni scadute (25m) su tutti i wallet
+            # 1. Chiudi posizioni scadute o con chiusura pendente su tutti i wallet
             for w in WALLETS:
-                c = conns[w["key"]]
-                due = c.execute(
-                    "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
-                    "FROM positions WHERE status='OPEN' AND exit_due_ts <= ?",
-                    (now_ts,),
-                ).fetchall()
+                wk = w["key"]
+                c = conns[wk]
+                pending_ids = [pid for (pwk, pid) in _CLOSE_RETRY_STATE if pwk == wk]
+                if pending_ids:
+                    ph = ",".join("?" for _ in pending_ids)
+                    due = c.execute(
+                        "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
+                        f"FROM positions WHERE status='OPEN' AND (exit_due_ts <= ? OR id IN ({ph}))",
+                        (now_ts, *pending_ids),
+                    ).fetchall()
+                    due_ids = {r[0] for r in due}
+                    for pid in pending_ids:
+                        if pid not in due_ids:
+                            _CLOSE_RETRY_STATE.pop((wk, pid), None)
+                else:
+                    due = c.execute(
+                        "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
+                        "FROM positions WHERE status='OPEN' AND exit_due_ts <= ?",
+                        (now_ts,),
+                    ).fetchall()
+                def_reason = "TIME_15M" if wk in ("W5", "W6") else "TIME_25M"
                 for row in due:
-                    close_full_position(w, c, lat_conn, row, now_ts, "TIME_15M" if w["key"] in ("W5", "W6") else "TIME_25M")
+                    pos_id = row[0]
+                    rstate = _CLOSE_RETRY_STATE.get((wk, pos_id))
+                    if rstate and now_ts < rstate["next_retry_ts"]:
+                        continue
+                    close_full_position(w, c, lat_conn, row, now_ts, def_reason)
 
             # 2. Scaling out live su W2 ogni 10s
             if now_ts - last_dex_ts >= DEX_PRICE_INTERVAL:
