@@ -251,6 +251,7 @@ def jupiter_quote_ex(
     use_cache: bool = True,
     ttl: float = JUP_CACHE_TTL_DEFAULT,
 ) -> tuple[dict | None, str, str]:
+    import random
     import urllib.error
 
     if amount_raw <= 0:
@@ -261,6 +262,8 @@ def jupiter_quote_ex(
     cconn = _jup_cache_conn()
     last_kind = "transient"
     last_detail = "unknown"
+    saw_no_route = False
+    no_route_detail = ""
 
     try:
         if use_cache and cconn is not None:
@@ -319,6 +322,8 @@ def jupiter_quote_ex(
                                 except Exception:
                                     pass
                             return data, "", ""
+                        saw_no_route = True
+                        no_route_detail = "outAmount=0"
                         last_kind = "no_route"
                         last_detail = "outAmount=0"
                     break
@@ -333,33 +338,43 @@ def jupiter_quote_ex(
                         last_kind = "transient"
                         last_detail = f"HTTP 429 {body}"
                         if attempt == 0:
-                            time.sleep(0.5)
+                            time.sleep(0.5 + random.uniform(0.05, 0.35))
                             continue
                     elif e.code == 400:
                         _jup_log_metric(cconn, "err_other", time.time())
                         low = body.lower()
-                        if any(k in low for k in ("route", "liquidity", "tradable", "could not find", "no_routes", "token")):
+                        if any(k in low for k in ("route", "liquidity", "tradable", "could not find", "no_routes")):
+                            saw_no_route = True
+                            no_route_detail = f"HTTP 400 {body}"
                             last_kind = "no_route"
                         else:
-                            last_kind = "no_route"
+                            last_kind = "transient"
                         last_detail = f"HTTP 400 {body}"
+                        break
+                    elif e.code in (408, 425, 500, 502, 503, 504):
+                        _jup_log_metric(cconn, "err_other", time.time())
+                        last_kind = "transient"
+                        last_detail = f"HTTP {e.code} {body}"
+                        if attempt == 0:
+                            time.sleep(0.5 + random.uniform(0.05, 0.35))
+                            continue
                         break
                     else:
                         _jup_log_metric(cconn, "err_other", time.time())
                         last_kind = "transient"
                         last_detail = f"HTTP {e.code} {body}"
-                        if attempt == 0 and e.code in (408, 425, 500, 502, 503, 504):
-                            time.sleep(0.4)
-                            continue
                         break
                 except Exception as exc:
                     _jup_log_metric(cconn, "err_other", time.time())
                     last_kind = "transient"
                     last_detail = str(exc)[:200]
                     if attempt == 0:
-                        time.sleep(0.4)
+                        time.sleep(0.5 + random.uniform(0.05, 0.35))
                         continue
                     break
+
+        if saw_no_route:
+            return None, "no_route", no_route_detail
         return None, last_kind, last_detail
     finally:
         if cconn is not None:
@@ -376,93 +391,11 @@ def jupiter_quote(
     use_cache: bool = True,
     ttl: float = JUP_CACHE_TTL_DEFAULT,
 ) -> dict | None:
-    import urllib.error
+    data, _, _ = jupiter_quote_ex(
+        input_mint, output_mint, amount_raw, use_cache=use_cache, ttl=ttl
+    )
+    return data
 
-    if amount_raw <= 0:
-        return None
-
-    now_ts = time.time()
-    cache_key = f"{input_mint}:{output_mint}:{amount_raw}"
-    cconn = _jup_cache_conn()
-
-    try:
-        if use_cache and cconn is not None:
-            # 1. Exact match
-            row = cconn.execute(
-                "SELECT payload, ts FROM quote_cache WHERE k = ?", (cache_key,)
-            ).fetchone()
-            if row and (now_ts - float(row[1])) <= ttl:
-                _jup_log_metric(cconn, "hit", now_ts)
-                return json.loads(row[0])
-
-            # 2. Monitoraggio token -> USDC: riusa quote recente entro 0.5x-2.0x scalando outAmount
-            if output_mint == USDC_MINT:
-                srow = cconn.execute(
-                    "SELECT amount_raw, payload, ts FROM quote_cache "
-                    "WHERE input_mint = ? AND output_mint = ? AND ts >= ? "
-                    "ORDER BY ts DESC LIMIT 1",
-                    (input_mint, output_mint, now_ts - ttl),
-                ).fetchone()
-                if srow and srow[0] and srow[0] > 0:
-                    ratio = amount_raw / float(srow[0])
-                    if 0.5 <= ratio <= 2.0:
-                        data = json.loads(srow[1])
-                        orig_out = int(data.get("outAmount", 0))
-                        if orig_out > 0:
-                            data["outAmount"] = str(max(1, int(round(orig_out * ratio))))
-                            data["_cached_scaled"] = True
-                            _jup_log_metric(cconn, "hit_scaled", now_ts)
-                            return data
-
-        _jup_log_metric(cconn, "miss" if use_cache else "bypass", now_ts)
-
-        params = urllib.parse.urlencode({
-            "inputMint": input_mint,
-            "outputMint": output_mint,
-            "amount": str(amount_raw),
-            "slippageBps": "300",
-        })
-        for base in JUP_ENDPOINTS:
-            url = f"{base}?{params}"
-            hdrs = {"User-Agent": "n1t-paper-trader/1.0"}
-            if JUP_API_KEY and "api.jup.ag" in base and "lite-api" not in base:
-                hdrs["x-api-key"] = JUP_API_KEY
-            req = urllib.request.Request(url, headers=hdrs)
-            for attempt in range(2):
-                try:
-                    with urllib.request.urlopen(req, timeout=5) as resp:
-                        data = json.loads(resp.read().decode("utf-8"))
-                        if data.get("outAmount") and int(data["outAmount"]) > 0:
-                            if cconn is not None:
-                                try:
-                                    cconn.execute(
-                                        "INSERT OR REPLACE INTO quote_cache(k, input_mint, output_mint, amount_raw, payload, ts) "
-                                        "VALUES(?, ?, ?, ?, ?, ?)",
-                                        (cache_key, input_mint, output_mint, int(amount_raw), json.dumps(data), time.time()),
-                                    )
-                                    cconn.commit()
-                                except Exception:
-                                    pass
-                            return data
-                    break
-                except urllib.error.HTTPError as e:
-                    if e.code == 429:
-                        _jup_log_metric(cconn, "err_429", time.time())
-                        print(f"[JUP 429] Rate limit su {base} (tentativo {attempt + 1}/2), backoff 1.2s", flush=True)
-                        time.sleep(1.2)
-                        continue
-                    _jup_log_metric(cconn, "err_other", time.time())
-                    break
-                except Exception:
-                    _jup_log_metric(cconn, "err_other", time.time())
-                    break
-        return None
-    finally:
-        if cconn is not None:
-            try:
-                cconn.close()
-            except Exception:
-                pass
 
 
 def parse_ts(val) -> float:
