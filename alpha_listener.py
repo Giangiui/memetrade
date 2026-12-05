@@ -1,0 +1,417 @@
+import asyncio
+import html
+import json
+import os
+import re
+import sqlite3
+import sys
+import time
+import urllib.parse
+import urllib.request
+from telethon import TelegramClient, events
+from telethon.sessions import StringSession
+
+BASE_DIR = "/home/azureuser/memecoin_bot"
+if BASE_DIR not in sys.path:
+    sys.path.insert(0, BASE_DIR)
+import paper_trader as pt
+
+NL = chr(10)
+ENV_PATH = os.path.join(BASE_DIR, "alpha.env")
+DB_PATH = os.path.join(BASE_DIR, "alpha_calls.db")
+USDC_MINT = "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v"
+TRADE_SIZE_USDC = 21.6  # ~20 EUR
+LATENCY_DELAY_SEC = 3.0
+DEDUP_WINDOW_SEC = 6 * 3600
+
+# Soglie alert salita: +100% (2x), +200% (3x), +400% (5x), +900% (10x)
+ALERT_MILESTONES = [2.0, 3.0, 5.0, 10.0]
+
+TOP_CALLERS = {
+    154371793: "sabosabo12",
+    636608960: "cappell0",
+    549338525: "cris777722",
+    165490894: "redmario90",
+    2047244644: "manudanco",
+}
+
+JUP_URLS = [
+    "https://lite-api.jup.ag/swap/v1/quote",
+    "https://quote-api.jup.ag/v6/quote",
+]
+
+MINT_RE = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{32,44}\b")
+
+
+def log(msg: str):
+    ts = time.strftime("%Y-%m-%d %H:%M:%S")
+    print(f"[{ts}] {msg}", flush=True)
+
+
+async def notify_tg(msg: str):
+    try:
+        await asyncio.to_thread(pt.send_telegram, msg)
+    except Exception as exc:
+        log(f"ERR notify_tg: {exc}")
+
+
+def load_env(path: str) -> dict:
+    env = {}
+    with open(path, "r", encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            k, v = line.split("=", 1)
+            env[k.strip()] = v.strip()
+    return env
+
+
+def init_db() -> sqlite3.Connection:
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS calls (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            call_ts REAL NOT NULL,
+            chat_id INTEGER NOT NULL,
+            msg_id INTEGER NOT NULL,
+            sender_id INTEGER,
+            sender_username TEXT,
+            is_top_caller INTEGER DEFAULT 0,
+            mint TEXT NOT NULL,
+            symbol TEXT,
+            dex TEXT,
+            entry_jup_ok INTEGER DEFAULT 0,
+            entry_tok_raw INTEGER DEFAULT 0,
+            entry_price_impact REAL,
+            entry_px_dex REAL,
+            entry_liq REAL,
+            entry_mc REAL,
+            entry_vol5 REAL,
+            rc_score REAL,
+            rc_risks TEXT,
+            m5_mult REAL,
+            m15_mult REAL,
+            m30_mult REAL,
+            m60_mult REAL,
+            h2_mult REAL,
+            h4_mult REAL,
+            h12_mult REAL,
+            h24_mult REAL,
+            peak_mult REAL DEFAULT 1.0,
+            peak_min REAL DEFAULT 0.0,
+            last_mult REAL DEFAULT 1.0,
+            last_check_ts REAL DEFAULT 0,
+            alerted_mult REAL DEFAULT 1.0,
+            status TEXT DEFAULT 'TRACKING'
+        )
+    """)
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(calls)").fetchall()}
+    for col, col_def in [
+        ("h2_mult", "REAL"),
+        ("h4_mult", "REAL"),
+        ("h12_mult", "REAL"),
+        ("h24_mult", "REAL"),
+        ("last_check_ts", "REAL DEFAULT 0"),
+        ("alerted_mult", "REAL DEFAULT 1.0"),
+    ]:
+        if col not in existing:
+            conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {col_def};")
+    conn.execute(
+        "UPDATE calls SET status='TRACKING' WHERE status='DONE' AND call_ts > ?",
+        (time.time() - 24 * 3600,),
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_mint_ts ON calls(mint, call_ts);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);")
+    conn.commit()
+    return conn
+
+
+def http_get_json(url: str, timeout: int = 8):
+    req = urllib.request.Request(url, headers={"User-Agent": "alpha-listener/1.2"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        return None
+
+
+def jupiter_quote(in_mint: str, out_mint: str, amount_raw: int):
+    return pt.jupiter_quote(in_mint, out_mint, amount_raw)
+
+
+def fetch_dexscreener(mint: str) -> dict:
+    data = http_get_json(f"https://api.dexscreener.com/latest/dex/tokens/{mint}", timeout=8)
+    pairs = (data or {}).get("pairs") or []
+    sol_pairs = [p for p in pairs if p.get("chainId") == "solana"]
+    if not sol_pairs:
+        return {}
+    best = max(sol_pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
+    return {
+        "symbol": (best.get("baseToken") or {}).get("symbol") or "",
+        "dex": best.get("dexId") or "",
+        "px": float(best.get("priceUsd") or 0),
+        "liq": float((best.get("liquidity") or {}).get("usd") or 0),
+        "mc": float(best.get("marketCap") or best.get("fdv") or 0),
+        "vol5": float((best.get("volume") or {}).get("m5") or 0),
+    }
+
+
+def fetch_rugcheck(mint: str) -> tuple:
+    data = http_get_json(f"https://api.rugcheck.xyz/v1/tokens/{mint}/report/summary", timeout=8)
+    if not data:
+        return None, ""
+    score = data.get("score_normalised")
+    if score is None:
+        score = data.get("score")
+    risks = "; ".join(r.get("name", "") for r in (data.get("risks") or []) if r.get("name"))
+    return (float(score) if score is not None else None), risks[:300]
+
+
+def extract_mints(text: str) -> list:
+    if not text:
+        return []
+    found = []
+    for cand in MINT_RE.findall(text):
+        if cand.isalpha() and (cand.islower() or cand.isupper()):
+            continue
+        if cand not in found:
+            found.append(cand)
+    return found
+
+
+def is_recent_mint(conn: sqlite3.Connection, mint: str, now_ts: float) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM calls WHERE mint=? AND call_ts > ? LIMIT 1",
+        (mint, now_ts - DEDUP_WINDOW_SEC),
+    ).fetchone()
+    return row is not None
+
+
+def fmt_k(v: float) -> str:
+    if not v:
+        return "$0"
+    if v >= 1_000_000:
+        return f"${v / 1_000_000:.2f}M"
+    if v >= 1_000:
+        return f"${v / 1_000:.1f}k"
+    return f"${v:.0f}"
+
+
+def fmt_elapsed(age_min: float) -> str:
+    if age_min < 60:
+        return f"{age_min:.0f}m"
+    return f"{int(age_min // 60)}h{int(age_min % 60):02d}m"
+
+
+async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float):
+    if is_recent_mint(conn, mint, call_ts):
+        return
+
+    await asyncio.sleep(LATENCY_DELAY_SEC)
+
+    usdc_in_raw = int(round(TRADE_SIZE_USDC * 1_000_000))
+    jup_q, dex, rc = await asyncio.gather(
+        asyncio.to_thread(jupiter_quote, USDC_MINT, mint, usdc_in_raw),
+        asyncio.to_thread(fetch_dexscreener, mint),
+        asyncio.to_thread(fetch_rugcheck, mint),
+    )
+
+    if not jup_q and not dex:
+        return
+
+    jup_ok = 1 if jup_q else 0
+    tok_raw = int(jup_q["outAmount"]) if jup_q else 0
+    price_impact = float(jup_q.get("priceImpactPct") or 0) * 100.0 if jup_q else None
+    rc_score, rc_risks = rc
+    is_top = 1 if sender_id in TOP_CALLERS else 0
+    label_user = TOP_CALLERS.get(sender_id) or sender_user or str(sender_id)
+    sym = dex.get("symbol") or mint[:8]
+    dex_name = dex.get("dex") or "bonding"
+
+    conn.execute("""
+        INSERT INTO calls (
+            call_ts, chat_id, msg_id, sender_id, sender_username, is_top_caller,
+            mint, symbol, dex, entry_jup_ok, entry_tok_raw, entry_price_impact,
+            entry_px_dex, entry_liq, entry_mc, entry_vol5, rc_score, rc_risks,
+            last_check_ts, alerted_mult
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0)
+    """, (
+        call_ts, chat_id, msg_id, sender_id, label_user, is_top,
+        mint, dex.get("symbol", ""), dex.get("dex", ""), jup_ok, tok_raw, price_impact,
+        dex.get("px", 0.0), dex.get("liq", 0.0), dex.get("mc", 0.0), dex.get("vol5", 0.0),
+        rc_score, rc_risks, time.time(),
+    ))
+    conn.commit()
+
+    tag = "TOP" if is_top else "USR"
+    log(f"CALL [{tag}] {label_user} | {sym} ({dex_name}) | JUP={jup_ok} | Liq=${dex.get('liq',0):.0f} | MC=${dex.get('mc',0):.0f}")
+
+    # Alert Telegram immediato alla nuova call
+    hdr = "👑 <b>ALPHA TOP CALL</b>" if is_top else "📡 <b>ALPHA CALL</b>"
+    jup_str = f"✅ JUP (imp {price_impact:.1f}%)" if (jup_ok and price_impact is not None) else ("✅ JUP" if jup_ok else "⚠️ No JUP")
+    rc_str = f"{rc_score:.0f}" if rc_score is not None else "N/D"
+    lines = [
+        f"{hdr} — <b>{html.escape(sym)}</b>",
+        f"👤 Caller: <b>{html.escape(label_user)}</b> | DEX: {html.escape(dex_name)}",
+        f"🔑 Mint: <code>{mint}</code>",
+        f"💧 Liq: <b>{fmt_k(dex.get('liq', 0))}</b> | MC: <b>{fmt_k(dex.get('mc', 0))}</b> | Vol5: {fmt_k(dex.get('vol5', 0))}",
+        f"🛡️ RC: <b>{rc_str}</b> | {jup_str}",
+    ]
+    if rc_risks:
+        lines.append(f"⚠️ {html.escape(rc_risks[:140])}")
+    if is_top:
+        await notify_tg(NL.join(lines))
+
+
+async def tracker_loop(conn: sqlite3.Connection):
+    usdc_in = TRADE_SIZE_USDC
+    while True:
+        try:
+            now_ts = time.time()
+            rows = conn.execute(
+                "SELECT id, call_ts, sender_username, is_top_caller, mint, symbol, "
+                "entry_jup_ok, entry_tok_raw, entry_px_dex, entry_mc, "
+                "m5_mult, m15_mult, m30_mult, m60_mult, h2_mult, h4_mult, h12_mult, h24_mult, "
+                "peak_mult, peak_min, last_check_ts, COALESCE(alerted_mult, 1.0) "
+                "FROM calls WHERE status='TRACKING'"
+            ).fetchall()
+
+            for r in rows:
+                (
+                    cid, call_ts, usr, is_top, mint, sym,
+                    jup_ok, tok_raw, entry_px, entry_mc,
+                    m5, m15, m30, m60, h2, h4, h12, h24,
+                    peak_m, peak_min, last_chk, alerted_m,
+                ) = r
+                age_min = (now_ts - call_ts) / 60.0
+
+                if age_min < 65.0:
+                    min_gap = 55.0
+                elif age_min < 365.0:
+                    min_gap = 290.0
+                else:
+                    min_gap = 890.0
+
+                if (now_ts - (last_chk or 0.0)) < min_gap:
+                    continue
+
+                mult = None
+                if jup_ok and tok_raw > 0:
+                    q = await asyncio.to_thread(jupiter_quote, mint, USDC_MINT, int(tok_raw))
+                    if q:
+                        usdc_out = int(q["outAmount"]) / 1_000_000.0
+                        mult = usdc_out / usdc_in
+
+                if mult is None and entry_px and entry_px > 0:
+                    dex = await asyncio.to_thread(fetch_dexscreener, mint)
+                    if dex and dex.get("px", 0) > 0:
+                        mult = dex["px"] / entry_px
+                    elif dex and dex.get("liq", 0) < 500:
+                        mult = 0.0
+
+                if mult is not None:
+                    if mult > (peak_m or 0.0):
+                        peak_m = mult
+                        peak_min = round(age_min, 1)
+                    if age_min >= 5.0 and m5 is None:
+                        m5 = round(mult, 4)
+                    if age_min >= 15.0 and m15 is None:
+                        m15 = round(mult, 4)
+                    if age_min >= 30.0 and m30 is None:
+                        m30 = round(mult, 4)
+                    if age_min >= 60.0 and m60 is None:
+                        m60 = round(mult, 4)
+                    if age_min >= 120.0 and h2 is None:
+                        h2 = round(mult, 4)
+                    if age_min >= 240.0 and h4 is None:
+                        h4 = round(mult, 4)
+                    if age_min >= 720.0 and h12 is None:
+                        h12 = round(mult, 4)
+                    if age_min >= 1440.0 and h24 is None:
+                        h24 = round(mult, 4)
+
+                    # Controllo milestone di salita (2x, 3x, 5x, 10x)
+                    crossed = [m for m in ALERT_MILESTONES if mult >= m and m > (alerted_m or 1.0)]
+                    new_alerted = max(crossed) if crossed else (alerted_m or 1.0)
+
+                    status = "DONE" if age_min >= 1445.0 else "TRACKING"
+                    conn.execute("""
+                        UPDATE calls
+                        SET m5_mult=?, m15_mult=?, m30_mult=?, m60_mult=?,
+                            h2_mult=?, h4_mult=?, h12_mult=?, h24_mult=?,
+                            peak_mult=?, peak_min=?, last_mult=?, last_check_ts=?,
+                            alerted_mult=?, status=?
+                        WHERE id=?
+                    """, (
+                        m5, m15, m30, m60, h2, h4, h12, h24,
+                        round(peak_m, 4), peak_min, round(mult, 4), now_ts,
+                        new_alerted, status, cid,
+                    ))
+                    conn.commit()
+
+                    if crossed:
+                        pct = (mult - 1.0) * 100.0
+                        star = "👑" if is_top else "👤"
+                        label_sym = html.escape(sym or mint[:8])
+                        est_mc = fmt_k((entry_mc or 0) * mult) if entry_mc else "n/d"
+                        alert_msg = NL.join([
+                            f"🚀 <b>ALPHA PUMP {new_alerted:.0f}x!</b> — <b>{label_sym}</b>",
+                            f"📈 Ora: <b>+{pct:.0f}% ({mult:.2f}x)</b> in {fmt_elapsed(age_min)} | MC ~{est_mc}",
+                            f"{star} Caller: <b>{html.escape(usr or '?')}</b>",
+                            f"🔑 Mint: <code>{mint}</code>",
+                        ])
+                        await notify_tg(alert_msg)
+                        log(f"ALERT {new_alerted:.0f}x | {sym or mint[:8]} ({mult:.2f}x in {age_min:.1f}m)")
+                else:
+                    status = "DONE" if age_min >= 1450.0 else "TRACKING"
+                    conn.execute(
+                        "UPDATE calls SET last_check_ts=?, status=? WHERE id=?",
+                        (now_ts, status, cid),
+                    )
+                    conn.commit()
+        except Exception as exc:
+            log(f"ERR tracker_loop: {exc}")
+
+        await asyncio.sleep(60)
+
+
+async def main():
+    env = load_env(ENV_PATH)
+    api_id = int(env["TG_API_ID"])
+    api_hash = env["TG_API_HASH"]
+    session_str = env["TG_STRING_SESSION"]
+    chat_id = int(env["ALPHA_CHAT_ID"])
+
+    conn = init_db()
+    client = TelegramClient(StringSession(session_str), api_id, api_hash)
+    await client.start()
+    me = await client.get_me()
+    log(f"Alpha Listener v1.2 (24h + TG alerts) avviato come {me.username or me.id} | Chat target: {chat_id}")
+
+    @client.on(events.NewMessage(chats=chat_id))
+    async def on_new_msg(event):
+        try:
+            sender = await event.get_sender()
+            if not sender or getattr(sender, "bot", False):
+                return
+            mints = extract_mints(event.raw_text or "")
+            if not mints:
+                return
+            now_ts = time.time()
+            for mint in mints[:3]:
+                asyncio.create_task(handle_mint(
+                    conn, chat_id, event.id,
+                    sender.id, getattr(sender, "username", "") or "",
+                    mint, now_ts,
+                ))
+        except Exception as exc:
+            log(f"ERR on_new_msg: {exc}")
+
+    asyncio.create_task(tracker_loop(conn))
+    await client.run_until_disconnected()
+
+
+if __name__ == "__main__":
+    asyncio.run(main())

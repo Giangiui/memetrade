@@ -1,0 +1,729 @@
+import os
+import json
+import time
+import queue
+import sqlite3
+import logging
+import threading
+from datetime import datetime, timezone
+import requests
+import websocket
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+)
+
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DB_PATH = os.path.join(BASE_DIR, "memecoins.db")
+
+LOOP_INTERVAL = 60                  # ciclo principale ogni 60s
+MAX_HORIZON_SEC = 168 * 3600        # 7 giorni (168h) di osservazione
+RUGCHECK_MAX_PER_CYCLE = 10         # limite per ciclo su RugCheck
+HELIUS_MAX_PER_CYCLE = 8            # limite per ciclo su Helius
+HELIUS_MAX_PAGES = 5                # max 5.000 account per token per risparmiare crediti
+HOLDER_CHECKPOINTS = [0, 3600, 21600, 86400, 259200]  # T0, 1h, 6h, 24h, 72h
+
+HELIUS_API_KEY = os.environ.get("HELIUS_API_KEY", "").strip()
+HELIUS_RPC_URL = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}" if HELIUS_API_KEY else ""
+
+PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
+BOOSTS_LATEST_URL = "https://api.dexscreener.com/token-boosts/latest/v1"
+BOOSTS_TOP_URL = "https://api.dexscreener.com/token-boosts/top/v1"
+TOKENS_URL = "https://api.dexscreener.com/tokens/v1/solana/{}"
+RUGCHECK_URL = "https://api.rugcheck.xyz/v1/tokens/{}/report"
+PUMPPORTAL_WS_URL = "wss://pumpportal.fun/api/data"
+GECKO_PUMPSWAP_URL = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1"
+WS_FALLBACK_AFTER_SEC = 60
+SKIP_MINTS = {
+    "So11111111111111111111111111111111111111112",
+    "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
+    "Es9vMFrzaCERmJfrF4H2FYD4KCoNkY11McCe8BenwNYB",
+}
+
+migration_queue = queue.Queue()
+_ws_state = {"connected": False, "down_since": time.time(), "fallback_active": False}
+
+
+def _load_env_fallback() -> dict[str, str]:
+    env_map: dict[str, str] = {}
+    for candidate in (
+        os.path.join(BASE_DIR, "paper.env"),
+        os.path.join(BASE_DIR, ".env"),
+        os.path.join(BASE_DIR, "config.env"),
+        os.path.join(BASE_DIR, "bot.env"),
+    ):
+        if os.path.exists(candidate):
+            try:
+                with open(candidate, "r", encoding="utf-8") as f:
+                    for line in f:
+                        s = line.strip()
+                        if not s or s.startswith("#") or "=" not in s:
+                            continue
+                        k, v = s.split("=", 1)
+                        env_map[k.strip()] = v.strip().strip('"').strip("'")
+            except Exception:
+                pass
+    if "TG_BOT_TOKEN" not in env_map or "TG_CHAT_ID" not in env_map:
+        try:
+            out = subprocess.check_output(
+                ["systemctl", "show", "wave2-trader.service", "-p", "Environment", "--value"],
+                text=True,
+                timeout=5,
+            )
+            for part in out.split():
+                if "=" in part:
+                    k, v = part.split("=", 1)
+                    env_map.setdefault(k.strip(), v.strip())
+        except Exception:
+            pass
+    return env_map
+
+
+def _notify_tg(msg: str) -> None:
+    try:
+        env_map = _load_env_fallback()
+        token = (os.environ.get("TG_BOT_TOKEN") or env_map.get("TG_BOT_TOKEN") or "").strip()
+        chat_id = (os.environ.get("TG_CHAT_ID") or env_map.get("TG_CHAT_ID") or "").strip()
+        if not token or not chat_id:
+            logging.warning("Telegram alert saltato: TG_BOT_TOKEN o TG_CHAT_ID mancanti.")
+            return
+        for attempt in range(1, 4):
+            try:
+                resp = requests.post(
+                    f"https://api.telegram.org/bot{token}/sendMessage",
+                    json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
+                    timeout=10,
+                )
+                if resp.status_code == 200:
+                    logging.info("Telegram alert inviato.")
+                    return
+                logging.warning("Telegram alert HTTP %s (tentativo %d/3): %s", resp.status_code, attempt, resp.text[:160])
+            except Exception as exc:
+                logging.warning("Telegram alert err (tentativo %d/3): %s", attempt, exc)
+            if attempt < 3:
+                time.sleep(1.5 * attempt)
+    except Exception as exc:
+        logging.warning("Telegram alert err: %s", exc)
+
+
+def fetch_geckoterminal_pumpswap_fallback() -> int:
+    added = 0
+    try:
+        resp = session.get(
+            GECKO_PUMPSWAP_URL,
+            headers={"Accept": "application/json;version=20230302"},
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            logging.warning("GeckoTerminal fallback HTTP %s", resp.status_code)
+            from tg_alerts import send_alert
+            send_alert("gecko_fb_err", f"🚨 <b>FALLBACK GECKOTERMINAL KO</b>\nPumpPortal WS down e GeckoTerminal HTTP <b>{resp.status_code}</b>.", cooldown_sec=900)
+            return 0
+        from tg_alerts import clear_alert
+        clear_alert("gecko_fb_err", "🟢 <b>GeckoTerminal fallback ripristinato</b> (HTTP 200).")
+        items = (resp.json() or {}).get("data") or []
+        for pool in items:
+            rel = pool.get("relationships") or {}
+            dex_id = (((rel.get("dex") or {}).get("data") or {}).get("id") or "").lower()
+            if "pump" not in dex_id:
+                continue
+            base_id = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
+            if base_id.startswith("solana_"):
+                mint = base_id[len("solana_"):]
+                if len(mint) >= 32 and mint not in SKIP_MINTS:
+                    migration_queue.put(mint)
+                    added += 1
+    except Exception as exc:
+        logging.warning("GeckoTerminal fallback err: %s", exc)
+        import html
+        from tg_alerts import send_alert
+        send_alert("gecko_fb_err", f"🚨 <b>FALLBACK GECKOTERMINAL KO</b>\n<code>{html.escape(str(exc))[:300]}</code>", cooldown_sec=900)
+    return added
+
+session = requests.Session()
+session.headers.update({"User-Agent": "memecoin-collector/3.1"})
+
+
+def add_column_if_missing(conn, table, column_def):
+    col_name = column_def.split()[0]
+    existing = {row[1] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if col_name not in existing:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column_def}")
+
+
+def init_db():
+    conn = sqlite3.connect(DB_PATH, timeout=30)
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA synchronous=NORMAL;")
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS tokens (
+            token_address TEXT PRIMARY KEY,
+            symbol TEXT,
+            name TEXT,
+            first_seen_utc TEXT NOT NULL,
+            last_seen_utc TEXT NOT NULL
+        )
+    """)
+
+    for col_def in [
+        "source TEXT NOT NULL DEFAULT 'dexscreener_profile'",
+        "status TEXT NOT NULL DEFAULT 'active'",
+        "next_snapshot_at INTEGER NOT NULL DEFAULT 0",
+        "rugcheck_checked INTEGER NOT NULL DEFAULT 0",
+        "rugcheck_attempts INTEGER NOT NULL DEFAULT 0",
+        "rugcheck_score REAL",
+        "mint_revoked INTEGER",
+        "freeze_revoked INTEGER",
+        "top10_holders_pct REAL",
+        "lp_locked_pct REAL",
+        "risks_summary TEXT",
+        "dex_paid INTEGER NOT NULL DEFAULT 0",
+        "first_dex_paid_utc TEXT",
+        "has_boost INTEGER NOT NULL DEFAULT 0",
+        "boost_total_amount REAL DEFAULT 0",
+        "first_boost_utc TEXT",
+        "next_holder_cp_idx INTEGER NOT NULL DEFAULT 0",
+        "latest_holder_count INTEGER",
+    ]:
+        add_column_if_missing(conn, "tokens", col_def)
+
+    # Allinea i token già entrati in precedenza da DexScreener profiles
+    conn.execute("""
+        UPDATE tokens
+        SET dex_paid = 1,
+            first_dex_paid_utc = COALESCE(first_dex_paid_utc, first_seen_utc)
+        WHERE source = 'dexscreener_profile' AND dex_paid = 0
+    """)
+
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            collected_at_utc TEXT NOT NULL,
+            token_address TEXT NOT NULL,
+            pair_address TEXT,
+            dex_id TEXT,
+            price_usd REAL,
+            liquidity_usd REAL,
+            fdv REAL,
+            market_cap REAL,
+            volume_m5 REAL,
+            volume_h1 REAL,
+            volume_h24 REAL,
+            buys_m5 INTEGER,
+            sells_m5 INTEGER,
+            buys_h1 INTEGER,
+            sells_h1 INTEGER,
+            pair_created_at INTEGER
+        )
+    """)
+    for col_def in [
+        "price_native REAL",
+        "age_minutes REAL",
+        "holder_count INTEGER",
+    ]:
+        add_column_if_missing(conn, "snapshots", col_def)
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_token_time ON snapshots(token_address, collected_at_utc);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_active_due ON tokens(status, next_snapshot_at);")
+    conn.commit()
+    return conn
+
+
+def start_pumpportal_listener():
+    def _run():
+        backoff_steps = [10, 30, 60, 120]
+        retry_idx = [0]
+        while True:
+            try:
+                def on_open(ws):
+                    was_fb = _ws_state["fallback_active"]
+                    down_min = int((time.time() - _ws_state["down_since"]) / 60)
+                    _ws_state["connected"] = True
+                    _ws_state["fallback_active"] = False
+                    retry_idx[0] = 0
+                    logging.info("PumpPortal WS connesso: iscrizione a subscribeMigration.")
+                    ws.send(json.dumps({"method": "subscribeMigration"}))
+                    if was_fb:
+                        _notify_tg(f"🟢 <b>PumpPortal WS ripristinato</b> dopo {down_min}m.\nRitorno su PumpPortal (fallback GeckoTerminal disattivato).")
+
+                def on_message(ws, message):
+                    try:
+                        data = json.loads(message)
+                        if not isinstance(data, dict):
+                            return
+                        mint = data.get("mint") or data.get("tokenAddress")
+                        if mint and isinstance(mint, str) and len(mint) >= 32:
+                            migration_queue.put(mint)
+                    except Exception:
+                        pass
+
+                def on_error(ws, error):
+                    logging.warning("PumpPortal WS errore: %s", error)
+
+                def on_close(ws, close_status_code, close_msg):
+                    if _ws_state["connected"]:
+                        _ws_state["connected"] = False
+                        _ws_state["down_since"] = time.time()
+                    wait_s = backoff_steps[min(retry_idx[0], len(backoff_steps) - 1)]
+                    logging.warning("PumpPortal WS chiuso (%s). Riconnessione tra %ds...", close_status_code, wait_s)
+
+                ws_app = websocket.WebSocketApp(
+                    PUMPPORTAL_WS_URL,
+                    on_open=on_open,
+                    on_message=on_message,
+                    on_error=on_error,
+                    on_close=on_close,
+                )
+                ws_app.run_forever(ping_interval=30, ping_timeout=10)
+            except Exception as exc:
+                logging.warning("PumpPortal WS eccezione: %s", exc)
+            wait_s = backoff_steps[min(retry_idx[0], len(backoff_steps) - 1)]
+            retry_idx[0] += 1
+            time.sleep(wait_s)
+
+    t = threading.Thread(target=_run, daemon=True, name="pumpportal-ws")
+    t.start()
+
+
+def drain_migration_queue(conn, now_utc):
+    added = 0
+    seen = set()
+    while True:
+        try:
+            mint = migration_queue.get_nowait()
+        except queue.Empty:
+            break
+        if mint in seen:
+            continue
+        seen.add(mint)
+        conn.execute(
+            """
+            INSERT INTO tokens (token_address, first_seen_utc, last_seen_utc, source, status, next_snapshot_at, dex_paid)
+            VALUES (?, ?, ?, 'pumpfun_grad', 'active', 0, 0)
+            ON CONFLICT(token_address) DO UPDATE SET last_seen_utc = excluded.last_seen_utc
+            """,
+            (mint, now_utc, now_utc),
+        )
+        added += 1
+    if added:
+        conn.commit()
+    return added
+
+
+def get_next_interval_sec(age_sec):
+    if age_sec < 15 * 60:
+        return 60
+    if age_sec < 2 * 3600:
+        return 300
+    if age_sec < 12 * 3600:
+        return 900
+    if age_sec < 48 * 3600:
+        return 1800
+    return 3600
+
+
+def parse_utc_ts(iso_str):
+    return int(datetime.fromisoformat(iso_str).timestamp())
+
+
+def fetch_latest_solana_tokens():
+    resp = session.get(PROFILES_URL, timeout=15)
+    resp.raise_for_status()
+    data = resp.json()
+    if not isinstance(data, list):
+        return []
+    addresses = [
+        item["tokenAddress"]
+        for item in data
+        if item.get("chainId") == "solana" and item.get("tokenAddress")
+    ]
+    return list(dict.fromkeys(addresses))
+
+
+def update_boost_flags(conn, now_utc):
+    boosted = {}
+    for url in (BOOSTS_LATEST_URL, BOOSTS_TOP_URL):
+        try:
+            resp = session.get(url, timeout=15)
+            if resp.status_code != 200:
+                continue
+            items = resp.json()
+            if not isinstance(items, list):
+                continue
+            for item in items:
+                if item.get("chainId") == "solana" and item.get("tokenAddress"):
+                    addr = item["tokenAddress"]
+                    amt = float(item.get("totalAmount") or item.get("amount") or 0)
+                    boosted[addr] = max(boosted.get(addr, 0.0), amt)
+        except Exception as exc:
+            logging.warning("Errore lettura boosts (%s): %s", url, exc)
+
+    updated = 0
+    for addr, amt in boosted.items():
+        cur = conn.execute(
+            """
+            UPDATE tokens
+            SET has_boost = 1,
+                boost_total_amount = MAX(COALESCE(boost_total_amount, 0), ?),
+                first_boost_utc = COALESCE(first_boost_utc, ?)
+            WHERE token_address = ?
+            """,
+            (amt, now_utc, addr),
+        )
+        updated += cur.rowcount
+    if updated:
+        conn.commit()
+    return updated
+
+
+def fetch_helius_holder_count(mint_addr):
+    if not HELIUS_RPC_URL:
+        return None
+    owners = set()
+    cursor = None
+    for _ in range(HELIUS_MAX_PAGES):
+        params = {
+            "mint": mint_addr,
+            "limit": 1000,
+            "options": {"showZeroBalance": False},
+        }
+        if cursor:
+            params["cursor"] = cursor
+        payload = {
+            "jsonrpc": "2.0",
+            "id": "holder-count",
+            "method": "getTokenAccounts",
+            "params": params,
+        }
+        resp = session.post(HELIUS_RPC_URL, json=payload, timeout=15)
+        if resp.status_code != 200:
+            return None
+        body = resp.json()
+        result = body.get("result")
+        if not result:
+            return None
+        accounts = result.get("token_accounts") or []
+        for acc in accounts:
+            if (acc.get("amount") or 0) > 0 and acc.get("owner"):
+                owners.add(acc["owner"])
+        cursor = result.get("cursor")
+        if not cursor or len(accounts) < 1000:
+            break
+    return len(owners)
+
+
+def run_rugcheck_t0(conn):
+    pending = conn.execute(
+        """
+        SELECT token_address FROM tokens
+        WHERE status = 'active' AND rugcheck_checked = 0 AND rugcheck_attempts < 3
+        ORDER BY first_seen_utc DESC
+        LIMIT ?
+        """,
+        (RUGCHECK_MAX_PER_CYCLE,),
+    ).fetchall()
+
+    checked_ok = 0
+    for (addr,) in pending:
+        try:
+            resp = session.get(RUGCHECK_URL.format(addr), timeout=15)
+            if resp.status_code == 200:
+                data = resp.json()
+                token_info = data.get("token") or {}
+
+                score = data.get("score_normalised")
+                if score is None:
+                    score = data.get("score")
+
+                mint_auth = token_info.get("mintAuthority", data.get("mintAuthority"))
+                freeze_auth = token_info.get("freezeAuthority", data.get("freezeAuthority"))
+                mint_revoked = 1 if not mint_auth else 0
+                freeze_revoked = 1 if not freeze_auth else 0
+
+                top_holders = data.get("topHolders") or []
+                top10_pct = round(sum((h.get("pct") or 0) for h in top_holders[:10]), 2) if top_holders else None
+
+                lp_locked_vals = []
+                for m in (data.get("markets") or []):
+                    lp = m.get("lp") or {}
+                    if lp.get("lpLockedPct") is not None:
+                        lp_locked_vals.append(float(lp["lpLockedPct"]))
+                lp_locked_pct = round(max(lp_locked_vals), 2) if lp_locked_vals else None
+
+                risks = data.get("risks") or []
+                risks_summary = "; ".join(
+                    r.get("name", "") for r in risks[:6] if r.get("name")
+                )
+
+                conn.execute(
+                    """
+                    UPDATE tokens
+                    SET rugcheck_checked = 1,
+                        rugcheck_attempts = rugcheck_attempts + 1,
+                        rugcheck_score = ?,
+                        mint_revoked = ?,
+                        freeze_revoked = ?,
+                        top10_holders_pct = ?,
+                        lp_locked_pct = ?,
+                        risks_summary = ?
+                    WHERE token_address = ?
+                    """,
+                    (score, mint_revoked, freeze_revoked, top10_pct, lp_locked_pct, risks_summary, addr),
+                )
+                checked_ok += 1
+            else:
+                conn.execute(
+                    "UPDATE tokens SET rugcheck_attempts = rugcheck_attempts + 1 WHERE token_address = ?",
+                    (addr,),
+                )
+        except Exception as exc:
+            logging.warning("RugCheck errore su %s: %s", addr[:8], exc)
+            conn.execute(
+                "UPDATE tokens SET rugcheck_attempts = rugcheck_attempts + 1 WHERE token_address = ?",
+                (addr,),
+            )
+        time.sleep(0.4)
+
+    conn.commit()
+    return checked_ok
+
+
+def collect_cycle(conn):
+    now_dt = datetime.now(timezone.utc)
+    now_utc = now_dt.isoformat()
+    now_ts = int(now_dt.timestamp())
+
+    # 1. Controllo stato PumpPortal WS + fallback GeckoTerminal + alert immediato
+    fb_queued = 0
+    if not _ws_state["connected"]:
+        down_sec = time.time() - _ws_state["down_since"]
+        if down_sec >= WS_FALLBACK_AFTER_SEC:
+            if not _ws_state["fallback_active"]:
+                _ws_state["fallback_active"] = True
+                _notify_tg(
+                    "⚠️ <b>PumpPortal WS down</b> (502/disconnesso).\n"
+                    "Attivato fallback automatico <b>GeckoTerminal (PumpSwap)</b>."
+                )
+            fb_queued = fetch_geckoterminal_pumpswap_fallback()
+
+    # Nuovi token graduated da PumpPortal WS (o fallback GeckoTerminal)
+    grad_added = drain_migration_queue(conn, now_utc)
+
+    # 2. Nuovi profili da DexScreener (aggiorna anche dex_paid se il token era già entrato da Pump.fun)
+    new_addrs = fetch_latest_solana_tokens()
+    for addr in new_addrs:
+        conn.execute(
+            """
+            INSERT INTO tokens (
+                token_address, first_seen_utc, last_seen_utc,
+                source, status, next_snapshot_at, dex_paid, first_dex_paid_utc
+            )
+            VALUES (?, ?, ?, 'dexscreener_profile', 'active', 0, 1, ?)
+            ON CONFLICT(token_address) DO UPDATE SET
+                last_seen_utc = excluded.last_seen_utc,
+                dex_paid = 1,
+                first_dex_paid_utc = COALESCE(tokens.first_dex_paid_utc, excluded.first_dex_paid_utc)
+            """,
+            (addr, now_utc, now_utc, now_utc),
+        )
+    conn.commit()
+
+    # 3. Aggiorna flag Boosts sui token tracciati
+    boost_hits = update_boost_flags(conn, now_utc)
+
+    # 4. Controllo sicurezza on-chain RugCheck a T0
+    rc_count = run_rugcheck_t0(conn)
+
+    # 5. Token attivi con snapshot in scadenza
+    due_rows = conn.execute(
+        """
+        SELECT token_address, first_seen_utc, next_holder_cp_idx
+        FROM tokens
+        WHERE status = 'active' AND next_snapshot_at <= ?
+        ORDER BY next_snapshot_at ASC
+        """,
+        (now_ts,),
+    ).fetchall()
+
+    if not due_rows:
+        logging.info("Nessuno snapshot in scadenza | Graduated:%d | Boosts:%d | RugCheck:%d", grad_added, boost_hits, rc_count)
+        return
+
+    meta_map = {
+        addr: {"first_seen_ts": parse_utc_ts(fs), "cp_idx": cp_idx}
+        for addr, fs, cp_idx in due_rows
+    }
+    due_addrs = [addr for addr, _, _ in due_rows]
+
+    inserted = 0
+    helius_calls = 0
+    closed_dead = 0
+    closed_stagnant = 0
+    closed_completed = 0
+
+    for i in range(0, len(due_addrs), 30):
+        batch = due_addrs[i:i + 30]
+        resp = session.get(TOKENS_URL.format(",".join(batch)), timeout=15)
+        resp.raise_for_status()
+        pairs = resp.json()
+        if not isinstance(pairs, list):
+            pairs = []
+
+        best_pair_by_token = {}
+        for p in pairs:
+            base = p.get("baseToken") or {}
+            addr = base.get("address")
+            if not addr:
+                continue
+            liq = (p.get("liquidity") or {}).get("usd") or 0
+            prev = best_pair_by_token.get(addr)
+            if prev is None or liq > ((prev.get("liquidity") or {}).get("usd") or 0):
+                best_pair_by_token[addr] = p
+
+        for addr in batch:
+            age_sec = max(0, now_ts - meta_map[addr]["first_seen_ts"])
+            age_min = round(age_sec / 60.0, 2)
+            cp_idx = meta_map[addr]["cp_idx"]
+            p = best_pair_by_token.get(addr)
+
+            if p is None:
+                if age_sec >= 30 * 60:
+                    conn.execute("UPDATE tokens SET status = 'dead' WHERE token_address = ?", (addr,))
+                    closed_dead += 1
+                else:
+                    next_ts = now_ts + get_next_interval_sec(age_sec)
+                    conn.execute("UPDATE tokens SET next_snapshot_at = ? WHERE token_address = ?", (next_ts, addr))
+                continue
+
+            # Controllo Helius holder_count solo nei checkpoint (T0, 1h, 6h, 24h, 72h)
+            holder_count = None
+            new_cp_idx = cp_idx
+            if (
+                HELIUS_RPC_URL
+                and helius_calls < HELIUS_MAX_PER_CYCLE
+                and cp_idx < len(HOLDER_CHECKPOINTS)
+                and age_sec >= HOLDER_CHECKPOINTS[cp_idx]
+            ):
+                try:
+                    holder_count = fetch_helius_holder_count(addr)
+                    helius_calls += 1
+                    if holder_count is not None:
+                        while new_cp_idx < len(HOLDER_CHECKPOINTS) and age_sec >= HOLDER_CHECKPOINTS[new_cp_idx]:
+                            new_cp_idx += 1
+                except Exception as exc:
+                    logging.warning("Helius errore su %s: %s", addr[:8], exc)
+
+            base = p.get("baseToken") or {}
+            vol = p.get("volume") or {}
+            txns = p.get("txns") or {}
+            m5 = txns.get("m5") or {}
+            h1 = txns.get("h1") or {}
+            liq = (p.get("liquidity") or {}).get("usd")
+            vol_h1 = vol.get("h1") or 0
+            buys_h1 = h1.get("buys") or 0
+
+            conn.execute(
+                """
+                INSERT INTO snapshots (
+                    collected_at_utc, token_address, pair_address, dex_id,
+                    price_usd, price_native, liquidity_usd, fdv, market_cap,
+                    volume_m5, volume_h1, volume_h24,
+                    buys_m5, sells_m5, buys_h1, sells_h1,
+                    pair_created_at, age_minutes, holder_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now_utc,
+                    addr,
+                    p.get("pairAddress"),
+                    p.get("dexId"),
+                    float(p["priceUsd"]) if p.get("priceUsd") else None,
+                    float(p["priceNative"]) if p.get("priceNative") else None,
+                    liq,
+                    p.get("fdv"),
+                    p.get("marketCap"),
+                    vol.get("m5"),
+                    vol.get("h1"),
+                    vol.get("h24"),
+                    m5.get("buys"),
+                    m5.get("sells"),
+                    h1.get("buys"),
+                    h1.get("sells"),
+                    p.get("pairCreatedAt"),
+                    age_min,
+                    holder_count,
+                ),
+            )
+            inserted += 1
+
+            new_status = "active"
+            next_ts = now_ts + get_next_interval_sec(age_sec)
+
+            vol_m5_cur = float((p.get("volume") or {}).get("m5") or 0)
+            m5_tx = (p.get("txns") or {}).get("m5") or {}
+            txns_m5_cur = int(m5_tx.get("buys") or 0) + int(m5_tx.get("sells") or 0)
+
+            if age_sec >= MAX_HORIZON_SEC:
+                new_status = "completed"
+                closed_completed += 1
+            elif age_sec >= 10 * 60 and (liq is None or liq < 1000):
+                new_status = "dead"
+                closed_dead += 1
+            elif age_sec >= 30 * 60 and (liq is None or liq < 5000) and vol_m5_cur < 50 and txns_m5_cur == 0:
+                new_status = "dead"
+                closed_dead += 1
+            elif age_sec >= 2 * 3600 and (vol_h1 < 500 or buys_h1 == 0) and (liq is None or liq < 5000):
+                new_status = "stagnant"
+                closed_stagnant += 1
+
+            if holder_count is not None:
+                conn.execute(
+                    """
+                    UPDATE tokens
+                    SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?,
+                        next_holder_cp_idx = ?, latest_holder_count = ?
+                    WHERE token_address = ?
+                    """,
+                    (base.get("symbol"), base.get("name"), new_status, next_ts, new_cp_idx, holder_count, addr),
+                )
+            else:
+                conn.execute(
+                    """
+                    UPDATE tokens
+                    SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?
+                    WHERE token_address = ?
+                    """,
+                    (base.get("symbol"), base.get("name"), new_status, next_ts, addr),
+                )
+
+    conn.commit()
+    logging.info(
+        "Ciclo OK | snap:%d | grad_ws:%d | grad_fb:%d | boosts:%d | rc:%d | helius:%d | chiusi d:%d s:%d c:%d",
+        inserted, grad_added, fb_queued, boost_hits, rc_count, helius_calls,
+        closed_dead, closed_stagnant, closed_completed,
+    )
+
+
+def main():
+    conn = init_db()
+    if not HELIUS_API_KEY:
+        logging.warning("HELIUS_API_KEY non configurata: holder_count disabilitato.")
+    start_pumpportal_listener()
+    logging.info("Data Collector v3.1 avviato (168h + PumpPortal WS + Boosts + dex_paid + price_native + Helius + RugCheck).")
+    while True:
+        start = time.time()
+        try:
+            collect_cycle(conn)
+        except Exception as exc:
+            logging.error("Errore durante il ciclo: %s", exc)
+            import html
+            from tg_alerts import send_alert
+            send_alert("collector_loop_err", f"🚨 <b>ERRORE CICLO COLLECTOR</b>\n<code>{html.escape(str(exc))[:300]}</code>", cooldown_sec=900)
+        elapsed = time.time() - start
+        time.sleep(max(1, LOOP_INTERVAL - elapsed))
+
+
+if __name__ == "__main__":
+    main()

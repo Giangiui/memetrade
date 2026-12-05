@@ -1,0 +1,594 @@
+import glob
+import html
+import os
+import shutil
+import sqlite3
+import subprocess
+import time
+from datetime import datetime, timezone
+
+BASE_DIR = "/home/azureuser/memecoin_bot"
+NL = chr(10)
+
+SERVICES = [
+    ("collector", "memecoin-collector.service"),
+    ("wave2", "wave2-trader.service"),
+    ("telegram", "paper-telegram.service"),
+    ("ticks", "paper-tick-logger.service"),
+    ("market", "market-context.service"),
+    ("alpha", "alpha-listener.service"),
+]
+SERVICE_MAP = dict(SERVICES)
+
+DB_MAP = {
+    "meme": os.path.join(BASE_DIR, "memecoins.db"),
+    "ticks": os.path.join(BASE_DIR, "wave2_ticks.db"),
+    "alpha": os.path.join(BASE_DIR, "alpha_calls.db"),
+    "w1": os.path.join(BASE_DIR, "wave2_w1.db"),
+    "w2": os.path.join(BASE_DIR, "wave2_w2.db"),
+    "w3": os.path.join(BASE_DIR, "wave2_w3.db"),
+    "w4": os.path.join(BASE_DIR, "wave2_w4.db"),
+    "w5": os.path.join(BASE_DIR, "wave2_w5.db"),
+    "lat": os.path.join(BASE_DIR, "wave2_latency.db"),
+    "ticks2": os.path.join(BASE_DIR, "wave2_ticks.db"),
+}
+
+
+def _fmt_bytes(n: int) -> str:
+    val = float(n)
+    for unit in ("B", "KB", "MB", "GB"):
+        if val < 1024.0 or unit == "GB":
+            return f"{val:.1f} {unit}" if unit != "B" else f"{int(val)} B"
+        val /= 1024.0
+    return f"{n} B"
+
+
+def _parse_ts(val):
+    if val is None:
+        return None
+    if isinstance(val, (int, float)):
+        return float(val) if val > 1e9 else None
+    s = str(val).strip().replace("Z", "+00:00")
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except Exception:
+        return None
+
+
+def _fmt_age(ts) -> str:
+    if ts is None:
+        return "n/d"
+    diff = max(0.0, datetime.now(timezone.utc).timestamp() - ts)
+    if diff < 120:
+        return f"{int(diff)}s fa"
+    if diff < 7200:
+        return f"{int(diff // 60)}m fa"
+    return f"{diff / 3600.0:.1f}h fa"
+
+
+def build_disk_message() -> str:
+    usage = shutil.disk_usage("/")
+    pct = (usage.used / usage.total * 100.0) if usage.total else 0.0
+    lines = [
+        "<b>💾 SPAZIO DISCO & DATABASE</b>",
+        f"Disco /: <b>{_fmt_bytes(usage.used)}</b> / {_fmt_bytes(usage.total)} ({pct:.1f}%) — Liberi: <b>{_fmt_bytes(usage.free)}</b>",
+        "",
+        "<b>File DB (inclusi -wal):</b>",
+    ]
+    total_db = 0
+    paths = sorted(glob.glob(os.path.join(BASE_DIR, "*.db*")))
+    for p in paths:
+        if p.endswith("-shm"):
+            continue
+        sz = os.path.getsize(p)
+        total_db += sz
+        lines.append(f"• <code>{html.escape(os.path.basename(p))}</code>: {_fmt_bytes(sz)}")
+    lines.append("")
+    lines.append(f"Totale DB: <b>{_fmt_bytes(total_db)}</b>")
+    return NL.join(lines)
+
+
+def build_status_message() -> str:
+    lines = ["<b>🖥️ STATO SERVIZI & VM</b>"]
+    for short, unit in SERVICES:
+        try:
+            r = subprocess.run(
+                ["systemctl", "is-active", unit],
+                capture_output=True, text=True, timeout=3
+            )
+            st = (r.stdout or r.stderr or "unknown").strip()
+        except Exception:
+            st = "error"
+        icon = "🟢" if st == "active" else ("⚪" if st == "inactive" else "🔴")
+        lines.append(f"{icon} <b>{short}</b> (<code>{unit}</code>): {html.escape(st)}")
+
+    try:
+        with open("/proc/uptime", "r", encoding="utf-8") as f:
+            up_s = float(f.read().split()[0])
+        days = int(up_s // 86400)
+        hrs = int((up_s % 86400) // 3600)
+        mins = int((up_s % 3600) // 60)
+        lines.append("")
+        lines.append(f"⏱️ Uptime VM: <b>{days}g {hrs}h {mins}m</b>")
+    except Exception:
+        pass
+
+    try:
+        mem = {}
+        with open("/proc/meminfo", "r", encoding="utf-8") as f:
+            for row in f:
+                parts = row.split()
+                if len(parts) >= 2:
+                    mem[parts[0].rstrip(":")] = int(parts[1]) * 1024
+        if "MemTotal" in mem and "MemAvailable" in mem:
+            used = mem["MemTotal"] - mem["MemAvailable"]
+            pct = used / mem["MemTotal"] * 100.0
+            lines.append(f"🧠 RAM: <b>{_fmt_bytes(used)}</b> / {_fmt_bytes(mem['MemTotal'])} ({pct:.0f}%)")
+    except Exception:
+        pass
+
+    return NL.join(lines)
+
+
+def build_health_message() -> str:
+    lines = ["<b>🩺 HEALTH CHECK DATABASE</b>"]
+    mdb = os.path.join(BASE_DIR, "memecoins.db")
+    try:
+        conn = sqlite3.connect(f"file:{mdb}?mode=ro", uri=True, timeout=3)
+        n_tok = conn.execute("SELECT COUNT(*) FROM tokens").fetchone()[0]
+        last_snap, n_snap = conn.execute("SELECT MAX(collected_at_utc), COUNT(*) FROM snapshots").fetchone()
+        conn.close()
+        ts = _parse_ts(last_snap)
+        lines.append(f"• <b>memecoins.db</b>: {n_tok} token | {n_snap} snapshot | ultimo: <b>{_fmt_age(ts)}</b>")
+    except Exception as exc:
+        lines.append(f"• <b>memecoins.db</b>: errore ({html.escape(str(exc))})")
+
+    tdb = os.path.join(BASE_DIR, "wave2_ticks.db")
+    try:
+        conn = sqlite3.connect(f"file:{tdb}?mode=ro", uri=True, timeout=3)
+        tbls = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
+        if tbls:
+            tname = tbls[0]
+            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tname})").fetchall()]
+            ts_col = next((c for c in ("ts", "collected_at_utc", "timestamp", "created_at", "ts_utc") if c in cols), None)
+            n_rows = conn.execute(f"SELECT COUNT(*) FROM {tname}").fetchone()[0]
+            if ts_col:
+                last_t = conn.execute(f"SELECT MAX({ts_col}) FROM {tname}").fetchone()[0]
+                lines.append(f"• <b>wave2_ticks.db</b>: {n_rows} tick | ultimo: <b>{_fmt_age(_parse_ts(last_t))}</b>")
+            else:
+                lines.append(f"• <b>wave2_ticks.db</b>: {n_rows} righe")
+        conn.close()
+    except Exception as exc:
+        lines.append(f"• <b>wave2_ticks.db</b>: errore ({html.escape(str(exc))})")
+
+    adb = os.path.join(BASE_DIR, "alpha_calls.db")
+    if os.path.exists(adb):
+        try:
+            conn = sqlite3.connect(f"file:{adb}?mode=ro", uri=True, timeout=3)
+            n_calls, last_call = conn.execute("SELECT COUNT(*), MAX(call_ts) FROM calls").fetchone()
+            n_trk = conn.execute("SELECT COUNT(*) FROM calls WHERE status='TRACKING'").fetchone()[0]
+            conn.close()
+            lines.append(f"• <b>alpha_calls.db</b>: {n_calls} call ({n_trk} track) | ultima: <b>{_fmt_age(_parse_ts(last_call))}</b>")
+        except Exception as exc:
+            lines.append(f"• <b>alpha_calls.db</b>: errore ({html.escape(str(exc))})")
+
+    jdb = "/dev/shm/jup_cache.db"
+    if os.path.exists(jdb):
+        try:
+            import time as _t
+            now_j = _t.time()
+            conn = sqlite3.connect(f"file:{jdb}?mode=ro", uri=True, timeout=2)
+            parts = []
+            tot_429_1h = 0
+            for lbl, sec in (("15m", 900), ("1h", 3600)):
+                rows = dict(
+                    conn.execute(
+                        "SELECT event, COUNT(*) FROM quote_metrics WHERE ts >= ? GROUP BY event",
+                        (now_j - sec,),
+                    ).fetchall()
+                )
+                hits = rows.get("hit", 0) + rows.get("hit_scaled", 0)
+                api_c = rows.get("miss", 0) + rows.get("bypass", 0)
+                tot = hits + api_c
+                hr = (100.0 * hits / tot) if tot else 0.0
+                rpm = api_c / (sec / 60.0)
+                if lbl == "1h":
+                    tot_429_1h = rows.get("err_429", 0)
+                parts.append(f"{lbl}: <b>{rpm:.1f}/60</b> req/m (HR {hr:.0f}%)")
+            conn.close()
+            em_429 = "🔴" if tot_429_1h > 0 else "🟢"
+            lines.append(f"• <b>Jupiter Cache</b>: {' | '.join(parts)} | 429(1h): {em_429} <b>{tot_429_1h}</b>")
+        except Exception as exc:
+            lines.append(f"• <b>Jupiter Cache</b>: errore ({html.escape(str(exc))})")
+    else:
+        lines.append("• <b>Jupiter Cache</b>: non ancora inizializzata")
+
+    return NL.join(lines)
+
+
+LOG_FILE_MAP = {
+    "telegram": os.path.join(BASE_DIR, "telegram_bot.log"),
+    "alpha": os.path.join(BASE_DIR, "alpha_listener.log"),
+    "wave2": os.path.join(BASE_DIR, "wave2_trader.log"),
+}
+
+
+def _tail_wave2_scan(limit: int = 8) -> str:
+    lp = "/home/azureuser/memecoin_bot/wave2_trader.log"
+    try:
+        with open(lp, "r", encoding="utf-8", errors="replace") as f:
+            lines = [ln.rstrip() for ln in f if "[WAVE2_SCAN" in ln]
+        if not lines:
+            return "Nessuna riga [WAVE2_SCAN] trovata in wave2_trader.log"
+        return NL.join(lines[-limit:])
+    except Exception as exc:
+        return f"Errore lettura WAVE2_SCAN: {exc}"
+
+
+def build_logs_message(arg: str = "") -> str:
+    key = (arg or "").strip().lower()
+    if key == "wave2scan":
+        return f"📜 LOG wave2_trader.log (WAVE2_SCAN){NL}<pre>{_tail_wave2_scan(8)}</pre>"
+
+    if key not in SERVICE_MAP and key not in LOG_FILE_MAP:
+        allowed = ", ".join(f"<code>{k}</code>" for k, _ in SERVICES) + ", <code>wave2scan</code>"
+        return f"Uso: <code>/logs servizio</code>{NL}Servizi validi: {allowed}"
+    elif key in LOG_FILE_MAP:
+        fpath = LOG_FILE_MAP[key]
+        src_label = os.path.basename(fpath)
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
+                tail = f.readlines()[-25:]
+            out = "".join(tail).strip() or "(file vuoto)"
+        except Exception as exc:
+            out = f"Errore lettura {src_label}: {exc}"
+    else:
+        unit = SERVICE_MAP[key]
+        src_label = unit
+        try:
+            r = subprocess.run(
+                ["journalctl", "-u", unit, "-n", "25", "--no-pager", "-o", "short"],
+                capture_output=True, text=True, timeout=5
+            )
+            out = (r.stdout or r.stderr or "(nessun log)").strip()
+        except Exception as exc:
+            out = f"Errore lettura log: {exc}"
+
+    if len(out) > 3400:
+        out = out[-3400:]
+    return f"<b>📜 LOG {html.escape(key)}</b> (<code>{html.escape(src_label)}</code>){NL}<pre>{html.escape(out)}</pre>"
+
+
+def _open_ro_db(db_key: str, timeout_s: float = 5.0):
+    path = DB_MAP[db_key]
+    conn = sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=3)
+    conn.execute("PRAGMA query_only = ON")
+    deadline = time.monotonic() + timeout_s
+    conn.set_progress_handler(lambda: 1 if time.monotonic() > deadline else 0, 10000)
+    return conn
+
+
+def build_schema_message(arg: str = "") -> str:
+    parts = (arg or "").strip().split()
+    if not parts or parts[0].lower() not in DB_MAP:
+        allowed = ", ".join(f"<code>{k}</code>" for k in DB_MAP)
+        return f"Uso: <code>/schema db [tabella]</code>{NL}DB validi: {allowed}"
+
+    db_key = parts[0].lower()
+    req_tbl = parts[1].strip() if len(parts) > 1 else None
+
+    try:
+        conn = _open_ro_db(db_key, timeout_s=4.0)
+        tbls = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").fetchall()]
+        if req_tbl:
+            if req_tbl not in tbls:
+                conn.close()
+                return f"Tabella <code>{html.escape(req_tbl)}</code> non trovata in <b>{db_key}</b>.{NL}Tabelle: {', '.join(tbls)}"
+            tbls = [req_tbl]
+
+        lines = [f"<b>🗂️ SCHEMA {db_key.upper()}</b> (<code>{os.path.basename(DB_MAP[db_key])}</code>)"]
+        for t in tbls:
+            cols = conn.execute(f"PRAGMA table_info({t})").fetchall()
+            col_list = ", ".join(f"{c[1]} ({c[2] or 'ANY'})" for c in cols)
+            lines.append(f"{NL}<b>{html.escape(t)}</b>:{NL}<code>{html.escape(col_list)}</code>")
+        conn.close()
+        out = NL.join(lines)
+        if len(out) > 3800:
+            out = out[:3800] + "..."
+        return out
+    except Exception as exc:
+        return f"Errore /schema: <code>{html.escape(str(exc))}</code>"
+
+
+def build_sql_message(arg: str = "") -> str:
+    parts = (arg or "").strip().split(None, 1)
+    if len(parts) < 2 or parts[0].lower() not in DB_MAP:
+        allowed = ", ".join(f"<code>{k}</code>" for k in DB_MAP)
+        ex = "/sql v1 SELECT COUNT(*), ROUND(SUM(pnl_eur),2) FROM positions WHERE status='CLOSED'"
+        return (
+            f"Uso: <code>/sql db SELECT ...</code>{NL}"
+            f"DB validi: {allowed}{NL}"
+            f"Esempio:{NL}<code>{html.escape(ex)}</code>"
+        )
+
+    db_key = parts[0].lower()
+    query = parts[1].strip().rstrip(";").strip()
+    if ";" in query:
+        return "⛔ Bloccato: consentita una sola query per volta (niente punto e virgola multipli)."
+
+    first_kw = query.split(None, 1)[0].lower() if query else ""
+    if first_kw not in ("select", "with", "pragma", "explain"):
+        return "⛔ Bloccato: consentite solo query in lettura (SELECT, WITH, PRAGMA)."
+
+    t0 = time.monotonic()
+    try:
+        conn = _open_ro_db(db_key, timeout_s=5.0)
+        cur = conn.execute(query)
+        cols = [d[0] for d in cur.description] if cur.description else []
+        rows = cur.fetchmany(26)
+        conn.close()
+    except sqlite3.OperationalError as exc:
+        msg = str(exc)
+        if "interrupted" in msg.lower():
+            return "⏱️ Query interrotta: superato il timeout di 5s (aggiungi un LIMIT o filtra meglio)."
+        return f"❌ Errore SQL: <code>{html.escape(msg)}</code>"
+    except Exception as exc:
+        return f"❌ Errore SQL: <code>{html.escape(str(exc))}</code>"
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    truncated = len(rows) > 25
+    rows = rows[:25]
+
+    if not rows:
+        return f"<b>🔍 SQL {db_key.upper()}</b> ({elapsed_ms}ms){NL}Nessun risultato."
+
+    def fmt_cell(v):
+        if v is None:
+            return "-"
+        if isinstance(v, float):
+            return f"{v:.4g}"
+        s = str(v).replace(NL, " ")
+        return s[:22] + ".." if len(s) > 24 else s
+
+    str_rows = [[fmt_cell(v) for v in r] for r in rows]
+    widths = [len(c) for c in cols]
+    for r in str_rows:
+        for i, cell in enumerate(r):
+            if i < len(widths) and len(cell) > widths[i]:
+                widths[i] = len(cell)
+
+    table_lines = [
+        " | ".join(cols[i].ljust(widths[i]) for i in range(len(cols))),
+        "-+-".join("-" * widths[i] for i in range(len(cols))),
+    ]
+    for r in str_rows:
+        table_lines.append(" | ".join(r[i].ljust(widths[i]) for i in range(len(cols))))
+
+    table_txt = NL.join(table_lines)
+    if len(table_txt) > 3300:
+        table_txt = table_txt[:3300] + NL + "... (troncato per limite Telegram)"
+    elif truncated:
+        table_txt += NL + "... (mostrate prime 25 righe)"
+
+    return (
+        f"<b>🔍 SQL {db_key.upper()}</b> ({len(rows)} righe, {elapsed_ms}ms){NL}"
+        f"<pre>{html.escape(table_txt)}</pre>"
+    )
+
+
+def build_alpha_message(arg: str = "") -> str:
+    import html
+    import os
+    import sqlite3
+    import time
+
+    NL = chr(10)
+    db_path = "/home/azureuser/memecoin_bot/alpha_calls.db"
+    if not os.path.exists(db_path):
+        return "📡 <b>ALPHA ROOM</b>" + NL + "Database non trovato (alpha_calls.db)."
+
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        conn.row_factory = sqlite3.Row
+    except Exception as exc:
+        return "📡 <b>ALPHA ROOM</b>" + NL + f"Errore apertura DB: {html.escape(str(exc))}"
+
+    def fmt_x(v):
+        if v is None:
+            return "-"
+        return f"{float(v):.2f}x"
+
+    def fmt_age_s(ts):
+        diff = max(0, int(time.time() - float(ts)))
+        if diff < 3600:
+            return f"{diff // 60}m"
+        if diff < 86400:
+            return f"{diff // 3600}h{(diff % 3600) // 60:02d}m"
+        return f"{diff // 86400}g{(diff % 86400) // 3600}h"
+
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(calls)").fetchall()}
+        has_h2 = "h2_mult" in cols
+        arg_clean = (arg or "").strip().lower()
+
+        tot = conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
+        if tot == 0:
+            return "📡 <b>ALPHA ROOM</b>" + NL + "Nessuna call registrata finora (listener in ascolto)."
+
+        tracking = conn.execute("SELECT COUNT(*) FROM calls WHERE status='TRACKING'").fetchone()[0]
+        jup_cnt = conn.execute("SELECT COUNT(*) FROM calls WHERE entry_jup_ok=1").fetchone()[0]
+
+        if arg_clean in ("top", "callers", "classifica"):
+            rows = conn.execute("""
+                SELECT sender_username AS usr,
+                       MAX(is_top_caller) AS is_top,
+                       COUNT(*) AS n,
+                       SUM(CASE WHEN peak_mult >= 2.0 THEN 1 ELSE 0 END) AS ge2,
+                       AVG(peak_mult) AS avg_peak,
+                       AVG(m30_mult) AS avg_30
+                FROM calls
+                GROUP BY sender_username
+                ORDER BY n DESC, avg_peak DESC
+                LIMIT 15
+            """).fetchall()
+            lines = [
+                "📡 <b>ALPHA ROOM — CLASSIFICA CALLER</b>",
+                f"Totale: <b>{tot}</b> call ({tracking} attive | JUP ok: {jup_cnt})",
+                "",
+                "<pre>Caller        N  >=2x  Peak   30m",
+            ]
+            for r in rows:
+                star = "*" if r["is_top"] else " "
+                name = (r["usr"] or "?")[:11]
+                n = r["n"]
+                pct = int(round(100.0 * (r["ge2"] or 0) / n)) if n else 0
+                lines.append(
+                    f"{star}{name:<11} {n:>2}  {pct:>3}% {fmt_x(r['avg_peak']):>5} {fmt_x(r['avg_30']):>5}"
+                )
+            lines.append("</pre>")
+            return NL.join(lines)
+
+        limit = 8
+        if arg_clean.isdigit():
+            limit = max(1, min(20, int(arg_clean)))
+
+        h2_sel = "h2_mult" if has_h2 else "NULL AS h2_mult"
+        recent = conn.execute(f"""
+            SELECT call_ts, sender_username, is_top_caller, mint, symbol, dex,
+                   entry_jup_ok, entry_liq, m30_mult, {h2_sel}, peak_mult, last_mult, status
+            FROM calls
+            ORDER BY id DESC
+            LIMIT ?
+        """, (limit,)).fetchall()
+
+        top_rows = conn.execute("""
+            SELECT sender_username AS usr,
+                   COUNT(*) AS n,
+                   SUM(CASE WHEN peak_mult >= 2.0 THEN 1 ELSE 0 END) AS ge2,
+                   AVG(peak_mult) AS avg_peak
+            FROM calls
+            WHERE is_top_caller = 1
+            GROUP BY sender_username
+            ORDER BY n DESC, avg_peak DESC
+            LIMIT 5
+        """).fetchall()
+
+        lines = [
+            f"📡 <b>ALPHA ROOM</b> — {tot} call ({tracking} tracking | JUP {jup_cnt}/{tot})",
+        ]
+        if top_rows:
+            top_str = " | ".join(
+                f"{html.escape(r['usr'])} ({r['n']}c, {fmt_x(r['avg_peak'])})"
+                for r in top_rows
+            )
+            lines.append(f"👑 Top: {top_str}")
+
+        lines.append("")
+        lines.append(f"<b>Ultime {len(recent)} call:</b>")
+        for r in recent:
+            star = "👑" if r["is_top_caller"] else "👤"
+            sym = html.escape(r["symbol"] or r["mint"][:6])
+            usr = html.escape((r["sender_username"] or "?")[:12])
+            age = fmt_age_s(r["call_ts"])
+            jup = "✅" if r["entry_jup_ok"] else "⚠️"
+            liq_k = (r["entry_liq"] or 0) / 1000.0
+            lines.append(
+                f"{star} <b>{sym}</b> <code>{r['mint'][:8]}</code> · {usr} ({age}) {jup} ${liq_k:.0f}k"
+                + NL
+                + f"   Now <b>{fmt_x(r['last_mult'])}</b> | Peak <b>{fmt_x(r['peak_mult'])}</b> | 30m {fmt_x(r['m30_mult'])} | 2h {fmt_x(r['h2_mult'])}"
+            )
+
+        lines.append("")
+        lines.append("<i>Usa /alpha top per la classifica completa o /alpha 15 per più righe.</i>")
+        return NL.join(lines)
+    except Exception as exc:
+        return "📡 <b>ALPHA ROOM</b>" + NL + f"Errore query: {html.escape(str(exc))}"
+    finally:
+        conn.close()
+
+
+
+
+def _w2_wallet_block(key: str, label: str, db_path: str) -> str:
+    if not os.path.exists(db_path):
+        return f"• <b>{html.escape(label)}</b>: DB non creato"
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    try:
+        cl = conn.execute(
+            "SELECT pnl_eur, pnl_pct FROM positions WHERE status='CLOSED' AND pnl_eur IS NOT NULL"
+        ).fetchall()
+        op = conn.execute(
+            "SELECT id, symbol, size_eur, exit_due_ts FROM positions WHERE status='OPEN' ORDER BY id ASC"
+        ).fetchall()
+        cash_row = conn.execute("SELECT value FROM state WHERE key='cash_eur'").fetchone()
+        cash = float(cash_row[0]) if cash_row else 1000.0
+    finally:
+        conn.close()
+
+    n = len(cl)
+    pnl = sum(r[0] for r in cl)
+    avg = (pnl / n) if n > 0 else 0.0
+    wr = (100.0 * sum(1 for r in cl if r[0] > 0) / n) if n > 0 else 0.0
+    rugs = sum(1 for r in cl if (r[1] or 0.0) <= -95.0)
+    now_ts = time.time()
+
+    lines = [
+        f"• <b>{html.escape(label)}</b>",
+        f"  Chiusi: <code>{n}</code> | PnL: <code>{pnl:+.2f}€</code> (<code>{avg:+.2f}€/t</code>) | WR: <code>{wr:.1f}%</code> | Rug: <code>{rugs}</code> | Cash: <code>{cash:.1f}€</code>",
+    ]
+    if op:
+        op_parts = []
+        for pid, sym, sz, due in op:
+            rem_m = max(0.0, (due - now_ts) / 60.0)
+            op_parts.append(f"#{pid} {html.escape(str(sym or '?'))} ({sz:.0f}€, {rem_m:.0f}m)")
+        lines.append("  Open: " + ", ".join(op_parts))
+    return NL.join(lines)
+
+
+def build_latency_message() -> str:
+    lat_db = os.path.join(BASE_DIR, "wave2_latency.db")
+    if not os.path.exists(lat_db):
+        return "⏱ <b>Latenza Jupiter 3s</b>" + NL + "Nessun dato registrato finora."
+    conn = sqlite3.connect(f"file:{lat_db}?mode=ro", uri=True, timeout=5)
+    try:
+        rows = conn.execute(
+            "SELECT side, q0_impact_pct, slippage_3s_pct FROM latency_logs WHERE slippage_3s_pct IS NOT NULL"
+        ).fetchall()
+    finally:
+        conn.close()
+
+    if not rows:
+        return "⏱ <b>Latenza Jupiter 3s</b>" + NL + "Nessun campione completato (0 trade)."
+
+    def _fmt_side(side_name: str, subset: list[tuple]) -> list[str]:
+        if not subset:
+            return [f"• <b>{side_name}</b>: 0 campioni"]
+        slips = sorted(r[2] for r in subset)
+        imps = [r[1] for r in subset if r[1] is not None]
+        n = len(slips)
+        avg_s = sum(slips) / n
+        med_s = slips[n // 2]
+        avg_i = (sum(imps) / len(imps)) if imps else 0.0
+        out = [
+            f"• <b>{side_name}</b> (N={n}): slip 3s medio <code>{avg_s:+.2f}%</code> | med <code>{med_s:+.2f}%</code> | impact <code>{avg_i:.2f}%</code>"
+        ]
+        if side_name == "BUY":
+            c1 = sum(1 for x in slips if x > 1.0)
+            c2 = sum(1 for x in slips if x > 2.0)
+            c3 = sum(1 for x in slips if x > 3.0)
+            out.append(
+                f"  Scarti tetto BUY: &gt;1% <code>{100*c1/n:.1f}%</code> ({c1}) | &gt;2% <code>{100*c2/n:.1f}%</code> ({c2}) | &gt;3% <code>{100*c3/n:.1f}%</code> ({c3})"
+            )
+        return out
+
+    buys = [r for r in rows if r[0] == "BUY"]
+    sells = [r for r in rows if r[0] in ("SELL", "SCALE1", "SCALE2")]
+    lines = ["⏱ <b>Latenza Jupiter ~3s (Wave 2)</b>"]
+    lines.extend(_fmt_side("BUY", buys))
+    lines.extend(_fmt_side("SELL", sells))
+    return NL.join(lines)
+
+
