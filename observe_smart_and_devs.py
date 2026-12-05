@@ -70,20 +70,26 @@ def run_cycle():
         return
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    cm = sqlite3.connect(DB_PATH, timeout=30)
-    cur = cm.cursor()
-    ensure_tables(cur)
-    cm.commit()
 
-    active_wallets = [
-        r[0] for r in cur.execute("SELECT wallet FROM smart_wallets WHERE status='ACTIVE'").fetchall()
-    ]
+    # Fase DB 1: init tabelle e lettura wallet attivi (senza tenere connessioni aperte su HTTP)
+    cm = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        cm.execute("PRAGMA journal_mode=WAL;")
+        cur = cm.cursor()
+        ensure_tables(cur)
+        cm.commit()
+        active_wallets = [
+            r[0] for r in cur.execute("SELECT wallet FROM smart_wallets WHERE status='ACTIVE'").fetchall()
+        ]
+    finally:
+        cm.close()
+
     if not active_wallets:
         print("Nessun smart wallet ACTIVE in tabella.")
-        cm.close()
         return
 
-    new_signals = 0
+    # Fase rete 1: chiamate Helius sugli smart wallet in memoria (nessun lock DB)
+    signal_rows = []
     observed_mints = set()
 
     for idx, w in enumerate(active_wallets, 1):
@@ -115,46 +121,67 @@ def run_cycle():
 
             for mint in mints_in_tx:
                 observed_mints.add(mint)
-                cur.execute(
-                    """
-                    INSERT OR IGNORE INTO smart_signals (ts_utc, wallet, token_address, tx_type, signature, notes)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """,
-                    (ts_str, w, mint, tx_type, sig, "observe_only"),
-                )
-                if cur.rowcount > 0:
-                    new_signals += 1
+                signal_rows.append((ts_str, w, mint, tx_type, sig, "observe_only"))
 
         time.sleep(0.25)
 
-    cm.commit()
+    # Fase DB 2: salvataggio rapido smart_signals + lettura mint da mappare e performance
+    new_signals = 0
+    to_check_devs = []
+    perf_map = {}
+    cm = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        cur = cm.cursor()
+        for row in signal_rows:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO smart_signals (ts_utc, wallet, token_address, tx_type, signature, notes)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                row,
+            )
+            if cur.rowcount > 0:
+                new_signals += 1
+        cm.commit()
 
-    # Aggiorna dev_profiles solo per i mint osservati che non hanno ancora un deployer censito
-    known_mints = {
-        r[0]
-        for r in cur.execute(
-            "SELECT token_address FROM smart_signals WHERE notes LIKE 'dev_mapped:%'"
-        ).fetchall()
-    }
-    to_check_devs = [m for m in sorted(observed_mints) if m not in known_mints][:25]
+        # Aggiorna dev_profiles solo per i mint osservati che non hanno ancora un deployer censito
+        known_mints = {
+            r[0]
+            for r in cur.execute(
+                "SELECT token_address FROM smart_signals WHERE notes LIKE 'dev_mapped:%'"
+            ).fetchall()
+        }
+        to_check_devs = [m for m in sorted(observed_mints) if m not in known_mints][:25]
 
-    perf_rows = cur.execute("""
-        WITH first_s AS (
-            SELECT token_address, price_usd AS p0
-            FROM snapshots
-            WHERE id IN (SELECT MIN(id) FROM snapshots WHERE price_usd > 0 GROUP BY token_address)
-        )
-        SELECT s.token_address,
-               (MAX(s.price_usd) - f.p0) / f.p0 * 100.0 AS max_pct,
-               (MIN(s.price_usd) - f.p0) / f.p0 * 100.0 AS min_pct
-        FROM snapshots s
-        JOIN first_s f ON s.token_address = f.token_address
-        WHERE s.price_usd > 0
-        GROUP BY s.token_address
-    """).fetchall()
-    perf_map = {tok: (mx, mn) for tok, mx, mn in perf_rows}
+        if to_check_devs:
+            ph = ",".join("?" for _ in to_check_devs)
+            perf_rows = cur.execute(
+                f"""
+                WITH first_s AS (
+                    SELECT token_address, price_usd AS p0
+                    FROM snapshots
+                    WHERE id IN (
+                        SELECT MIN(id) FROM snapshots
+                        WHERE price_usd > 0 AND token_address IN ({ph})
+                        GROUP BY token_address
+                    )
+                )
+                SELECT s.token_address,
+                       (MAX(s.price_usd) - f.p0) / f.p0 * 100.0 AS max_pct,
+                       (MIN(s.price_usd) - f.p0) / f.p0 * 100.0 AS min_pct
+                FROM snapshots s
+                JOIN first_s f ON s.token_address = f.token_address
+                WHERE s.price_usd > 0 AND s.token_address IN ({ph})
+                GROUP BY s.token_address
+                """,
+                (*to_check_devs, *to_check_devs),
+            ).fetchall()
+            perf_map = {tok: (mx, mn) for tok, mx, mn in perf_rows}
+    finally:
+        cm.close()
 
-    dev_updated = 0
+    # Fase rete 2: chiamate Helius per identificare i deployer (nessun lock DB)
+    dev_updates = []
     for mint in to_check_devs:
         url = f"https://api.helius.xyz/v0/addresses/{mint}/transactions?api-key={api_key}&limit=50"
         try:
@@ -172,34 +199,42 @@ def run_cycle():
         mx, mn = perf_map.get(mint, (0.0, 0.0))
         is_runner = 1 if mx >= 100.0 else 0
         is_rug = 1 if mn <= -90.0 else 0
-
-        cur.execute(
-            """
-            INSERT INTO dev_profiles (deployer_wallet, tokens_seen, rugs_seen, runners_seen, last_updated_utc)
-            VALUES (?, 1, ?, ?, ?)
-            ON CONFLICT(deployer_wallet) DO UPDATE SET
-                tokens_seen = dev_profiles.tokens_seen + 1,
-                rugs_seen = dev_profiles.rugs_seen + excluded.rugs_seen,
-                runners_seen = dev_profiles.runners_seen + excluded.runners_seen,
-                last_updated_utc = excluded.last_updated_utc
-            """,
-            (deployer, is_rug, is_runner, now_utc),
-        )
-        cur.execute(
-            """
-            UPDATE smart_signals
-            SET notes = 'dev_mapped:' || ?
-            WHERE token_address = ? AND notes = 'observe_only'
-            """,
-            (deployer, mint),
-        )
-        dev_updated += 1
+        dev_updates.append((deployer, is_rug, is_runner, mint))
         time.sleep(0.25)
 
-    cm.commit()
-    tot_sig = cur.execute("SELECT COUNT(*) FROM smart_signals").fetchone()[0]
-    tot_dev = cur.execute("SELECT COUNT(*) FROM dev_profiles").fetchone()[0]
-    cm.close()
+    # Fase DB 3: scrittura rapida dev_profiles + smart_signals + conteggi finali
+    dev_updated = 0
+    cm = sqlite3.connect(DB_PATH, timeout=30)
+    try:
+        cur = cm.cursor()
+        for deployer, is_rug, is_runner, mint in dev_updates:
+            cur.execute(
+                """
+                INSERT INTO dev_profiles (deployer_wallet, tokens_seen, rugs_seen, runners_seen, last_updated_utc)
+                VALUES (?, 1, ?, ?, ?)
+                ON CONFLICT(deployer_wallet) DO UPDATE SET
+                    tokens_seen = dev_profiles.tokens_seen + 1,
+                    rugs_seen = dev_profiles.rugs_seen + excluded.rugs_seen,
+                    runners_seen = dev_profiles.runners_seen + excluded.runners_seen,
+                    last_updated_utc = excluded.last_updated_utc
+                """,
+                (deployer, is_rug, is_runner, now_utc),
+            )
+            cur.execute(
+                """
+                UPDATE smart_signals
+                SET notes = 'dev_mapped:' || ?
+                WHERE token_address = ? AND notes = 'observe_only'
+                """,
+                (deployer, mint),
+            )
+            dev_updated += 1
+        if dev_updates:
+            cm.commit()
+        tot_sig = cur.execute("SELECT COUNT(*) FROM smart_signals").fetchone()[0]
+        tot_dev = cur.execute("SELECT COUNT(*) FROM dev_profiles").fetchone()[0]
+    finally:
+        cm.close()
 
     print(
         f"[{now_utc}] Nuovi segnali: {new_signals} (tot={tot_sig}) | "

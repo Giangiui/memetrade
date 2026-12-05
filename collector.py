@@ -226,6 +226,7 @@ def init_db():
         add_column_if_missing(conn, "snapshots", col_def)
 
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_token_time ON snapshots(token_address, collected_at_utc);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_collected_at ON snapshots(collected_at_utc);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_active_due ON tokens(status, next_snapshot_at);")
     conn.commit()
     return conn
@@ -425,7 +426,11 @@ def run_rugcheck_t0(conn):
         (RUGCHECK_MAX_PER_CYCLE,),
     ).fetchall()
 
-    checked_ok = 0
+    if not pending:
+        return 0
+
+    ok_updates = []
+    fail_addrs = []
     for (addr,) in pending:
         try:
             resp = session.get(RUGCHECK_URL.format(addr), timeout=15)
@@ -456,38 +461,39 @@ def run_rugcheck_t0(conn):
                 risks_summary = "; ".join(
                     r.get("name", "") for r in risks[:6] if r.get("name")
                 )
-
-                conn.execute(
-                    """
-                    UPDATE tokens
-                    SET rugcheck_checked = 1,
-                        rugcheck_attempts = rugcheck_attempts + 1,
-                        rugcheck_score = ?,
-                        mint_revoked = ?,
-                        freeze_revoked = ?,
-                        top10_holders_pct = ?,
-                        lp_locked_pct = ?,
-                        risks_summary = ?
-                    WHERE token_address = ?
-                    """,
-                    (score, mint_revoked, freeze_revoked, top10_pct, lp_locked_pct, risks_summary, addr),
+                ok_updates.append(
+                    (score, mint_revoked, freeze_revoked, top10_pct, lp_locked_pct, risks_summary, addr)
                 )
-                checked_ok += 1
             else:
-                conn.execute(
-                    "UPDATE tokens SET rugcheck_attempts = rugcheck_attempts + 1 WHERE token_address = ?",
-                    (addr,),
-                )
+                fail_addrs.append((addr,))
         except Exception as exc:
             logging.warning("RugCheck errore su %s: %s", addr[:8], exc)
-            conn.execute(
-                "UPDATE tokens SET rugcheck_attempts = rugcheck_attempts + 1 WHERE token_address = ?",
-                (addr,),
-            )
+            fail_addrs.append((addr,))
         time.sleep(0.4)
 
+    if ok_updates:
+        conn.executemany(
+            """
+            UPDATE tokens
+            SET rugcheck_checked = 1,
+                rugcheck_attempts = rugcheck_attempts + 1,
+                rugcheck_score = ?,
+                mint_revoked = ?,
+                freeze_revoked = ?,
+                top10_holders_pct = ?,
+                lp_locked_pct = ?,
+                risks_summary = ?
+            WHERE token_address = ?
+            """,
+            ok_updates,
+        )
+    if fail_addrs:
+        conn.executemany(
+            "UPDATE tokens SET rugcheck_attempts = rugcheck_attempts + 1 WHERE token_address = ?",
+            fail_addrs,
+        )
     conn.commit()
-    return checked_ok
+    return len(ok_updates)
 
 
 def collect_cycle(conn):
@@ -571,6 +577,10 @@ def collect_cycle(conn):
         if not isinstance(pairs, list):
             pairs = []
 
+        snap_dt = datetime.now(timezone.utc)
+        snap_utc = snap_dt.isoformat()
+        snap_ts = int(snap_dt.timestamp())
+
         best_pair_by_token = {}
         for p in pairs:
             base = p.get("baseToken") or {}
@@ -582,19 +592,26 @@ def collect_cycle(conn):
             if prev is None or liq > ((prev.get("liquidity") or {}).get("usd") or 0):
                 best_pair_by_token[addr] = p
 
+        # Raccolta dati (incluse chiamate Helius) in memoria senza aprire lock di scrittura DB
+        missing_dead = []
+        missing_resched = []
+        snap_rows = []
+        token_updates_holders = []
+        token_updates_basic = []
+
         for addr in batch:
-            age_sec = max(0, now_ts - meta_map[addr]["first_seen_ts"])
+            age_sec = max(0, snap_ts - meta_map[addr]["first_seen_ts"])
             age_min = round(age_sec / 60.0, 2)
             cp_idx = meta_map[addr]["cp_idx"]
             p = best_pair_by_token.get(addr)
 
             if p is None:
                 if age_sec >= 30 * 60:
-                    conn.execute("UPDATE tokens SET status = 'dead' WHERE token_address = ?", (addr,))
+                    missing_dead.append((addr,))
                     closed_dead += 1
                 else:
-                    next_ts = now_ts + get_next_interval_sec(age_sec)
-                    conn.execute("UPDATE tokens SET next_snapshot_at = ? WHERE token_address = ?", (next_ts, addr))
+                    next_ts = snap_ts + get_next_interval_sec(age_sec)
+                    missing_resched.append((next_ts, addr))
                 continue
 
             # Controllo Helius holder_count solo nei checkpoint (T0, 1h, 6h, 24h, 72h)
@@ -624,42 +641,30 @@ def collect_cycle(conn):
             vol_h1 = vol.get("h1") or 0
             buys_h1 = h1.get("buys") or 0
 
-            conn.execute(
-                """
-                INSERT INTO snapshots (
-                    collected_at_utc, token_address, pair_address, dex_id,
-                    price_usd, price_native, liquidity_usd, fdv, market_cap,
-                    volume_m5, volume_h1, volume_h24,
-                    buys_m5, sells_m5, buys_h1, sells_h1,
-                    pair_created_at, age_minutes, holder_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                (
-                    now_utc,
-                    addr,
-                    p.get("pairAddress"),
-                    p.get("dexId"),
-                    float(p["priceUsd"]) if p.get("priceUsd") else None,
-                    float(p["priceNative"]) if p.get("priceNative") else None,
-                    liq,
-                    p.get("fdv"),
-                    p.get("marketCap"),
-                    vol.get("m5"),
-                    vol.get("h1"),
-                    vol.get("h24"),
-                    m5.get("buys"),
-                    m5.get("sells"),
-                    h1.get("buys"),
-                    h1.get("sells"),
-                    p.get("pairCreatedAt"),
-                    age_min,
-                    holder_count,
-                ),
-            )
-            inserted += 1
+            snap_rows.append((
+                snap_utc,
+                addr,
+                p.get("pairAddress"),
+                p.get("dexId"),
+                float(p["priceUsd"]) if p.get("priceUsd") else None,
+                float(p["priceNative"]) if p.get("priceNative") else None,
+                liq,
+                p.get("fdv"),
+                p.get("marketCap"),
+                vol.get("m5"),
+                vol.get("h1"),
+                vol.get("h24"),
+                m5.get("buys"),
+                m5.get("sells"),
+                h1.get("buys"),
+                h1.get("sells"),
+                p.get("pairCreatedAt"),
+                age_min,
+                holder_count,
+            ))
 
             new_status = "active"
-            next_ts = now_ts + get_next_interval_sec(age_sec)
+            next_ts = snap_ts + get_next_interval_sec(age_sec)
 
             vol_m5_cur = float((p.get("volume") or {}).get("m5") or 0)
             m5_tx = (p.get("txns") or {}).get("m5") or {}
@@ -679,26 +684,53 @@ def collect_cycle(conn):
                 closed_stagnant += 1
 
             if holder_count is not None:
-                conn.execute(
-                    """
-                    UPDATE tokens
-                    SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?,
-                        next_holder_cp_idx = ?, latest_holder_count = ?
-                    WHERE token_address = ?
-                    """,
-                    (base.get("symbol"), base.get("name"), new_status, next_ts, new_cp_idx, holder_count, addr),
+                token_updates_holders.append(
+                    (base.get("symbol"), base.get("name"), new_status, next_ts, new_cp_idx, holder_count, addr)
                 )
             else:
-                conn.execute(
-                    """
-                    UPDATE tokens
-                    SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?
-                    WHERE token_address = ?
-                    """,
-                    (base.get("symbol"), base.get("name"), new_status, next_ts, addr),
+                token_updates_basic.append(
+                    (base.get("symbol"), base.get("name"), new_status, next_ts, addr)
                 )
 
-    conn.commit()
+        # Scrittura batch rapida su SQLite senza I/O di rete
+        if missing_dead:
+            conn.executemany("UPDATE tokens SET status = 'dead' WHERE token_address = ?", missing_dead)
+        if missing_resched:
+            conn.executemany("UPDATE tokens SET next_snapshot_at = ? WHERE token_address = ?", missing_resched)
+        if snap_rows:
+            conn.executemany(
+                """
+                INSERT INTO snapshots (
+                    collected_at_utc, token_address, pair_address, dex_id,
+                    price_usd, price_native, liquidity_usd, fdv, market_cap,
+                    volume_m5, volume_h1, volume_h24,
+                    buys_m5, sells_m5, buys_h1, sells_h1,
+                    pair_created_at, age_minutes, holder_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                snap_rows,
+            )
+            inserted += len(snap_rows)
+        if token_updates_holders:
+            conn.executemany(
+                """
+                UPDATE tokens
+                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?,
+                    next_holder_cp_idx = ?, latest_holder_count = ?
+                WHERE token_address = ?
+                """,
+                token_updates_holders,
+            )
+        if token_updates_basic:
+            conn.executemany(
+                """
+                UPDATE tokens
+                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?
+                WHERE token_address = ?
+                """,
+                token_updates_basic,
+            )
+        conn.commit()
     logging.info(
         "Ciclo OK | snap:%d | grad_ws:%d | grad_fb:%d | boosts:%d | rc:%d | helius:%d | chiusi d:%d s:%d c:%d",
         inserted, grad_added, fb_queued, boost_hits, rc_count, helius_calls,
