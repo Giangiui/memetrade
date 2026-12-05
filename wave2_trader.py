@@ -1,11 +1,16 @@
 from __future__ import annotations
 
+import contextlib
+import errno
+import fcntl
 import html
 import json
 import os
 import random
 import shutil
+import signal
 import sqlite3
+import sys
 import threading
 import time
 import urllib.request
@@ -18,6 +23,7 @@ NL = chr(10)
 BASE_DIR = "/home/azureuser/memecoin_bot"
 SRC_DB = os.path.join(BASE_DIR, "memecoins.db")
 LAT_DB = os.path.join(BASE_DIR, "wave2_latency.db")
+LOCK_PATH = os.environ.get("WAVE2_LOCK_PATH", os.path.join(BASE_DIR, "wave2_trader.lock"))
 EUR_USD = float(os.environ.get("EUR_USD", str(pt.EUR_USD)))
 START_CAPITAL = 1000.0
 HOLD_SECONDS = 25 * 60
@@ -46,6 +52,7 @@ from wallets_config import WALLETS
 _PENDING_CLOSES: list[dict] = []
 _CLOSE_RETRY_STATE: dict[tuple[str, int], dict] = {}
 _DEX_STATUS_CACHE: dict[str, tuple[float, tuple[str, float, float]]] = {}
+_STOP_EVENT = threading.Event()
 _W_ICONS = {"W1": "🤖", "W2": "🧪", "W3": "⚖️", "W4": "🎯", "W5": "⚡", "W6": "🔥"}
 _SEP = "──────────"
 
@@ -233,9 +240,139 @@ def get_cash(conn: sqlite3.Connection) -> float:
     return float(row[0]) if row else START_CAPITAL
 
 
-def set_cash(conn: sqlite3.Connection, val: float) -> None:
+def set_cash(conn: sqlite3.Connection, val: float, commit: bool = True) -> None:
     conn.execute("INSERT OR REPLACE INTO state(key, value) VALUES('cash_eur', ?)", (f"{val:.6f}",))
-    conn.commit()
+    if commit:
+        conn.commit()
+
+
+@contextlib.contextmanager
+def _wallet_tx(conn: sqlite3.Connection):
+    """Esegue un'operazione wallet in una singola transazione SQLite BEGIN IMMEDIATE."""
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("BEGIN IMMEDIATE")
+    try:
+        yield
+        if conn.in_transaction:
+            conn.commit()
+    except BaseException:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+
+
+def _acquire_instance_lock(lock_path: str | None = None):
+    """Acquisisce un lock esclusivo non bloccante per impedire istanze concorrenti."""
+    path = lock_path or LOCK_PATH
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    fd = os.open(path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        if exc.errno in (errno.EACCES, errno.EAGAIN):
+            existing_pid = ""
+            try:
+                existing_pid = os.read(fd, 64).decode("utf-8", errors="ignore").strip()
+            except Exception:
+                pass
+            os.close(fd)
+            log(f"Altra istanza wave2_trader gia attiva (lock={path}, pid={existing_pid or '?'}). Esco.")
+            return None
+        os.close(fd)
+        raise
+    lock_f = os.fdopen(fd, "r+", encoding="utf-8")
+    lock_f.seek(0)
+    lock_f.truncate()
+    lock_f.write(f"{os.getpid()}\n")
+    lock_f.flush()
+    return lock_f
+
+
+def _release_instance_lock(lock_f) -> None:
+    if lock_f is None:
+        return
+    try:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_UN)
+    except Exception:
+        pass
+    try:
+        lock_f.close()
+    except Exception:
+        pass
+
+
+def _open_position_atomic(
+    conn: sqlite3.Connection,
+    addr: str,
+    sym: str,
+    now_ts: float,
+    exit_due_ts: float,
+    sz: float,
+    entry_px_jup: float,
+    tok_raw: int,
+    liq: float,
+    vol5: float,
+    avg_trade: float,
+    buy_ratio: float,
+    age: float | None,
+    imp: float,
+    grads_1h: int,
+    avg_vol5_1h: float,
+) -> int | None:
+    """Inserisce posizione OPEN e scala cash_eur atomicamente nella stessa transazione."""
+    if sz <= 0 or tok_raw <= 0:
+        return None
+    with _wallet_tx(conn):
+        if conn.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone():
+            conn.rollback()
+            return None
+        cash = get_cash(conn)
+        if cash < sz:
+            conn.rollback()
+            return None
+        cur = conn.execute(
+            "INSERT INTO positions(token,symbol,status,entry_ts,exit_due_ts,size_eur,entry_px,"
+            "token_amount_raw,rem_token_raw,liq_usd,vol5_usd,avg_trade,buy_ratio,age_min,"
+            "entry_impact_pct,grads_1h,avg_vol5_1h) VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                addr, sym, now_ts, exit_due_ts, sz, entry_px_jup,
+                tok_raw, tok_raw, liq, vol5, avg_trade,
+                buy_ratio, age, imp, grads_1h, avg_vol5_1h,
+            ),
+        )
+        if cur.rowcount != 1 or not cur.lastrowid:
+            conn.rollback()
+            return None
+        pos_id = int(cur.lastrowid)
+        set_cash(conn, cash - sz, commit=False)
+    return pos_id
+
+
+def _apply_scale_tranche(
+    conn: sqlite3.Connection,
+    pos_id: int,
+    tranche_col: str,
+    sell_raw: int,
+    got_eur: float,
+) -> bool:
+    """Applica uno scaling parziale W2 su posizione OPEN e aggiorna cash_eur atomicamente."""
+    if tranche_col not in ("t1_done", "t2_done") or sell_raw <= 0 or got_eur < 0:
+        return False
+    with _wallet_tx(conn):
+        cur = conn.execute(
+            f"UPDATE positions SET rem_token_raw = rem_token_raw - ?, "
+            f"realized_eur = COALESCE(realized_eur, 0.0) + ?, {tranche_col} = 1 "
+            f"WHERE id = ? AND status = 'OPEN' AND COALESCE({tranche_col}, 0) = 0 AND rem_token_raw >= ?",
+            (sell_raw, got_eur, pos_id, sell_raw),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            return False
+        set_cash(conn, get_cash(conn) + got_eur, commit=False)
+    return True
 
 
 def wallet_closed_summary(
@@ -606,18 +743,19 @@ def _commit_position_close(
     pnl_eur = total_out - size_eur
     pnl_pct = (pnl_eur / size_eur) * 100.0 if size_eur > 0 else 0.0
 
-    cur = conn.execute(
-        "UPDATE positions SET status='CLOSED', exit_ts=?, exit_px=?, rem_token_raw=0, "
-        "out_eur=?, pnl_eur=?, pnl_pct=?, exit_reason=? WHERE id=? AND status='OPEN'",
-        (now_ts, exit_px, total_out, pnl_eur, pnl_pct, exit_reason, pos_id),
-    )
-    if cur.rowcount != 1:
-        conn.rollback()
-        _CLOSE_RETRY_STATE.pop((wk, pos_id), None)
-        log(f"{wk} CLOSE_SKIP #{pos_id} {sym} non piu OPEN")
-        return False
+    with _wallet_tx(conn):
+        cur = conn.execute(
+            "UPDATE positions SET status='CLOSED', exit_ts=?, exit_px=?, rem_token_raw=0, "
+            "out_eur=?, pnl_eur=?, pnl_pct=?, exit_reason=? WHERE id=? AND status='OPEN'",
+            (now_ts, exit_px, total_out, pnl_eur, pnl_pct, exit_reason, pos_id),
+        )
+        if cur.rowcount != 1:
+            conn.rollback()
+            _CLOSE_RETRY_STATE.pop((wk, pos_id), None)
+            log(f"{wk} CLOSE_SKIP #{pos_id} {sym} non piu OPEN")
+            return False
 
-    set_cash(conn, get_cash(conn) + final_eur)
+        set_cash(conn, get_cash(conn) + final_eur, commit=False)
     _CLOSE_RETRY_STATE.pop((wk, pos_id), None)
     log(f"{wk} CLOSE #{pos_id} {sym} ({exit_reason}) pnl={pnl_eur:+.2f}e ({pnl_pct:+.1f}%)")
 
@@ -657,16 +795,18 @@ def close_full_position(
     if q and int(q.get("outAmount", 0)) > 0:
         out_usdc_raw = int(q["outAmount"])
         impact = _parse_impact(q)
-        schedule_latency_check(
-            lat_conn, wk, pos_id, token, "SELL", size_eur,
-            token, pt.USDC_MINT, rem_int, out_usdc_raw, impact,
-        )
         final_eur = (out_usdc_raw / 1e6) / EUR_USD
         exit_px = (out_usdc_raw / 1e6) / (rem_int / 1e6)
-        return _commit_position_close(
+        if _commit_position_close(
             wcfg, conn, pos_id, token, sym, size_eur,
             realized_eur, final_eur, exit_px, now_ts, base_reason,
-        )
+        ):
+            schedule_latency_check(
+                lat_conn, wk, pos_id, token, "SELL", size_eur,
+                token, pt.USDC_MINT, rem_int, out_usdc_raw, impact,
+            )
+            return True
+        return False
 
     if rstate is None:
         rstate = {
@@ -755,6 +895,8 @@ def maybe_scale_w2(
         "FROM positions WHERE status='OPEN'"
     ).fetchall()
     for pos_id, token, sym, size_eur, entry_px, init_raw, rem_raw, realized_eur, t1, t2, exit_due_ts in rows:
+        if _STOP_EVENT.is_set():
+            break
         if exit_due_ts <= now_s or (wcfg["key"], pos_id) in _CLOSE_RETRY_STATE:
             continue
         cur_px = dex_prices.get(token, 0.0)
@@ -767,39 +909,29 @@ def maybe_scale_w2(
             if q and int(q.get("outAmount", 0)) > 0:
                 out_raw = int(q["outAmount"])
                 got_eur = (out_raw / 1e6) / EUR_USD
-                schedule_latency_check(
-                    lat_conn, "W2", pos_id, token, "SCALE1", size_eur * 0.40,
-                    token, pt.USDC_MINT, sell_raw, out_raw, _parse_impact(q),
-                )
-                rem_raw -= sell_raw
-                realized_eur = float(realized_eur or 0.0) + got_eur
-                t1 = 1
-                conn.execute(
-                    "UPDATE positions SET rem_token_raw=?, realized_eur=?, t1_done=1 WHERE id=?",
-                    (rem_raw, realized_eur, pos_id),
-                )
-                conn.commit()
-                set_cash(conn, get_cash(conn) + got_eur)
-                log(f"W2 SCALE1 (40%@+80%) #{pos_id} {sym} +{got_eur:.2f}e")
+                if _apply_scale_tranche(conn, pos_id, "t1_done", sell_raw, got_eur):
+                    rem_raw -= sell_raw
+                    realized_eur = float(realized_eur or 0.0) + got_eur
+                    t1 = 1
+                    schedule_latency_check(
+                        lat_conn, "W2", pos_id, token, "SCALE1", size_eur * 0.40,
+                        token, pt.USDC_MINT, sell_raw, out_raw, _parse_impact(q),
+                    )
+                    log(f"W2 SCALE1 (40%@+80%) #{pos_id} {sym} +{got_eur:.2f}e")
         if not t2 and mult >= 2.50 and rem_raw > 0:
             sell_raw = min(int(init_raw * 0.30), int(rem_raw))
             q = pt.jupiter_quote(token, pt.USDC_MINT, sell_raw, use_cache=False)
             if q and int(q.get("outAmount", 0)) > 0:
                 out_raw = int(q["outAmount"])
                 got_eur = (out_raw / 1e6) / EUR_USD
-                schedule_latency_check(
-                    lat_conn, "W2", pos_id, token, "SCALE2", size_eur * 0.30,
-                    token, pt.USDC_MINT, sell_raw, out_raw, _parse_impact(q),
-                )
-                rem_raw -= sell_raw
-                realized_eur = float(realized_eur or 0.0) + got_eur
-                conn.execute(
-                    "UPDATE positions SET rem_token_raw=?, realized_eur=?, t2_done=1 WHERE id=?",
-                    (rem_raw, realized_eur, pos_id),
-                )
-                conn.commit()
-                set_cash(conn, get_cash(conn) + got_eur)
-                log(f"W2 SCALE2 (30%@+150%) #{pos_id} {sym} +{got_eur:.2f}e")
+                if _apply_scale_tranche(conn, pos_id, "t2_done", sell_raw, got_eur):
+                    rem_raw -= sell_raw
+                    realized_eur = float(realized_eur or 0.0) + got_eur
+                    schedule_latency_check(
+                        lat_conn, "W2", pos_id, token, "SCALE2", size_eur * 0.30,
+                        token, pt.USDC_MINT, sell_raw, out_raw, _parse_impact(q),
+                    )
+                    log(f"W2 SCALE2 (30%@+150%) #{pos_id} {sym} +{got_eur:.2f}e")
 
 
 def check_vm_resources(last_alert_ts: float, now_ts: float) -> float:
@@ -858,313 +990,190 @@ def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> No
 
 
 def main() -> None:
-    start_ts = time.time()
-    conns = {w["key"]: init_wallet_db(w["db"]) for w in WALLETS}
-    lat_conn = init_latency_db(LAT_DB)
-    cb_notified: dict[str, str] = {}
-    last_sig_ts = 0.0
-    last_dex_ts = 0.0
-    last_vm_ts = 0.0
-    last_vm_alert = 0.0
-    last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
+    lock_file = _acquire_instance_lock()
+    if lock_file is None:
+        sys.exit(1)
 
-    log("Avvio 🌊 2.3 Engine (W1-W3 PresetA + W4 PresetB 25m + W5 Retail+DP 15m | Latency 3s)")
-    import wave2_ui
-    w_body = NL.join(wave2_ui.build_w2_wallet_message().splitlines()[1:])
-    pt.send_telegram(NL.join([
-        "🚀 <b>Paper Trader [🌊 2.3] avviato</b>",
-        "🤖 <b>W1</b>: Baseline 10€ fissi | Hold: 25m",
-        "🧪 <b>W2</b>: Scale3T (40%@+80%, 30%@+150%) | Hold: 25m",
-        "⚖️ <b>W3</b>: Tier 5/10/15€ (Liq/Vol5) | Hold: 25m",
-        "🎯 <b>W4</b>: Preset B (Liq ≥ $38k, AvgTx ≥ $200) | 10€ | Hold: 25m",
-        "⚡ <b>W5</b>: Retail+DexPaid (Liq ≥ $12k, Vol5 ≥ $10k, AvgTx $35–$80, BuyR 52–65%) | 10€ | Hold: 15m",
-        "🔥 <b>W6</b>: RetailFrenzy (Liq ≥ $15k, Vol5 ≥ $40k, TX5 ≥ 250, AvgTx $30–$80, BuyR 52–68%, SL -20%) | 10€ | Hold: 15m",
-        w_body,
-    ]))
+    _STOP_EVENT.clear()
 
-    last_summary_ts = 0.0
-    _n1_scan_cnt = 0
-    _w2_scan_cnt = 0
-    _rej_scan_cnt = {}
-    _seen_n1_keys = set()
-    _w5_pass_cnt = 0
-    _w5_rej_cnt = {}
-    _seen_w5_keys = set()
-    _w6_pass_cnt = 0
-    _w6_rej_cnt = {}
-    _seen_w6_keys = set()
-    def _log_scan_summary(
-        now_ts_v: float,
-        by_tok_v: dict,
-        grads_v: int,
-        n1_v: int,
-        w2_v: int,
-        rej_v: dict,
-        op_v: dict,
-        w5_p: int = 0,
-        w5_r: dict | None = None,
-        w6_p: int = 0,
-        w6_r: dict | None = None,
-    ) -> None:
-        stamp = datetime.fromtimestamp(now_ts_v, tz=ROME_TZ).strftime("%Y-%m-%d %H:%M:%S")
-        rej_str = ", ".join(f"{k}:{v}" for k, v in sorted(rej_v.items())) or "none"
-        w5_r_str = ", ".join(f"{k}:{v}" for k, v in sorted((w5_r or {}).items())) or "none"
-        w6_r_str = ", ".join(f"{k}:{v}" for k, v in sorted((w6_r or {}).items())) or "none"
-        op_str = ", ".join(f"{k}:{v}" for k, v in sorted(op_v.items()))
-        line = (
-            f"[WAVE2_SCAN {stamp}] tokens={len(by_tok_v)} grads_1h={grads_v} "
-            f"n1={n1_v} w2_pass={w2_v} w5_pass={w5_p} w6_pass={w6_p} "
-            f"open=[{op_str}] rej=[{rej_str}] w5_rej=[{w5_r_str}] w6_rej=[{w6_r_str}]"
-        )
-        print(line, flush=True)
-        try:
-            with open("/home/azureuser/memecoin_bot/wave2_trader.log", "a", encoding="utf-8") as lf:
-                lf.write(line + NL)
-        except Exception:
-            pass
+    def _on_stop_signal(_signum, _frame) -> None:
+        _STOP_EVENT.set()
 
-    last_summary_ts = 0.0
-    while True:
-        now_ts = time.time()
-        try:
-            # 1. Chiudi posizioni scadute o con chiusura pendente su tutti i wallet
-            for w in WALLETS:
-                wk = w["key"]
-                c = conns[wk]
-                pending_ids = [pid for (pwk, pid) in _CLOSE_RETRY_STATE if pwk == wk]
-                if pending_ids:
-                    ph = ",".join("?" for _ in pending_ids)
-                    due = c.execute(
-                        "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
-                        f"FROM positions WHERE status='OPEN' AND (exit_due_ts <= ? OR id IN ({ph}))",
-                        (now_ts, *pending_ids),
-                    ).fetchall()
-                    due_ids = {r[0] for r in due}
-                    for pid in pending_ids:
-                        if pid not in due_ids:
-                            _CLOSE_RETRY_STATE.pop((wk, pid), None)
-                else:
-                    due = c.execute(
-                        "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
-                        "FROM positions WHERE status='OPEN' AND exit_due_ts <= ?",
-                        (now_ts,),
-                    ).fetchall()
-                def_reason = "TIME_15M" if wk in ("W5", "W6") else "TIME_25M"
-                for row in due:
-                    pos_id = row[0]
-                    rstate = _CLOSE_RETRY_STATE.get((wk, pos_id))
-                    if rstate and now_ts < rstate["next_retry_ts"]:
-                        continue
-                    close_full_position(w, c, lat_conn, row, now_ts, def_reason)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    signal.signal(signal.SIGTERM, _on_stop_signal)
+    signal.signal(signal.SIGINT, _on_stop_signal)
 
-            # 2. Scaling out live su W2 ogni 10s
-            if now_ts - last_dex_ts >= DEX_PRICE_INTERVAL:
-                last_dex_ts = now_ts
-                w2_open = [r[0] for r in conns["W2"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()]
-                w6_open = [r[0] for r in conns["W6"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()] if "W6" in conns else []
-                watch_toks = list(set(w2_open + w6_open))
-                if watch_toks:
-                    px_map = fetch_dex_prices(watch_toks)
-                    if w2_open:
-                        maybe_scale_w2(WALLETS[1], conns["W2"], lat_conn, px_map)
-                    if w6_open:
-                        w6_cfg_sl = next((w for w in WALLETS if w["key"] == "W6"), None)
-                        if w6_cfg_sl:
-                            maybe_sl_w6(w6_cfg_sl, conns["W6"], lat_conn, px_map, now_ts)
+    conns: dict[str, sqlite3.Connection] = {}
+    lat_conn: sqlite3.Connection | None = None
+    try:
+        start_ts = time.time()
+        conns = {w["key"]: init_wallet_db(w["db"]) for w in WALLETS}
+        lat_conn = init_latency_db(LAT_DB)
+        cb_notified: dict[str, str] = {}
+        last_sig_ts = 0.0
+        last_dex_ts = 0.0
+        last_vm_ts = 0.0
+        last_vm_alert = 0.0
+        last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
 
-            # 3. Scansione nuovi segnali sincronizzati ogni 5s
-            if now_ts - last_sig_ts >= SIGNAL_INTERVAL:
-                last_sig_ts = now_ts
-                by_token, meta, grads_1h, avg_vol5_1h = fetch_market_data(now_ts)
+        log("Avvio 🌊 2.3 Engine (W1-W3 PresetA + W4 PresetB 25m + W5 Retail+DP 15m | Latency 3s)")
+        import wave2_ui
+        w_body = NL.join(wave2_ui.build_w2_wallet_message().splitlines()[1:])
+        pt.send_telegram(NL.join([
+            "🚀 <b>Paper Trader [🌊 2.3] avviato</b>",
+            "🤖 <b>W1</b>: Baseline 10€ fissi | Hold: 25m",
+            "🧪 <b>W2</b>: Scale3T (40%@+80%, 30%@+150%) | Hold: 25m",
+            "⚖️ <b>W3</b>: Tier 5/10/15€ (Liq/Vol5) | Hold: 25m",
+            "🎯 <b>W4</b>: Preset B (Liq ≥ $38k, AvgTx ≥ $200) | 10€ | Hold: 25m",
+            "⚡ <b>W5</b>: Retail+DexPaid (Liq ≥ $12k, Vol5 ≥ $10k, AvgTx $35–$80, BuyR 52–65%) | 10€ | Hold: 15m",
+            "🔥 <b>W6</b>: RetailFrenzy (Liq ≥ $15k, Vol5 ≥ $40k, TX5 ≥ 250, AvgTx $30–$80, BuyR 52–68%, SL -20%) | 10€ | Hold: 15m",
+            w_body,
+        ]))
 
-                # Stato circuit breaker per wallet
-                cb_state = {}
+        last_summary_ts = 0.0
+        _n1_scan_cnt = 0
+        _w2_scan_cnt = 0
+        _rej_scan_cnt = {}
+        _seen_n1_keys = set()
+        _w5_pass_cnt = 0
+        _w5_rej_cnt = {}
+        _seen_w5_keys = set()
+        _w6_pass_cnt = 0
+        _w6_rej_cnt = {}
+        _seen_w6_keys = set()
+        def _log_scan_summary(
+            now_ts_v: float,
+            by_tok_v: dict,
+            grads_v: int,
+            n1_v: int,
+            w2_v: int,
+            rej_v: dict,
+            op_v: dict,
+            w5_p: int = 0,
+            w5_r: dict | None = None,
+            w6_p: int = 0,
+            w6_r: dict | None = None,
+        ) -> None:
+            stamp = datetime.fromtimestamp(now_ts_v, tz=ROME_TZ).strftime("%Y-%m-%d %H:%M:%S")
+            rej_str = ", ".join(f"{k}:{v}" for k, v in sorted(rej_v.items())) or "none"
+            w5_r_str = ", ".join(f"{k}:{v}" for k, v in sorted((w5_r or {}).items())) or "none"
+            w6_r_str = ", ".join(f"{k}:{v}" for k, v in sorted((w6_r or {}).items())) or "none"
+            op_str = ", ".join(f"{k}:{v}" for k, v in sorted(op_v.items()))
+            line = (
+                f"[WAVE2_SCAN {stamp}] tokens={len(by_tok_v)} grads_1h={grads_v} "
+                f"n1={n1_v} w2_pass={w2_v} w5_pass={w5_p} w6_pass={w6_p} "
+                f"open=[{op_str}] rej=[{rej_str}] w5_rej=[{w5_r_str}] w6_rej=[{w6_r_str}]"
+            )
+            print(line, flush=True)
+            try:
+                with open("/home/azureuser/memecoin_bot/wave2_trader.log", "a", encoding="utf-8") as lf:
+                    lf.write(line + NL)
+            except Exception:
+                pass
+
+        last_summary_ts = 0.0
+        while not _STOP_EVENT.is_set():
+            now_ts = time.time()
+            try:
+                # 1. Chiudi posizioni scadute o con chiusura pendente su tutti i wallet
                 for w in WALLETS:
                     wk = w["key"]
-                    _trig_cb, cb_shadow_reason = record_circuit_breaker_shadow(conns[wk], now_ts)
-                    cb_state[wk] = (False, cb_shadow_reason)
+                    c = conns[wk]
+                    pending_ids = [pid for (pwk, pid) in _CLOSE_RETRY_STATE if pwk == wk]
+                    if pending_ids:
+                        ph = ",".join("?" for _ in pending_ids)
+                        due = c.execute(
+                            "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
+                            f"FROM positions WHERE status='OPEN' AND (exit_due_ts <= ? OR id IN ({ph}))",
+                            (now_ts, *pending_ids),
+                        ).fetchall()
+                        due_ids = {r[0] for r in due}
+                        for pid in pending_ids:
+                            if pid not in due_ids:
+                                _CLOSE_RETRY_STATE.pop((wk, pid), None)
+                    else:
+                        due = c.execute(
+                            "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
+                            "FROM positions WHERE status='OPEN' AND exit_due_ts <= ?",
+                            (now_ts,),
+                        ).fetchall()
+                    def_reason = "TIME_15M" if wk in ("W5", "W6") else "TIME_25M"
+                    for row in due:
+                        pos_id = row[0]
+                        rstate = _CLOSE_RETRY_STATE.get((wk, pos_id))
+                        if rstate and now_ts < rstate["next_retry_ts"]:
+                            continue
+                        close_full_position(w, c, lat_conn, row, now_ts, def_reason)
 
-                for addr, series in by_token.items():
-                    ok, sig = pt.check_n1_signal(series, start_ts, now_ts)
-                    if not ok:
-                        continue
-                    tmeta = meta.get(addr, {})
-                    f_ok, f_rsn = passes_wave2_filters(series, sig, tmeta)
-                    _ev_key = (addr, series[-1]["ts"])
-                    if _ev_key not in _seen_n1_keys:
-                        _seen_n1_keys.add(_ev_key)
-                        _n1_scan_cnt += 1
-                        if f_ok:
-                            _w2_scan_cnt += 1
-                        else:
-                            _rk = f_rsn or "other"
-                            _rej_scan_cnt[_rk] = _rej_scan_cnt.get(_rk, 0) + 1
-                    if not f_ok:
-                        continue
+                # 2. Scaling out live su W2 ogni 10s
+                if not _STOP_EVENT.is_set() and now_ts - last_dex_ts >= DEX_PRICE_INTERVAL:
+                    last_dex_ts = now_ts
+                    w2_open = [r[0] for r in conns["W2"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()]
+                    w6_open = [r[0] for r in conns["W6"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()] if "W6" in conns else []
+                    watch_toks = list(set(w2_open + w6_open))
+                    if watch_toks:
+                        px_map = fetch_dex_prices(watch_toks)
+                        if w2_open:
+                            maybe_scale_w2(WALLETS[1], conns["W2"], lat_conn, px_map)
+                        if w6_open:
+                            w6_cfg_sl = next((w for w in WALLETS if w["key"] == "W6"), None)
+                            if w6_cfg_sl:
+                                maybe_sl_w6(w6_cfg_sl, conns["W6"], lat_conn, px_map, now_ts)
 
-                    # Verifica se almeno un wallet puo entrare
-                    eligible = []
+                # 3. Scansione nuovi segnali sincronizzati ogni 5s
+                if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:
+                    last_sig_ts = now_ts
+                    by_token, meta, grads_1h, avg_vol5_1h = fetch_market_data(now_ts)
+
+                    # Stato circuit breaker per wallet
+                    cb_state = {}
                     for w in WALLETS:
                         wk = w["key"]
-                        if wk in ("W5", "W6"):
-                            continue
-                        if cb_state[wk][0]:
-                            continue
-                        if wk == "W4" and (sig["liq"] < 38000.0 or sig["avg_trade"] < 200.0):
-                            continue
-                        c = conns[wk]
-                        already = c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
-                        if already:
-                            continue
-                        sz = tier_size_w3(sig["liq"], series[-1]["vol5"]) if wk == "W3" else 10.0
-                        if get_cash(c) >= sz:
-                            eligible.append((w, sz))
-                    if not eligible:
-                        continue
+                        _trig_cb, cb_shadow_reason = record_circuit_breaker_shadow(conns[wk], now_ts)
+                        cb_state[wk] = (False, cb_shadow_reason)
 
-                    # Quote base 10e + Round-Trip anti-honeypot Jupiter
-                    base_usdc_raw = int(round(10.0 * EUR_USD * 1e6))
-                    q_buy = pt.jupiter_quote(pt.USDC_MINT, addr, base_usdc_raw, use_cache=False)
-                    if not q_buy:
-                        continue
-                    tok_raw_10 = int(q_buy.get("outAmount", 0))
-                    if tok_raw_10 <= 0:
-                        continue
-                    q_rt = pt.jupiter_quote(addr, pt.USDC_MINT, tok_raw_10, use_cache=False)
-                    if not q_rt:
-                        log(f"SKIP {tmeta.get('symbol')} round-trip sell failed")
-                        continue
-                    back_usdc = int(q_rt.get("outAmount", 0))
-                    if back_usdc < base_usdc_raw * (1.0 - MAX_ROUNDTRIP_LOSS):
-                        log(f"SKIP {tmeta.get('symbol')} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
-                        continue
-
-                    imp_10 = _parse_impact(q_buy)
-                    last = series[-1]
-                    sym = tmeta.get("symbol", addr[:6])
-
-                    opened_entries = []
-                    for w, sz in eligible:
-                        wk = w["key"]
-                        c = conns[wk]
-                        if abs(sz - 10.0) < 0.01:
-                            t_raw = tok_raw_10
-                            imp = imp_10
-                            in_usdc_raw = base_usdc_raw
-                        else:
-                            in_usdc_raw = int(round(sz * EUR_USD * 1e6))
-                            q_sz = pt.jupiter_quote(pt.USDC_MINT, addr, in_usdc_raw, use_cache=False)
-                            if not q_sz or int(q_sz.get("outAmount", 0)) <= 0:
-                                continue
-                            t_raw = int(q_sz["outAmount"])
-                            imp = _parse_impact(q_sz)
-
-                        entry_px_jup = (sz * EUR_USD) / (t_raw / 1e6)
-                        cur = c.execute(
-                            "INSERT INTO positions(token,symbol,status,entry_ts,exit_due_ts,size_eur,entry_px,"
-                            "token_amount_raw,rem_token_raw,liq_usd,vol5_usd,avg_trade,buy_ratio,age_min,"
-                            "entry_impact_pct,grads_1h,avg_vol5_1h) VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (
-                                addr, sym, now_ts, now_ts + HOLD_SECONDS, sz, entry_px_jup,
-                                t_raw, t_raw, sig["liq"], last["vol5"], sig["avg_trade"],
-                                sig["buy_ratio"], last.get("age"), imp, grads_1h, avg_vol5_1h,
-                            ),
-                        )
-                        pos_id = cur.lastrowid
-                        c.commit()
-                        set_cash(c, get_cash(c) - sz)
-                        schedule_latency_check(
-                            lat_conn, wk, pos_id, addr, "BUY", sz,
-                            pt.USDC_MINT, addr, in_usdc_raw, t_raw, imp,
-                        )
-                        log(f"{wk} OPEN #{pos_id} {sym} sz={sz:.0f}e px={entry_px_jup:.8f} imp={imp:.2f}% age={last.get('age')}")
-                        opened_entries.append({"wk": wk, "id": pos_id, "sz": sz})
-                    _send_unified_open(addr, sym, sig, last, opened_entries)
-
-
-                # 4. Motore indipendente W5 [Retail + DexPaid | Hold 15m]
-                w5_cfg = next((w for w in WALLETS if w["key"] == "W5"), None)
-                if w5_cfg and not cb_state.get("W5", (False, ""))[0]:
-                    c5 = conns["W5"]
                     for addr, series in by_token.items():
+                        if _STOP_EVENT.is_set():
+                            break
+                        ok, sig = pt.check_n1_signal(series, start_ts, now_ts)
+                        if not ok:
+                            continue
                         tmeta = meta.get(addr, {})
-                        ok5, sig5 = check_w5_retail_dexpaid(series, tmeta, start_ts=start_ts, now_ts=now_ts)
-                        _w5_rsn = sig5.get("reason", "") if not ok5 else "ok"
-                        if series and _w5_rsn not in ("empty", "src", "pre_start", "stale"):
-                            _w5_ev = (addr, series[-1]["ts"])
-                            if _w5_ev not in _seen_w5_keys:
-                                _seen_w5_keys.add(_w5_ev)
-                                if ok5:
-                                    _w5_pass_cnt += 1
-                                else:
-                                    _w5_rej_cnt[_w5_rsn] = _w5_rej_cnt.get(_w5_rsn, 0) + 1
-                        if not ok5:
-                            continue
-                        if c5.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone():
-                            continue
-                        if get_cash(c5) < 10.0:
-                            continue
-                        base_usdc_raw = int(round(10.0 * EUR_USD * 1e6))
-                        q_buy = pt.jupiter_quote(pt.USDC_MINT, addr, base_usdc_raw, use_cache=False)
-                        if not q_buy:
-                            continue
-                        tok_raw_10 = int(q_buy.get("outAmount", 0))
-                        if tok_raw_10 <= 0:
-                            continue
-                        q_rt = pt.jupiter_quote(addr, pt.USDC_MINT, tok_raw_10, use_cache=False)
-                        if not q_rt:
-                            log(f"W5 SKIP {tmeta.get('symbol')} round-trip sell failed")
-                            continue
-                        back_usdc = int(q_rt.get("outAmount", 0))
-                        if back_usdc < base_usdc_raw * (1.0 - MAX_ROUNDTRIP_LOSS):
-                            log(f"W5 SKIP {tmeta.get('symbol')} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
-                            continue
-                        imp_10 = _parse_impact(q_buy)
-                        last = series[-1]
-                        sym = tmeta.get("symbol", addr[:6])
-                        entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / 1e6)
-                        cur5 = c5.execute(
-                            "INSERT INTO positions(token,symbol,status,entry_ts,exit_due_ts,size_eur,entry_px,"
-                            "token_amount_raw,rem_token_raw,liq_usd,vol5_usd,avg_trade,buy_ratio,age_min,"
-                            "entry_impact_pct,grads_1h,avg_vol5_1h) VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (
-                                addr, sym, now_ts, now_ts + HOLD_SECONDS_W5, 10.0, entry_px_jup,
-                                tok_raw_10, tok_raw_10, sig5["liq"], last["vol5"], sig5["avg_trade"],
-                                sig5["buy_ratio"], last.get("age"), imp_10, grads_1h, avg_vol5_1h,
-                            ),
-                        )
-                        pos_id = cur5.lastrowid
-                        c5.commit()
-                        set_cash(c5, get_cash(c5) - 10.0)
-                        schedule_latency_check(
-                            lat_conn, "W5", pos_id, addr, "BUY", 10.0,
-                            pt.USDC_MINT, addr, base_usdc_raw, tok_raw_10, imp_10,
-                        )
-                        log(f"W5 OPEN #{pos_id} {sym} sz=10e px={entry_px_jup:.8f} imp={imp_10:.2f}% age={last.get('age')}")
-                        _send_unified_open(addr, sym, sig5, last, [{"wk": "W5", "id": pos_id, "sz": 10.0}])
-
-                # 5. Motore indipendente W6 [Retail Frenzy + N1 | Hold 15m | SL -20%]
-                w6_cfg = next((w for w in WALLETS if w["key"] == "W6"), None)
-                if w6_cfg and not cb_state.get("W6", (False, ""))[0]:
-                    c6 = conns["W6"]
-                    for addr, series in by_token.items():
-                        tmeta = meta.get(addr, {})
-                        ok6, sig6 = check_w6_retail_frenzy(series, tmeta, start_ts=start_ts, now_ts=now_ts)
-                        if not ok6:
-                            if isinstance(sig6, dict):
-                                r6_key = str(sig6.get("reason") or "no_w6").strip()
+                        f_ok, f_rsn = passes_wave2_filters(series, sig, tmeta)
+                        _ev_key = (addr, series[-1]["ts"])
+                        if _ev_key not in _seen_n1_keys:
+                            _seen_n1_keys.add(_ev_key)
+                            _n1_scan_cnt += 1
+                            if f_ok:
+                                _w2_scan_cnt += 1
                             else:
-                                r6_key = str(sig6 or "no_w6").strip()
-                            _w6_rej_cnt[r6_key] = _w6_rej_cnt.get(r6_key, 0) + 1
+                                _rk = f_rsn or "other"
+                                _rej_scan_cnt[_rk] = _rej_scan_cnt.get(_rk, 0) + 1
+                        if not f_ok:
                             continue
-                        w6_k = (addr, int(now_ts // 900))
-                        if w6_k not in _seen_w6_keys:
-                            _seen_w6_keys.add(w6_k)
-                            _w6_pass_cnt += 1
-                        if c6.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone():
+
+                        # Verifica se almeno un wallet puo entrare
+                        eligible = []
+                        for w in WALLETS:
+                            wk = w["key"]
+                            if wk in ("W5", "W6"):
+                                continue
+                            if cb_state[wk][0]:
+                                continue
+                            if wk == "W4" and (sig["liq"] < 38000.0 or sig["avg_trade"] < 200.0):
+                                continue
+                            c = conns[wk]
+                            already = c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
+                            if already:
+                                continue
+                            sz = tier_size_w3(sig["liq"], series[-1]["vol5"]) if wk == "W3" else 10.0
+                            if get_cash(c) >= sz:
+                                eligible.append((w, sz))
+                        if not eligible or _STOP_EVENT.is_set():
                             continue
-                        if get_cash(c6) < 10.0:
-                            continue
+
+                        # Quote base 10e + Round-Trip anti-honeypot Jupiter
                         base_usdc_raw = int(round(10.0 * EUR_USD * 1e6))
                         q_buy = pt.jupiter_quote(pt.USDC_MINT, addr, base_usdc_raw, use_cache=False)
                         if not q_buy:
@@ -1174,75 +1183,225 @@ def main() -> None:
                             continue
                         q_rt = pt.jupiter_quote(addr, pt.USDC_MINT, tok_raw_10, use_cache=False)
                         if not q_rt:
-                            log(f"W6 SKIP {tmeta.get('symbol')} round-trip sell failed")
+                            log(f"SKIP {tmeta.get('symbol')} round-trip sell failed")
                             continue
                         back_usdc = int(q_rt.get("outAmount", 0))
                         if back_usdc < base_usdc_raw * (1.0 - MAX_ROUNDTRIP_LOSS):
-                            log(f"W6 SKIP {tmeta.get('symbol')} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
+                            log(f"SKIP {tmeta.get('symbol')} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
                             continue
+
                         imp_10 = _parse_impact(q_buy)
                         last = series[-1]
                         sym = tmeta.get("symbol", addr[:6])
-                        entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / 1e6)
-                        cur6 = c6.execute(
-                            "INSERT INTO positions(token,symbol,status,entry_ts,exit_due_ts,size_eur,entry_px,"
-                            "token_amount_raw,rem_token_raw,liq_usd,vol5_usd,avg_trade,buy_ratio,age_min,"
-                            "entry_impact_pct,grads_1h,avg_vol5_1h) VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                            (
-                                addr, sym, now_ts, now_ts + HOLD_SECONDS_W6, 10.0, entry_px_jup,
-                                tok_raw_10, tok_raw_10, sig6["liq"], last["vol5"], sig6["avg_trade"],
+
+                        opened_entries = []
+                        for w, sz in eligible:
+                            wk = w["key"]
+                            c = conns[wk]
+                            if abs(sz - 10.0) < 0.01:
+                                t_raw = tok_raw_10
+                                imp = imp_10
+                                in_usdc_raw = base_usdc_raw
+                            else:
+                                in_usdc_raw = int(round(sz * EUR_USD * 1e6))
+                                q_sz = pt.jupiter_quote(pt.USDC_MINT, addr, in_usdc_raw, use_cache=False)
+                                if not q_sz or int(q_sz.get("outAmount", 0)) <= 0:
+                                    continue
+                                t_raw = int(q_sz["outAmount"])
+                                imp = _parse_impact(q_sz)
+
+                            entry_px_jup = (sz * EUR_USD) / (t_raw / 1e6)
+                            pos_id = _open_position_atomic(
+                                c, addr, sym, now_ts, now_ts + HOLD_SECONDS, sz, entry_px_jup,
+                                t_raw, sig["liq"], last["vol5"], sig["avg_trade"],
+                                sig["buy_ratio"], last.get("age"), imp, grads_1h, avg_vol5_1h,
+                            )
+                            if pos_id is None:
+                                continue
+                            schedule_latency_check(
+                                lat_conn, wk, pos_id, addr, "BUY", sz,
+                                pt.USDC_MINT, addr, in_usdc_raw, t_raw, imp,
+                            )
+                            log(f"{wk} OPEN #{pos_id} {sym} sz={sz:.0f}e px={entry_px_jup:.8f} imp={imp:.2f}% age={last.get('age')}")
+                            opened_entries.append({"wk": wk, "id": pos_id, "sz": sz})
+                        _send_unified_open(addr, sym, sig, last, opened_entries)
+
+
+                    # 4. Motore indipendente W5 [Retail + DexPaid | Hold 15m]
+                    w5_cfg = next((w for w in WALLETS if w["key"] == "W5"), None)
+                    if w5_cfg and not cb_state.get("W5", (False, ""))[0] and not _STOP_EVENT.is_set():
+                        c5 = conns["W5"]
+                        for addr, series in by_token.items():
+                            if _STOP_EVENT.is_set():
+                                break
+                            tmeta = meta.get(addr, {})
+                            ok5, sig5 = check_w5_retail_dexpaid(series, tmeta, start_ts=start_ts, now_ts=now_ts)
+                            _w5_rsn = sig5.get("reason", "") if not ok5 else "ok"
+                            if series and _w5_rsn not in ("empty", "src", "pre_start", "stale"):
+                                _w5_ev = (addr, series[-1]["ts"])
+                                if _w5_ev not in _seen_w5_keys:
+                                    _seen_w5_keys.add(_w5_ev)
+                                    if ok5:
+                                        _w5_pass_cnt += 1
+                                    else:
+                                        _w5_rej_cnt[_w5_rsn] = _w5_rej_cnt.get(_w5_rsn, 0) + 1
+                            if not ok5:
+                                continue
+                            if c5.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone():
+                                continue
+                            if get_cash(c5) < 10.0:
+                                continue
+                            base_usdc_raw = int(round(10.0 * EUR_USD * 1e6))
+                            q_buy = pt.jupiter_quote(pt.USDC_MINT, addr, base_usdc_raw, use_cache=False)
+                            if not q_buy:
+                                continue
+                            tok_raw_10 = int(q_buy.get("outAmount", 0))
+                            if tok_raw_10 <= 0:
+                                continue
+                            q_rt = pt.jupiter_quote(addr, pt.USDC_MINT, tok_raw_10, use_cache=False)
+                            if not q_rt:
+                                log(f"W5 SKIP {tmeta.get('symbol')} round-trip sell failed")
+                                continue
+                            back_usdc = int(q_rt.get("outAmount", 0))
+                            if back_usdc < base_usdc_raw * (1.0 - MAX_ROUNDTRIP_LOSS):
+                                log(f"W5 SKIP {tmeta.get('symbol')} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
+                                continue
+                            imp_10 = _parse_impact(q_buy)
+                            last = series[-1]
+                            sym = tmeta.get("symbol", addr[:6])
+                            entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / 1e6)
+                            pos_id = _open_position_atomic(
+                                c5, addr, sym, now_ts, now_ts + HOLD_SECONDS_W5, 10.0, entry_px_jup,
+                                tok_raw_10, sig5["liq"], last["vol5"], sig5["avg_trade"],
+                                sig5["buy_ratio"], last.get("age"), imp_10, grads_1h, avg_vol5_1h,
+                            )
+                            if pos_id is None:
+                                continue
+                            schedule_latency_check(
+                                lat_conn, "W5", pos_id, addr, "BUY", 10.0,
+                                pt.USDC_MINT, addr, base_usdc_raw, tok_raw_10, imp_10,
+                            )
+                            log(f"W5 OPEN #{pos_id} {sym} sz=10e px={entry_px_jup:.8f} imp={imp_10:.2f}% age={last.get('age')}")
+                            _send_unified_open(addr, sym, sig5, last, [{"wk": "W5", "id": pos_id, "sz": 10.0}])
+
+                    # 5. Motore indipendente W6 [Retail Frenzy + N1 | Hold 15m | SL -20%]
+                    w6_cfg = next((w for w in WALLETS if w["key"] == "W6"), None)
+                    if w6_cfg and not cb_state.get("W6", (False, ""))[0] and not _STOP_EVENT.is_set():
+                        c6 = conns["W6"]
+                        for addr, series in by_token.items():
+                            if _STOP_EVENT.is_set():
+                                break
+                            tmeta = meta.get(addr, {})
+                            ok6, sig6 = check_w6_retail_frenzy(series, tmeta, start_ts=start_ts, now_ts=now_ts)
+                            if not ok6:
+                                if isinstance(sig6, dict):
+                                    r6_key = str(sig6.get("reason") or "no_w6").strip()
+                                else:
+                                    r6_key = str(sig6 or "no_w6").strip()
+                                _w6_rej_cnt[r6_key] = _w6_rej_cnt.get(r6_key, 0) + 1
+                                continue
+                            w6_k = (addr, int(now_ts // 900))
+                            if w6_k not in _seen_w6_keys:
+                                _seen_w6_keys.add(w6_k)
+                                _w6_pass_cnt += 1
+                            if c6.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone():
+                                continue
+                            if get_cash(c6) < 10.0:
+                                continue
+                            base_usdc_raw = int(round(10.0 * EUR_USD * 1e6))
+                            q_buy = pt.jupiter_quote(pt.USDC_MINT, addr, base_usdc_raw, use_cache=False)
+                            if not q_buy:
+                                continue
+                            tok_raw_10 = int(q_buy.get("outAmount", 0))
+                            if tok_raw_10 <= 0:
+                                continue
+                            q_rt = pt.jupiter_quote(addr, pt.USDC_MINT, tok_raw_10, use_cache=False)
+                            if not q_rt:
+                                log(f"W6 SKIP {tmeta.get('symbol')} round-trip sell failed")
+                                continue
+                            back_usdc = int(q_rt.get("outAmount", 0))
+                            if back_usdc < base_usdc_raw * (1.0 - MAX_ROUNDTRIP_LOSS):
+                                log(f"W6 SKIP {tmeta.get('symbol')} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
+                                continue
+                            imp_10 = _parse_impact(q_buy)
+                            last = series[-1]
+                            sym = tmeta.get("symbol", addr[:6])
+                            entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / 1e6)
+                            pos_id = _open_position_atomic(
+                                c6, addr, sym, now_ts, now_ts + HOLD_SECONDS_W6, 10.0, entry_px_jup,
+                                tok_raw_10, sig6["liq"], last["vol5"], sig6["avg_trade"],
                                 sig6["buy_ratio"], last.get("age"), imp_10, grads_1h, avg_vol5_1h,
-                            ),
+                            )
+                            if pos_id is None:
+                                continue
+                            schedule_latency_check(
+                                lat_conn, "W6", pos_id, addr, "BUY", 10.0,
+                                pt.USDC_MINT, addr, base_usdc_raw, tok_raw_10, imp_10,
+                            )
+                            log(f"W6 OPEN #{pos_id} {sym} sz=10e px={entry_px_jup:.8f} imp={imp_10:.2f}% age={last.get('age')}")
+                            _send_unified_open(addr, sym, sig6, last, [{"wk": "W6", "id": pos_id, "sz": 10.0}])
+
+                    if now_ts - last_summary_ts >= 900.0:
+                        last_summary_ts = now_ts
+                        _op_map = {
+                            wk: int(conns[wk].execute("SELECT COUNT(*) FROM positions WHERE status='OPEN'").fetchone()[0])
+                            for wk in ("W1", "W2", "W3", "W4", "W5", "W6")
+                        }
+                        _log_scan_summary(
+                            now_ts, by_token, grads_1h, _n1_scan_cnt, _w2_scan_cnt, _rej_scan_cnt, _op_map,
+                            w5_p=_w5_pass_cnt, w5_r=_w5_rej_cnt, w6_p=_w6_pass_cnt, w6_r=_w6_rej_cnt,
                         )
-                        pos_id = cur6.lastrowid
-                        c6.commit()
-                        set_cash(c6, get_cash(c6) - 10.0)
-                        schedule_latency_check(
-                            lat_conn, "W6", pos_id, addr, "BUY", 10.0,
-                            pt.USDC_MINT, addr, base_usdc_raw, tok_raw_10, imp_10,
-                        )
-                        log(f"W6 OPEN #{pos_id} {sym} sz=10e px={entry_px_jup:.8f} imp={imp_10:.2f}% age={last.get('age')}")
-                        _send_unified_open(addr, sym, sig6, last, [{"wk": "W6", "id": pos_id, "sz": 10.0}])
+                        _n1_scan_cnt = 0
+                        _w2_scan_cnt = 0
+                        _rej_scan_cnt = {}
+                        _seen_n1_keys.clear()
+                        _w5_pass_cnt = 0
+                        _w5_rej_cnt = {}
+                        _seen_w5_keys.clear()
+                        _w6_pass_cnt = 0
+                        _w6_rej_cnt = {}
+                        _seen_w6_keys.clear()
 
-                if now_ts - last_summary_ts >= 900.0:
-                    last_summary_ts = now_ts
-                    _op_map = {
-                        wk: int(conns[wk].execute("SELECT COUNT(*) FROM positions WHERE status='OPEN'").fetchone()[0])
-                        for wk in ("W1", "W2", "W3", "W4", "W5", "W6")
-                    }
-                    _log_scan_summary(
-                        now_ts, by_token, grads_1h, _n1_scan_cnt, _w2_scan_cnt, _rej_scan_cnt, _op_map,
-                        w5_p=_w5_pass_cnt, w5_r=_w5_rej_cnt, w6_p=_w6_pass_cnt, w6_r=_w6_rej_cnt,
-                    )
-                    _n1_scan_cnt = 0
-                    _w2_scan_cnt = 0
-                    _rej_scan_cnt = {}
-                    _seen_n1_keys.clear()
-                    _w5_pass_cnt = 0
-                    _w5_rej_cnt = {}
-                    _seen_w5_keys.clear()
-                    _w6_pass_cnt = 0
-                    _w6_rej_cnt = {}
-                    _seen_w6_keys.clear()
+                _flush_unified_closes(conns, now_ts)
 
-            _flush_unified_closes(conns, now_ts)
+                # 4. Controllo risorse VM ogni 5m + riepilogo giornaliero
+                if not _STOP_EVENT.is_set() and now_ts - last_vm_ts >= VM_CHECK_INTERVAL:
+                    last_vm_ts = now_ts
+                    last_vm_alert = check_vm_resources(last_vm_alert, now_ts)
+                    cur_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
+                    if cur_day != last_recap_day:
+                        send_daily_recap(conns, last_recap_day)
+                        last_recap_day = cur_day
 
-            # 4. Controllo risorse VM ogni 5m + riepilogo giornaliero
-            if now_ts - last_vm_ts >= VM_CHECK_INTERVAL:
-                last_vm_ts = now_ts
-                last_vm_alert = check_vm_resources(last_vm_alert, now_ts)
-                cur_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
-                if cur_day != last_recap_day:
-                    send_daily_recap(conns, last_recap_day)
-                    last_recap_day = cur_day
+            except Exception as e:
+                log(f"LOOP ERR: {e}")
+                import html
+                from tg_alerts import send_alert
+                send_alert("wave2_loop_err", f"🚨 <b>ERRORE LOOP WAVE2 TRADER</b>\n<code>{html.escape(str(e))[:300]}</code>", cooldown_sec=900)
 
-        except Exception as e:
-            log(f"LOOP ERR: {e}")
-            import html
-            from tg_alerts import send_alert
-            send_alert("wave2_loop_err", f"🚨 <b>ERRORE LOOP WAVE2 TRADER</b>\n<code>{html.escape(str(e))[:300]}</code>", cooldown_sec=900)
+            _STOP_EVENT.wait(POLL_SECONDS)
 
-        time.sleep(POLL_SECONDS)
+        log("Arresto wave2_trader completato (segnale ricevuto).")
+    finally:
+        if conns:
+            try:
+                _flush_unified_closes(conns, time.time())
+            except Exception:
+                pass
+            for c in conns.values():
+                try:
+                    c.close()
+                except Exception:
+                    pass
+        if lat_conn is not None:
+            with LAT_LOCK:
+                try:
+                    lat_conn.close()
+                except Exception:
+                    pass
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        signal.signal(signal.SIGINT, prev_sigint)
+        _release_instance_lock(lock_file)
 
 
 if __name__ == "__main__":
