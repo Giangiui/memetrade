@@ -70,7 +70,8 @@ def _send_unified_open(addr: str, sym: str, sig: dict, last: dict, opened: list[
         f"Uscita: tra {int((HOLD_SECONDS_W6 if all(x['wk'] == 'W6' for x in opened) else (HOLD_SECONDS_W5 if all(x['wk'] == 'W5' for x in opened) else HOLD_SECONDS)) // 60)}m | Liq: ${sig['liq']:,.0f} | AvgTrd: ${sig['avg_trade']:,.0f} | Buy: {sig['buy_ratio']*100:.0f}%",
         f'🔗 <a href="https://dexscreener.com/solana/{addr}">Grafico DexScreener</a>',
     ]
-    pt.send_telegram(NL.join(lines))
+    entry_mk = {"inline_keyboard": [[{"text": "⏳ Open", "callback_data": "send_open"}]]}
+    pt.send_telegram(NL.join(lines), reply_markup=entry_mk)
 
 
 def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -> None:
