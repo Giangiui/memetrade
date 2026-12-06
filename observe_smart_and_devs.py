@@ -92,6 +92,7 @@ def run_cycle():
     signal_rows = []
     observed_mints = set()
 
+    recent_buy_mints = set()
     for idx, w in enumerate(active_wallets, 1):
         url = f"https://api.helius.xyz/v0/addresses/{w}/transactions?api-key={api_key}&limit=25"
         try:
@@ -114,10 +115,13 @@ def run_cycle():
                 continue
 
             mints_in_tx = set()
+            is_recent = (not ts) or ((time.time() - float(ts)) <= 6 * 3600)
             for tt in tx.get("tokenTransfers") or []:
                 m = tt.get("mint")
                 if m and m != SOL_MINT and m not in STABLE_MINTS:
                     mints_in_tx.add(m)
+                    if is_recent and tt.get("toUserAccount") == w:
+                        recent_buy_mints.add(m)
 
             for mint in mints_in_tx:
                 observed_mints.add(mint)
@@ -142,6 +146,23 @@ def run_cycle():
             )
             if cur.rowcount > 0:
                 new_signals += 1
+        new_tokens = 0
+        now_iso = datetime.now(timezone.utc).isoformat()
+        now_epoch = int(time.time())
+        for mint in recent_buy_mints:
+            cur.execute(
+                """
+                INSERT OR IGNORE INTO tokens (
+                    token_address, first_seen_utc, last_seen_utc, status, next_snapshot_at, source
+                )
+                VALUES (?, ?, ?, 'active', ?, 'smart_wallet')
+                """,
+                (mint, now_iso, now_iso, now_epoch),
+            )
+            if cur.rowcount > 0:
+                new_tokens += 1
+        if new_tokens > 0:
+            print(f"[SMART] Accodati {new_tokens} nuovi token in tracking (source=smart_wallet)")
         cm.commit()
 
         # Aggiorna dev_profiles solo per i mint osservati che non hanno ancora un deployer censito
