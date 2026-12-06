@@ -177,6 +177,7 @@ def init_db():
         "mint_revoked INTEGER",
         "freeze_revoked INTEGER",
         "top10_holders_pct REAL",
+        "top10_clean_pct REAL",
         "lp_locked_pct REAL",
         "risks_summary TEXT",
         "dex_paid INTEGER NOT NULL DEFAULT 0",
@@ -450,6 +451,30 @@ def run_rugcheck_t0(conn):
                 top_holders = data.get("topHolders") or []
                 top10_pct = round(sum((h.get("pct") or 0) for h in top_holders[:10]), 2) if top_holders else None
 
+                excluded_addrs = {
+                    "11111111111111111111111111111111",
+                    "1nc1nerator11111111111111111111111111111111",
+                }
+                for m in (data.get("markets") or []):
+                    for k in ("pubkey", "liquidityA", "liquidityB"):
+                        if m.get(k):
+                            excluded_addrs.add(m[k])
+                for acc, info in (data.get("knownAccounts") or {}).items():
+                    t = str((info or {}).get("type") or "").upper()
+                    n = str((info or {}).get("name") or "").lower()
+                    if t in ("AMM", "LOCKER", "BURN") or any(
+                        w in n for w in ("raydium", "pumpswap", "pump.fun", "meteora", "orca", "burn", "lock")
+                    ):
+                        excluded_addrs.add(acc)
+                clean_holders = [
+                    h for h in top_holders
+                    if h.get("address") not in excluded_addrs and h.get("owner") not in excluded_addrs
+                ]
+                top10_clean_pct = (
+                    round(sum((h.get("pct") or 0) for h in clean_holders[:10]), 2)
+                    if top_holders else None
+                )
+
                 lp_locked_vals = []
                 for m in (data.get("markets") or []):
                     lp = m.get("lp") or {}
@@ -462,7 +487,7 @@ def run_rugcheck_t0(conn):
                     r.get("name", "") for r in risks[:6] if r.get("name")
                 )
                 ok_updates.append(
-                    (score, mint_revoked, freeze_revoked, top10_pct, lp_locked_pct, risks_summary, addr)
+                    (score, mint_revoked, freeze_revoked, top10_pct, top10_clean_pct, lp_locked_pct, risks_summary, addr)
                 )
             else:
                 fail_addrs.append((addr,))
@@ -481,6 +506,7 @@ def run_rugcheck_t0(conn):
                 mint_revoked = ?,
                 freeze_revoked = ?,
                 top10_holders_pct = ?,
+                top10_clean_pct = ?,
                 lp_locked_pct = ?,
                 risks_summary = ?
             WHERE token_address = ?
