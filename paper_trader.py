@@ -1382,6 +1382,7 @@ def _sqlite_safe_copy(src_db: str, dst_db: str) -> None:
 
 def run_backup_task(is_auto: bool = False) -> None:
     import glob
+    import html
     import shutil
     import tempfile
     import zipfile
@@ -1430,7 +1431,10 @@ def run_backup_task(is_auto: bool = False) -> None:
         if core_mb <= 45.0:
             ok, err = send_telegram_document(core_zip, caption=cap)
             if not ok:
-                send_telegram(f"❌ Errore invio backup core su Telegram: <code>{err[:250]}</code>")
+                time.sleep(2)
+                ok, err = send_telegram_document(core_zip, caption=cap)
+            if not ok:
+                send_telegram(f"❌ Errore invio backup core su Telegram: <code>{html.escape(str(err)[:250])}</code>")
         else:
             send_telegram(
                 f"⚠️ Backup core salvato in locale (<b>{core_mb:.1f} MB</b>, oltre limite Telegram 50 MB):\n"
@@ -1452,7 +1456,13 @@ def run_backup_task(is_auto: bool = False) -> None:
                     caption=f"🗄️ <b>memecoins.db ({ts_str})</b> — {mc_mb:.2f} MB",
                 )
                 if not ok2:
-                    send_telegram(f"⚠️ memecoins.db salvato in locale, errore invio TG: <code>{err2[:200]}</code>")
+                    time.sleep(2)
+                    ok2, err2 = send_telegram_document(
+                        mc_zip,
+                        caption=f"🗄️ <b>memecoins.db ({ts_str})</b> — {mc_mb:.2f} MB",
+                    )
+                if not ok2:
+                    send_telegram(f"⚠️ memecoins.db salvato in locale, errore invio TG: <code>{html.escape(str(err2)[:200])}</code>")
             else:
                 send_telegram(
                     f"ℹ️ <b>memecoins.db</b> compresso pesa <b>{mc_mb:.1f} MB</b> (oltre limite Telegram 50 MB): "
