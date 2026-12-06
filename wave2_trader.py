@@ -961,8 +961,11 @@ def check_vm_resources(last_alert_ts: float, now_ts: float) -> float:
 
 
 def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> None:
-    now_rome = datetime.now(ROME_TZ)
-    day_start = now_rome.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
+    try:
+        day_start = datetime.strptime(day_label, "%Y-%m-%d").replace(tzinfo=ROME_TZ).timestamp()
+    except Exception:
+        now_rome = datetime.now(ROME_TZ)
+        day_start = now_rome.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     lines = [f"📊 <b>RIEPILOGO 🌊 2.3 ({html.escape(day_label)})</b>"]
     tot_n = 0
     tot_pnl = 0.0
