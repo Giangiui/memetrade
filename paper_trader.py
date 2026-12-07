@@ -767,10 +767,10 @@ def _diagnose_wave2_skip(tok_addr: str, db_path: str) -> str:
                 w14_reasons.append("Age > 30m su pumpswap")
             else:
                 max_liq = max(float(s[1] or 0.0) for s in valid_age)
-                if max_liq < 20000.0:
-                    w14_reasons.append(f"Liq max ${max_liq/1000:.1f}k (&lt;$20k)")
+                if max_liq < 35000.0:
+                    w14_reasons.append(f"Liq max ${max_liq/1000:.1f}k (&lt;$35k)")
                 else:
-                    ok_liq = [s for s in valid_age if float(s[1] or 0.0) >= 20000.0]
+                    ok_liq = [s for s in valid_age if float(s[1] or 0.0) >= 35000.0]
                     best_avg = 0.0
                     for s in ok_liq:
                         tx = int(s[4] or 0) + int(s[5] or 0)
@@ -783,9 +783,9 @@ def _diagnose_wave2_skip(tok_addr: str, db_path: str) -> str:
                             w14_reasons.append(f"W4 Liq max ${max_liq/1000:.1f}k (&lt;$38k)")
                         elif best_avg < 200.0:
                             w14_reasons.append(f"W4 AvgTx max ${best_avg:.0f} (&lt;$200)")
-                        w14_reasons.append("No trigger N1/Wave2 / BuyR&gt;85% / check apertura")
+                        w14_reasons.append("No trigger N1/Wave2 / BuyR&gt;95% (W4 &gt;85%) / check apertura")
 
-    def _eval_retail_wallet(min_liq, min_vol, min_tx, avg_lo, avg_hi, buyr_lo, buyr_hi, require_dexpaid=False):
+    def _eval_retail_wallet(min_liq, min_vol, min_tx, avg_lo, avg_hi, buyr_lo, buyr_hi, require_dexpaid=False, max_mc=100000.0, dp_max_m=5):
         reasons = []
         if t_src not in ("pumpfun_grad", "pumpswap"):
             reasons.append(f"Src={t_src}")
@@ -813,11 +813,14 @@ def _diagnose_wave2_skip(tok_addr: str, db_path: str) -> str:
             return reasons
 
         last_s = valid_s[-1]
+        mc = float(last_s[2] or 0.0)
         vol5 = float(last_s[3] or 0.0)
         buys5 = int(last_s[4] or 0)
         sells5 = int(last_s[5] or 0)
         tx5 = buys5 + sells5
 
+        if max_mc and mc > max_mc:
+            reasons.append(f"MC ${mc/1000:.0f}k (>${max_mc/1000:.0f}k)")
         if tx5 < min_tx:
             reasons.append(f"TX5 &lt;{min_tx} ({tx5})")
         if tx5 > 0:
@@ -829,18 +832,18 @@ def _diagnose_wave2_skip(tok_addr: str, db_path: str) -> str:
                 reasons.append(f"BuyR {buy_r:.0f}% (fuori {buyr_lo:.0f}-{buyr_hi:.0f}%)")
 
         if not reasons:
-            reasons.append("No N1 / check apertura")
+            reasons.append(f"DP >{dp_max_m}m / Px non ↑ / RC >15 / check apertura")
         return reasons
 
     w5_reasons = _eval_retail_wallet(
         min_liq=12000.0, min_vol=10000.0, min_tx=10,
         avg_lo=35.0, avg_hi=80.0, buyr_lo=52.0, buyr_hi=65.0,
-        require_dexpaid=True,
+        require_dexpaid=True, max_mc=100000.0, dp_max_m=5,
     )
     w6_reasons = _eval_retail_wallet(
-        min_liq=15000.0, min_vol=40000.0, min_tx=250,
-        avg_lo=30.0, avg_hi=80.0, buyr_lo=52.0, buyr_hi=68.0,
-        require_dexpaid=False,
+        min_liq=10000.0, min_vol=15000.0, min_tx=150,
+        avg_lo=20.0, avg_hi=120.0, buyr_lo=55.0, buyr_hi=75.0,
+        require_dexpaid=True, max_mc=100000.0, dp_max_m=3,
     )
 
     out = []
@@ -1833,7 +1836,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram("📦 Creazione backup di codici e database in corso...")
                 threading.Thread(target=run_backup_task, kwargs={"is_auto": False}, daemon=True).start()
             elif text in ("/help", "help", "/aiuto", "aiuto"):
-                help_msg = chr(10).join(['<b>🌊 2.4 — STRATEGIE IN USO</b>', '──────────', '<b>⚡ Trigger N1 (W1–W4)</b>', '• Breakout +1% sul max | BuyR 65–85% | AvgTx ≥ $40', '', '<b>🛡️ Filtri base</b>', '• pumpfun_grad / pumpswap | Age ≤ 30m', '• Stop 3 flag RugCheck tossici + round-trip Jupiter', '• Latenza simulata: 3s | Hold base: 25m', '', '<b>🎛️ Preset</b>', '• <b>Preset A:</b> Liq ≥ $20k | AvgTx ≥ $80', '• <b>Preset B:</b> Liq ≥ $38k | AvgTx ≥ $200', '', '<b>💼 Wallet attivi (1000€)</b>', '🤖 <b>W1 [Base]</b> — Preset A | 10€', '🧪 <b>W2 [Scale3T]</b> — Preset A | 40%@+80%, 30%@+150%, resto 25m | 10€', '⚖️ <b>W3 [Tier]</b> — Preset A | 5€ (sotto $38k) · 10€ ($38k–$50k) · 15€ (≥$50k)', '🎯 <b>W4 [Preset B]</b> — Preset B | 10€', '⚡ <b>W5 [Retail+DP]</b> — DP ≤ 5m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $12k · Vol5 ≥ $10k · AvgTx $35–$80 · BuyR 52–65% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)', '🔥 <b>W6 [RetailFrenzy]</b> — DP ≤ 3m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · BuyR 55–75% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)'])
+                help_msg = chr(10).join(['<b>🌊 2.4 — STRATEGIE IN USO</b>', '──────────', '<b>⚡ Trigger N1 (W1–W4)</b>', '• Breakout +1% sul max | BuyR 65–95% (W4 ≤ 85%) | AvgTx ≥ $40', '', '<b>🛡️ Filtri base</b>', '• pumpfun_grad / pumpswap | Age ≤ 30m', '• Stop 3 flag RugCheck tossici + round-trip Jupiter', '• Latenza simulata: 3s | Hold base: 25m', '', '<b>🎛️ Preset</b>', '• <b>Preset A:</b> Liq ≥ $35k | AvgTx ≥ $80 | BuyR ≤ 95%', '• <b>Preset B:</b> Liq ≥ $38k | AvgTx ≥ $200 | BuyR ≤ 85%', '', '<b>💼 Wallet attivi (1000€)</b>', '🤖 <b>W1 [Base]</b> — Preset A | 10€', '🧪 <b>W2 [Scale3T]</b> — Preset A | 40%@+80%, 30%@+150%, resto 25m | 10€', '⚖️ <b>W3 [Tier]</b> — Preset A | 5€ (sotto $38k) · 10€ ($38k–$50k) · 15€ (≥$50k)', '🎯 <b>W4 [Preset B]</b> — Preset B | 10€', '⚡ <b>W5 [Retail+DP]</b> — DP ≤ 5m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $12k · Vol5 ≥ $10k · AvgTx $35–$80 · BuyR 52–65% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)', '🔥 <b>W6 [RetailFrenzy]</b> — DP ≤ 3m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · BuyR 55–75% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)'])
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui
