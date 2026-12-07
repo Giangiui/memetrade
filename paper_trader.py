@@ -2412,6 +2412,10 @@ def build_market_context_message() -> str:
     except Exception:
         tz_it = None
 
+    hist_rows = []
+    grad_1h = None
+    grad_24h = None
+
     try:
         conn = sqlite3.connect(f"file:{SOURCE_DB}?mode=ro", uri=True, timeout=3)
         latest = conn.execute(
@@ -2426,14 +2430,43 @@ def build_market_context_message() -> str:
             """
         ).fetchone()
         total_rows = conn.execute("SELECT COUNT(*) FROM market_context").fetchone()[0]
-        recent = conn.execute(
-            """
-            SELECT ts_sec, btc_usd, sol_usd, sol_chg_1h
-            FROM market_context
-            ORDER BY ts_sec DESC
-            LIMIT 6
-            """
-        ).fetchall()
+
+        if latest:
+            now_ts = float(latest[0])
+            for lbl, sec in [("-1h ", 3600), ("-4h ", 14400), ("-12h", 43200), ("-24h", 86400)]:
+                target = now_ts - sec
+                row = conn.execute(
+                    """
+                    SELECT ts_sec, btc_usd, sol_usd
+                    FROM market_context
+                    WHERE ABS(ts_sec - ?) <= 1800
+                    ORDER BY ABS(ts_sec - ?) ASC
+                    LIMIT 1
+                    """,
+                    (target, target),
+                ).fetchone()
+                if row:
+                    hist_rows.append((lbl, row[0], row[1], row[2]))
+
+        try:
+            grad_1h = conn.execute(
+                """
+                SELECT COUNT(*) FROM tokens
+                WHERE source = 'pumpfun_grad'
+                  AND julianday(first_seen_utc) >= julianday('now', '-1 hour')
+                """
+            ).fetchone()[0]
+            grad_24h = conn.execute(
+                """
+                SELECT COUNT(*) FROM tokens
+                WHERE source = 'pumpfun_grad'
+                  AND julianday(first_seen_utc) >= julianday('now', '-24 hours')
+                """
+            ).fetchone()[0]
+        except Exception:
+            grad_1h = None
+            grad_24h = None
+
         conn.close()
     except Exception as exc:
         return f"⚠️ Tabella <code>market_context</code> non disponibile ({exc})."
@@ -2457,6 +2490,9 @@ def build_market_context_message() -> str:
             return "⚪"
         return "🟢" if v >= 0 else "🔴"
 
+    def fpct(v):
+        return f"{v:+.2f}%" if v is not None else "N/D"
+
     def fng_icon(v):
         if v is None:
             return "⚪"
@@ -2474,27 +2510,48 @@ def build_market_context_message() -> str:
         f"🌍 <b>CONTESTO MERCATO</b> ({ts_str} | {age_min}m fa)",
         "",
         f"₿ <b>BTC:</b> <b>${btc_px:,.2f}</b>",
-        f"   {dot(btc_15m)} 15m: <code>{btc_15m:+.2f}%</code> | {dot(btc_1h)} 1h: <code>{btc_1h:+.2f}%</code> | {dot(btc_24h)} 24h: <code>{btc_24h:+.2f}%</code>",
+        f"   {dot(btc_15m)} 15m: <code>{fpct(btc_15m)}</code> | {dot(btc_1h)} 1h: <code>{fpct(btc_1h)}</code> | {dot(btc_24h)} 24h: <code>{fpct(btc_24h)}</code>",
         "",
         f"◎ <b>SOL:</b> <b>${sol_px:,.2f}</b>",
-        f"   {dot(sol_15m)} 15m: <code>{sol_15m:+.2f}%</code> | {dot(sol_1h)} 1h: <code>{sol_1h:+.2f}%</code> | {dot(sol_24h)} 24h: <code>{sol_24h:+.2f}%</code>",
-        "",
-        f"{fng_icon(fng_val)} <b>Fear & Greed:</b> <b>{fng_val if fng_val is not None else 'N/D'}</b> ({fng_cls or 'N/D'})",
+        f"   {dot(sol_15m)} 15m: <code>{fpct(sol_15m)}</code> | {dot(sol_1h)} 1h: <code>{fpct(sol_1h)}</code> | {dot(sol_24h)} 24h: <code>{fpct(sol_24h)}</code>",
     ]
 
-    if len(recent) > 1:
+    rel_1h = (sol_1h - btc_1h) if (sol_1h is not None and btc_1h is not None) else None
+    rel_24h = (sol_24h - btc_24h) if (sol_24h is not None and btc_24h is not None) else None
+    if rel_1h is not None or rel_24h is not None:
         lines.append("")
-        lines.append("🕒 <b>Ultimi rilevamenti (ogni 5m):</b>")
-        for r_ts, r_btc, r_sol, r_s1h in recent[:5]:
-            rdt = datetime.fromtimestamp(float(r_ts), tz=timezone.utc)
-            r_str = rdt.astimezone(tz_it).strftime("%H:%M") if tz_it else rdt.strftime("%H:%M")
+        lines.append(
+            f"⚖️ <b>SOL vs BTC:</b> {dot(rel_1h)} 1h <code>{fpct(rel_1h)}</code> | {dot(rel_24h)} 24h <code>{fpct(rel_24h)}</code>"
+        )
+
+    lines.append("")
+    lines.append(
+        f"{fng_icon(fng_val)} <b>Fear & Greed:</b> <b>{fng_val if fng_val is not None else 'N/D'}</b> ({fng_cls or 'N/D'})"
+    )
+
+    if grad_1h is not None and grad_24h is not None:
+        avg_h = grad_24h / 24.0
+        g_diff = ((grad_1h - avg_h) / avg_h * 100.0) if avg_h > 0 else 0.0
+        g_trend = "📈" if g_diff >= 10 else ("📉" if g_diff <= -10 else "➡️")
+        g_icon = "🔥" if (avg_h > 0 and grad_1h >= avg_h * 1.2) else ("❄️" if (avg_h > 0 and grad_1h <= avg_h * 0.6) else "⚡")
+        lines.append("")
+        lines.append(
+            f"{g_icon} <b>Pump.fun grad:</b> <b>{grad_1h}/h</b> {g_trend} <code>{g_diff:+.0f}%</code> (media 24h: {avg_h:.1f}/h · tot {grad_24h})"
+        )
+
+    if hist_rows:
+        lines.append("")
+        lines.append("🕒 <b>Storico (variazione a ora):</b>")
+        for lbl, _rts, r_btc, r_sol in hist_rows:
+            s_chg = ((sol_px - r_sol) / r_sol * 100.0) if (r_sol and sol_px) else 0.0
+            b_chg = ((btc_px - r_btc) / r_btc * 100.0) if (r_btc and btc_px) else 0.0
             lines.append(
-                f"• <code>{r_str}</code> | SOL <b>${r_sol:.2f}</b> ({r_s1h:+.2f}% 1h) | BTC ${r_btc:,.0f}"
+                f"• <code>{lbl}</code> | SOL <b>${r_sol:.2f}</b> (<code>{s_chg:+.1f}%</code>) | BTC ${r_btc:,.0f} (<code>{b_chg:+.1f}%</code>)"
             )
 
     lines.append("")
     lines.append(f"🗄️ Rilevazioni salvate: <b>{total_rows}</b>")
-    return "\n".join(lines)
+    return chr(10).join(lines)
 
 
 def maybe_send_daily_summary(pconn: sqlite3.Connection, last_day_sent: str) -> str:
