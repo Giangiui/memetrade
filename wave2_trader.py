@@ -1084,13 +1084,13 @@ def main() -> None:
         w_body = NL.join(wave2_ui.build_w2_wallet_message().splitlines()[1:])
         pt.send_telegram(NL.join([
             "🚀 <b>Paper Trader [🌊 2.3] avviato</b>",
-            "🤖 <b>W1</b>: Baseline 10€ fissi | Hold: 25m",
-            "🧪 <b>W2</b>: Scale3T (40%@+80%, 30%@+150%) | Hold: 25m",
-            "⚖️ <b>W3</b>: Tier 5/10/15€ (Liq/Vol5) | Hold: 25m",
-            "🎯 <b>W4</b>: Preset B (Liq ≥ $38k, AvgTx ≥ $200) | 10€ | Hold: 25m",
-            "⚡ <b>W5</b>: Retail+DexPaid (Liq ≥ $12k, Vol5 ≥ $10k, AvgTx $35–$80, BuyR 52–65%) | 10€ | Hold: 15m",
-            "🔥 <b>W6</b>: RetailFrenzy (Liq ≥ $15k, Vol5 ≥ $40k, TX5 ≥ 250, AvgTx $30–$80, BuyR 52–68%, SL -20%) | 10€ | Hold: 15m",
-            w_body,
+            *[
+                f"{w['icon']} <b>{w['key']}</b> {_ui._short_label(w['label'])} · <b>{sum(p['pnl_eur'] for p in d['closed']):+.2f}€</b>"
+                if d["exists"] else f"{w['icon']} <b>{w['key']}</b> · init"
+                for _ui in [__import__("wave2_ui")]
+                for w in _ui.WALLETS
+                for d in [_ui._load_wallet_data(w["db"])]
+            ],
         ]))
 
         last_summary_ts = 0.0
