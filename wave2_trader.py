@@ -92,7 +92,52 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
             f"Token: <b>{sym}</b> (JUPITER)",
             f"<code>{addr}</code>",
         ]
+        import os as _os
+        _ticks_path = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "wave2_ticks.db")
+        _item_stats = []
+        try:
+            _tconn = sqlite3.connect(f"file:{_ticks_path}?mode=ro", uri=True, timeout=3)
+        except Exception:
+            _tconn = None
+
         for x in items:
+            _sline = None
+            if _tconn is not None:
+                try:
+                    _pr = conns[x["wk"]].execute(
+                        "SELECT entry_ts, COALESCE(exit_ts, ?), entry_px FROM positions WHERE id=?",
+                        (now_ts, x["id"]),
+                    ).fetchone()
+                    if _pr and _pr[2] and _pr[2] > 0:
+                        _e_ts, _x_ts, _e_px = float(_pr[0]), float(_pr[1]), float(_pr[2])
+                        _tr = _tconn.execute(
+                            "SELECT MAX(price_usd), MIN(price_usd), AVG(price_usd) "
+                            "FROM ticks WHERE token=? AND ts_sec>=? AND ts_sec<=? AND price_usd>0",
+                            (addr, _e_ts - 2.0, _x_ts + 2.0),
+                        ).fetchone()
+                        if _tr and _tr[0] is not None:
+                            _max_p = (_tr[0] / _e_px - 1.0) * 100.0
+                            _min_p = (_tr[1] / _e_px - 1.0) * 100.0
+                            _avg_p = (_tr[2] / _e_px - 1.0) * 100.0
+                            _sline = (
+                                f"📊 Picco: <b>{_max_p:+.1f}%</b> | "
+                                f"Min: <b>{_min_p:+.1f}%</b> | "
+                                f"Media: <b>{_avg_p:+.1f}%</b>"
+                            )
+                except Exception:
+                    _sline = None
+            _item_stats.append(_sline)
+
+        if _tconn is not None:
+            try:
+                _tconn.close()
+            except Exception:
+                pass
+
+        _valid_stats = [s for s in _item_stats if s]
+        _single_shared_stat = len(_valid_stats) > 0 and len(set(_valid_stats)) == 1
+
+        for x, _sline in zip(items, _item_stats):
             ico = _W_ICONS.get(x["wk"], "")
             tag = ""
             if x["wk"] == "W2":
@@ -111,6 +156,10 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
                 f"{ico} <b>{x['wk']}</b> #{x['id']} ({x['sz']:.0f}€): "
                 f"<b>{x['pnl_eur']:+.2f}€</b> ({x['pnl_pct']:+.1f}%) | Incasso: {x['out']:.2f}€{tag}"
             )
+            if _sline and not _single_shared_stat:
+                lines.append(_sline)
+        if _single_shared_stat:
+            lines.append(_valid_stats[0])
         lines.append(f'🔗 <a href="https://dexscreener.com/solana/{addr}">Grafico DexScreener</a>')
         pt.send_telegram(NL.join(lines))
 
