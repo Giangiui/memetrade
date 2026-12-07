@@ -1772,8 +1772,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     f"• alpha_listener.py: {_proc_status('alpha_listener.py')}{_proc_uptime('alpha_listener.py')}\n"
                     f"──────────\n"
                     f"🗄️ <b>Database</b>\n"
-                    f"• <b>🌊 2.3</b>: {_wave2_dbs_info()}\n"
-                    f"• <b>Tick 🌊 2.3</b>: {_ticks_db_info()}\n"
+                    f"• <b>🌊 2.4</b>: {_wave2_dbs_info()}\n"
+                    f"• <b>Tick 🌊 2.4</b>: {_ticks_db_info()}\n"
                     f"• <b>Alpha Calls</b>: {alpha_db_str}\n"
                     f"• <b>memecoins.db</b>: {_last_snap_info(SOURCE_DB, schema)}\n"
                     f"• <b>Snapshot totali</b>: {_db_entries_approx(SOURCE_DB, schema)}\n"
@@ -1802,7 +1802,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram("📦 Creazione backup di codici e database in corso...")
                 threading.Thread(target=run_backup_task, kwargs={"is_auto": False}, daemon=True).start()
             elif text in ("/help", "help", "/aiuto", "aiuto"):
-                help_msg = chr(10).join(['<b>🌊 2.3 — STRATEGIE IN USO</b>', '──────────', '<b>⚡ Trigger N1 (comune)</b>', '• Breakout +1% sul max | BuyR 65–85% | AvgTx ≥ $40', '', '<b>🛡️ Filtri base</b>', '• pumpfun_grad / pumpswap | Age ≤ 30m', '• Stop 3 flag RugCheck tossici + round-trip Jupiter', '• Latenza simulata: 3s | Hold base: 25m', '', '<b>🎛️ Preset</b>', '• <b>Preset A:</b> Liq ≥ $20k | AvgTx ≥ $80', '• <b>Preset B:</b> Liq ≥ $38k | AvgTx ≥ $200', '', '<b>💼 Wallet attivi (1000€)</b>', '🤖 <b>W1 [Base]</b> — Preset A | 10€', '🧪 <b>W2 [Scale3T]</b> — Preset A | 40%@+80%, 30%@+150%, resto 25m | 10€', '⚖️ <b>W3 [Tier]</b> — Preset A | 5€ (sotto $38k) · 10€ ($38k–$50k) · 15€ (≥$50k)', '🎯 <b>W4 [Preset B]</b> — Preset B | 10€', '⚡ <b>W5 [Retail+DP]</b> — Liq ≥ $12k · Vol5 ≥ $10k · AvgTx $35–$80 · BuyR 52–65% · DexPaid | 10€ | Hold 15m', '🔥 <b>W6 [RetailFrenzy]</b> — Liq ≥ $15k · Vol5 ≥ $40k · TX5 ≥ 250 · AvgTx $30–$80 · BuyR 52–68% · N1 | 10€ | Hold 15m SL -20%'])
+                help_msg = chr(10).join(['<b>🌊 2.4 — STRATEGIE IN USO</b>', '──────────', '<b>⚡ Trigger N1 (W1–W4)</b>', '• Breakout +1% sul max | BuyR 65–85% | AvgTx ≥ $40', '', '<b>🛡️ Filtri base</b>', '• pumpfun_grad / pumpswap | Age ≤ 30m', '• Stop 3 flag RugCheck tossici + round-trip Jupiter', '• Latenza simulata: 3s | Hold base: 25m', '', '<b>🎛️ Preset</b>', '• <b>Preset A:</b> Liq ≥ $20k | AvgTx ≥ $80', '• <b>Preset B:</b> Liq ≥ $38k | AvgTx ≥ $200', '', '<b>💼 Wallet attivi (1000€)</b>', '🤖 <b>W1 [Base]</b> — Preset A | 10€', '🧪 <b>W2 [Scale3T]</b> — Preset A | 40%@+80%, 30%@+150%, resto 25m | 10€', '⚖️ <b>W3 [Tier]</b> — Preset A | 5€ (sotto $38k) · 10€ ($38k–$50k) · 15€ (≥$50k)', '🎯 <b>W4 [Preset B]</b> — Preset B | 10€', '⚡ <b>W5 [Retail+DP]</b> — DP ≤ 5m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $12k · Vol5 ≥ $10k · AvgTx $35–$80 · BuyR 52–65% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)', '🔥 <b>W6 [RetailFrenzy]</b> — DP ≤ 3m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · BuyR 55–75% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)'])
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui

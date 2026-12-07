@@ -176,7 +176,7 @@ def build_w2_wallet_message() -> str:
         )
         rows.append((tot_pnl, line))
 
-    lines = ["💼 <b>PORTAFOGLI [🌊 2.3]</b>", ""]
+    lines = ["💼 <b>PORTAFOGLI [🌊 2.4]</b>", ""]
     lines.extend(r[1] for r in rows)
     lines.append("")
     t_det = f" ({', '.join(today_parts)})" if today_parts else ""
@@ -195,7 +195,7 @@ def build_w2_open_message() -> tuple[str, dict]:
 
     now_hms = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%H:%M:%S")
     if not by_tok:
-        lines = ["⏳ <b>Nessuna posizione aperta [🌊 2.3]</b>", f"🕒 <i>{now_hms}</i>"]
+        lines = ["⏳ <b>Nessuna posizione aperta [🌊 2.4]</b>", f"🕒 <i>{now_hms}</i>"]
         kb = [[{"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}]]
         return NL.join(lines), {"inline_keyboard": kb}
 
@@ -263,7 +263,7 @@ def build_w2_open_message() -> tuple[str, dict]:
         ]
         tok_blocks.append(blk)
 
-    lines = [f"⏳ <b>APERTE [🌊 2.3]</b> · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
+    lines = [f"⏳ <b>APERTE [🌊 2.4]</b> · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
     for blk in tok_blocks:
         lines.extend(blk)
     lines.append("")
@@ -293,10 +293,10 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         d_start, d_end = _day_bounds(day_filter)
         d_lbl = datetime.strptime(day_filter, "%Y-%m-%d").strftime("%d/%m")
         now_hm = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%H:%M")
-        title = f"📊 <b>OGGI {d_lbl} [🌊 2.3]</b> · {now_hm}"
+        title = f"📊 <b>OGGI {d_lbl} [🌊 2.4]</b> · {now_hm}"
     else:
         d_start = d_end = None
-        title = f"📊 <b>STATISTICHE [🌊 2.3]</b> · {now_str}"
+        title = f"📊 <b>STATISTICHE [🌊 2.4]</b> · {now_str}"
 
     blocks = []
     inactive = []
@@ -465,7 +465,7 @@ def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
         for p in wdata[wk]["open"]:
             open_tokens.add(p["token"])
 
-    lines = [f"⚖️ <b>CONFRONTO [🌊 2.3] ({n} trade in comune)</b>"]
+    lines = [f"⚖️ <b>CONFRONTO [🌊 2.4] ({n} trade in comune)</b>"]
 
     if n == 0:
         lines.append("Nessun trade chiuso in comune tra W1, W2 e W3 finora.")

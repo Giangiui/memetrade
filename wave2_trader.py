@@ -63,7 +63,7 @@ def _send_unified_open(addr: str, sym: str, sig: dict, last: dict, opened: list[
     tok_lbl = html.escape(str(sym or addr[:8]))
     w_parts = [f"{_W_ICONS.get(x['wk'], '')} {x['wk']} #{x['id']}: {x['sz']:.0f}€" for x in opened]
     lines = [
-        "🚀 <b>INGRESSO [🌊 2.3]</b>",
+        "🚀 <b>INGRESSO [🌊 2.4]</b>",
         f"Token: <b>{tok_lbl}</b> (JUPITER)",
         f"<code>{addr}</code>",
         *w_parts,
@@ -88,7 +88,7 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
         reason = html.escape(str(items[0]["reason"]))
         sym = html.escape(str(items[0]["sym"] or addr[:8]))
         lines = [
-            f"{em_hdr} <b>USCITA {reason} [🌊 2.3]</b>",
+            f"{em_hdr} <b>USCITA {reason} [🌊 2.4]</b>",
             f"Token: <b>{sym}</b> (JUPITER)",
             f"<code>{addr}</code>",
         ]
@@ -539,7 +539,7 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
         })
 
     tok_rows = conn.execute(
-        "SELECT token_address, symbol, first_seen_utc, source, rugcheck_score, mint_revoked, freeze_revoked, risks_summary, dex_paid "
+        "SELECT token_address, symbol, first_seen_utc, source, rugcheck_score, mint_revoked, freeze_revoked, risks_summary, dex_paid, first_dex_paid_utc "
         "FROM tokens WHERE last_seen_utc >= ?",
         (cutoff_iso,),
     ).fetchall()
@@ -547,7 +547,7 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
     meta: dict[str, dict] = {}
     one_h_ago = now_ts - 3600.0
     grad_addrs = []
-    for addr, sym, fseen, src, rc, mr, fr, risks, dp in tok_rows:
+    for addr, sym, fseen, src, rc, mr, fr, risks, dp, dp_utc in tok_rows:
         f_ts = pt.parse_ts(fseen)
         meta[str(addr)] = {
             "symbol": str(sym or addr[:6]),
@@ -557,6 +557,7 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
             "freeze_revoked": fr,
             "risks": str(risks or "").lower(),
             "dex_paid": bool(dp),
+            "first_dex_paid_utc": dp_utc,
         }
         if src == "pumpfun_grad" and f_ts >= one_h_ago:
             grad_addrs.append(str(addr))
@@ -637,6 +638,10 @@ def check_w5_retail_dexpaid(
         return False, {"reason": "stale"}
     if not tmeta.get("dex_paid"):
         return False, {"reason": "no_dp"}
+    dp_utc = tmeta.get("first_dex_paid_utc")
+    dp_ts = pt.parse_ts(dp_utc) if dp_utc else 0.0
+    if dp_ts <= 0.0 or ts < dp_ts or (ts - dp_ts) > 300.0:
+        return False, {"reason": "dp_stale"}
     age = last.get("age")
     if age is None or age > 30.0:
         return False, {"reason": "age"}
@@ -644,6 +649,7 @@ def check_w5_retail_dexpaid(
     vol5 = float(last.get("vol5") or 0.0)
     txns = int(last.get("txns5") or 0)
     buys = int(last.get("buys5") or 0)
+    mc = float(last.get("mc") or 0.0)
     if liq < 12000.0:
         return False, {"reason": "liq"}
     if vol5 < 10000.0:
@@ -656,10 +662,22 @@ def check_w5_retail_dexpaid(
         return False, {"reason": "avgtx"}
     if not (0.52 <= buy_ratio <= 0.65):
         return False, {"reason": "buyr"}
-    if last.get("mc", 0.0) > 0 and (liq / last["mc"]) > 1.0:
+    if mc > 100000.0:
+        return False, {"reason": "mc_high"}
+    if mc > 0 and (liq / mc) > 1.0:
         return False, {"reason": "liq_mc"}
+    if len(series) >= 2:
+        cur_px = float(last.get("px") or last.get("price") or 0.0)
+        prev_px = float(series[-2].get("px") or series[-2].get("price") or 0.0)
+        if cur_px > 0 and prev_px > 0 and cur_px <= prev_px:
+            return False, {"reason": "not_up"}
     if tmeta.get("mint_revoked") == 0 or tmeta.get("freeze_revoked") == 0:
         return False, {"reason": "mf"}
+    rc = tmeta.get("rc")
+    if rc is None:
+        rc = tmeta.get("rugcheck_score")
+    if rc is not None and float(rc) > 15.0:
+        return False, {"reason": "rc_high"}
     rlow = (tmeta.get("risks") or "").lower()
     if any(k in rlow for k in ("low liquidity", "copycat token", "creator history of rugged")):
         return False, {"reason": "toxic_rc"}
@@ -668,6 +686,9 @@ def check_w5_retail_dexpaid(
 
 HOLD_SECONDS_W6 = 900.0
 SL_PCT_W6 = -20.0
+
+
+_W6_PEAK_PX: dict[tuple[str, int], float] = {}
 
 
 def check_w6_retail_frenzy(
@@ -686,9 +707,12 @@ def check_w6_retail_frenzy(
         return False, {"reason": "pre_start"}
     if now_ts is not None and (now_ts - ts) > 120.0:
         return False, {"reason": "stale"}
-    ok_n1, _ = pt.check_n1_signal(series, start_ts, now_ts)
-    if not ok_n1:
-        return False, {"reason": "no_n1"}
+    if not tmeta.get("dex_paid"):
+        return False, {"reason": "no_dp"}
+    dp_utc = tmeta.get("first_dex_paid_utc")
+    dp_ts = pt.parse_ts(dp_utc) if dp_utc else 0.0
+    if dp_ts <= 0.0 or ts < dp_ts or (ts - dp_ts) > 180.0:
+        return False, {"reason": "dp_stale"}
     age = last.get("age")
     if age is None or age > 30.0:
         return False, {"reason": "age"}
@@ -696,22 +720,35 @@ def check_w6_retail_frenzy(
     vol5 = float(last.get("vol5") or 0.0)
     txns = int(last.get("txns5") or 0)
     buys = int(last.get("buys5") or 0)
-    if liq < 15000.0:
+    mc = float(last.get("mc") or 0.0)
+    if liq < 10000.0:
         return False, {"reason": "liq"}
-    if vol5 < 40000.0:
+    if vol5 < 15000.0:
         return False, {"reason": "vol5"}
-    if txns < 250:
+    if txns < 150:
         return False, {"reason": "txns"}
     avg_trade = vol5 / txns
     buy_ratio = buys / txns
-    if not (30.0 <= avg_trade <= 80.0):
+    if not (20.0 <= avg_trade <= 120.0):
         return False, {"reason": "avgtx"}
-    if not (0.52 <= buy_ratio <= 0.68):
+    if not (0.55 <= buy_ratio <= 0.75):
         return False, {"reason": "buyr"}
-    if last.get("mc", 0.0) > 0 and (liq / last["mc"]) > 1.0:
+    if mc > 100000.0:
+        return False, {"reason": "mc_high"}
+    if mc > 0 and (liq / mc) > 1.0:
         return False, {"reason": "liq_mc"}
+    if len(series) >= 2:
+        cur_px = float(last.get("px") or last.get("price") or 0.0)
+        prev_px = float(series[-2].get("px") or series[-2].get("price") or 0.0)
+        if cur_px > 0 and prev_px > 0 and cur_px <= prev_px:
+            return False, {"reason": "not_up"}
     if tmeta.get("mint_revoked") == 0 or tmeta.get("freeze_revoked") == 0:
         return False, {"reason": "mf"}
+    rc = tmeta.get("rc")
+    if rc is None:
+        rc = tmeta.get("rugcheck_score")
+    if rc is not None and float(rc) > 15.0:
+        return False, {"reason": "rc_high"}
     rlow = (tmeta.get("risks") or "").lower()
     if any(k in rlow for k in ("low liquidity", "copycat token", "creator history of rugged")):
         return False, {"reason": "toxic_rc"}
@@ -719,21 +756,38 @@ def check_w6_retail_frenzy(
 
 
 def maybe_sl_w6(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> None:
+    wk = w_cfg["key"]
     rows = conn.execute(
         "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
         "FROM positions WHERE status='OPEN'"
     ).fetchall()
+    open_ids = {r[0] for r in rows}
+    for k in list(_W6_PEAK_PX.keys()):
+        if k[0] == wk and k[1] not in open_ids:
+            _W6_PEAK_PX.pop(k, None)
+
     for row in rows:
         pos_id, token, sym, sz, entry_px, rem_raw, realized_eur = row
-        if (w_cfg["key"], pos_id) in _CLOSE_RETRY_STATE:
+        if (wk, pos_id) in _CLOSE_RETRY_STATE:
             continue
         cur_px = px_map.get(token)
         if not cur_px or not entry_px or entry_px <= 0:
             continue
+        pk_key = (wk, pos_id)
+        peak_px = max(_W6_PEAK_PX.get(pk_key, entry_px), cur_px)
+        _W6_PEAK_PX[pk_key] = peak_px
         chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
         if chg_pct <= SL_PCT_W6:
-            log(f"W6 SL_20 #{pos_id} {sym} chg={chg_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            log(f"{wk} SL_20 #{pos_id} {sym} chg={chg_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            _W6_PEAK_PX.pop(pk_key, None)
             close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_20")
+            continue
+        if peak_px >= entry_px * 1.25:
+            dd_peak = ((cur_px / peak_px) - 1.0) * 100.0
+            if dd_peak <= -20.0:
+                log(f"{wk} TRAIL_20 #{pos_id} {sym} chg={chg_pct:.1f}% dd_peak={dd_peak:.1f}% peak={peak_px:.8f} px={cur_px:.8f}")
+                _W6_PEAK_PX.pop(pk_key, None)
+                close_full_position(w_cfg, conn, lat_conn, row, now_ts, "TRAIL_20")
 
 
 def tier_size_w3(liq: float, vol5: float = 0.0) -> float:
@@ -1024,7 +1078,7 @@ def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> No
     except Exception:
         now_rome = datetime.now(ROME_TZ)
         day_start = now_rome.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    lines = [f"📊 <b>RIEPILOGO 🌊 2.3 ({html.escape(day_label)})</b>"]
+    lines = [f"📊 <b>RIEPILOGO 🌊 2.4 ({html.escape(day_label)})</b>"]
     tot_n = 0
     tot_pnl = 0.0
     tot_wins_w = 0.0
@@ -1039,14 +1093,18 @@ def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> No
         tot_pnl += pnl
         tot_wins_w += (wr / 100.0) * n
         tot_rugs += rugs
-        lines.append(
-            f"{w['icon']} <b>{html.escape(w['label'])}</b>: N={n} | PnL {pnl:+.2f}€ ({avg:+.2f}/t) | WR {wr:.1f}% | Rug {rugs}"
-        )
+        if n == 0:
+            lines.append(f"{w['icon']} <b>{html.escape(w['label'])}</b>: N=0 · <i>nessun trade</i>")
+        else:
+            lines.append(
+                f"{w['icon']} <b>{html.escape(w['label'])}</b>: N={n} | PnL {pnl:+.2f}€ ({avg:+.2f}/t) | WR {wr:.1f}% | Rug {rugs}"
+            )
     tot_avg = (tot_pnl / tot_n) if tot_n > 0 else 0.0
     tot_wr = (tot_wins_w / tot_n * 100.0) if tot_n > 0 else 0.0
+    tot_dot = "🟢" if tot_pnl > 0 else ("🔴" if tot_pnl < 0 else "⚪")
     lines.append(_SEP)
     lines.append(
-        f"🧾 <b>TOTALE</b>: N={tot_n} | PnL {tot_pnl:+.2f}€ ({tot_avg:+.2f}/t) | WR {tot_wr:.1f}% | Rug {tot_rugs}"
+        f"{tot_dot} <b>TOTALE</b>: N={tot_n} | PnL <b>{tot_pnl:+.2f}€</b> ({tot_avg:+.2f}/t) | WR {tot_wr:.1f}% | Rug {tot_rugs}"
     )
     pt.send_telegram(NL.join(lines))
 
@@ -1077,13 +1135,18 @@ def main() -> None:
         last_dex_ts = 0.0
         last_vm_ts = 0.0
         last_vm_alert = 0.0
-        last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
+        _recap_file = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".last_recap_day")
+        try:
+            with open(_recap_file, "r", encoding="utf-8") as _rf:
+                last_recap_day = _rf.read().strip() or datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
+        except Exception:
+            last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
 
-        log("Avvio 🌊 2.3 Engine (W1-W3 PresetA + W4 PresetB 25m + W5 Retail+DP 15m | Latency 3s)")
+        log("Avvio 🌊 2.4 Engine (W1-W3 PresetA + W4 PresetB 25m + W5 Retail+DP 15m | Latency 3s)")
         import wave2_ui
         w_body = NL.join(wave2_ui.build_w2_wallet_message().splitlines()[1:])
         pt.send_telegram(NL.join([
-            "🚀 <b>Paper Trader [🌊 2.3] avviato</b>",
+            "🚀 <b>Paper Trader [🌊 2.4] avviato</b>",
             *[
                 f"{w['icon']} <b>{w['key']}</b> {_ui._short_label(w['label'])} · <b>{sum(p['pnl_eur'] for p in d['closed']):+.2f}€</b>"
                 if d["exists"] else f"{w['icon']} <b>{w['key']}</b> · init"
@@ -1173,7 +1236,8 @@ def main() -> None:
                     last_dex_ts = now_ts
                     w2_open = [r[0] for r in conns["W2"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()]
                     w6_open = [r[0] for r in conns["W6"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()] if "W6" in conns else []
-                    watch_toks = list(set(w2_open + w6_open))
+                    w5_open = [r[0] for r in conns["W5"].execute("SELECT token FROM positions WHERE status='OPEN'").fetchall()] if "W5" in conns else []
+                    watch_toks = list(set(w2_open + w5_open + w6_open))
                     if watch_toks:
                         px_map = fetch_dex_prices(watch_toks)
                         if w2_open:
@@ -1182,6 +1246,10 @@ def main() -> None:
                             w6_cfg_sl = next((w for w in WALLETS if w["key"] == "W6"), None)
                             if w6_cfg_sl:
                                 maybe_sl_w6(w6_cfg_sl, conns["W6"], lat_conn, px_map, now_ts)
+                        if w5_open:
+                            w5_cfg_sl = next((w for w in WALLETS if w["key"] == "W5"), None)
+                            if w5_cfg_sl:
+                                maybe_sl_w6(w5_cfg_sl, conns["W5"], lat_conn, px_map, now_ts)
 
                 # 3. Scansione nuovi segnali sincronizzati ogni 5s
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:
@@ -1434,6 +1502,11 @@ def main() -> None:
                     if cur_day != last_recap_day:
                         send_daily_recap(conns, last_recap_day)
                         last_recap_day = cur_day
+                        try:
+                            with open(_recap_file, "w", encoding="utf-8") as _rf:
+                                _rf.write(last_recap_day)
+                        except Exception:
+                            pass
 
             except Exception as e:
                 log(f"LOOP ERR: {e}")
