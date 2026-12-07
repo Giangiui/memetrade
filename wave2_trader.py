@@ -119,8 +119,17 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
                             _max_p = (_tr[0] / _e_px - 1.0) * 100.0
                             _min_p = (_tr[1] / _e_px - 1.0) * 100.0
                             _avg_p = (_tr[2] / _e_px - 1.0) * 100.0
+                            _pk_r = _tconn.execute(
+                                "SELECT ts_sec FROM ticks WHERE token=? AND ts_sec>=? AND ts_sec<=? AND price_usd>0 "
+                                "ORDER BY price_usd DESC, ts_sec ASC LIMIT 1",
+                                (addr, _e_ts - 2.0, _x_ts + 2.0),
+                            ).fetchone()
+                            _pk_tag = ""
+                            if _pk_r and _pk_r[0] is not None:
+                                _pk_m = max(0, int(round((float(_pk_r[0]) - _e_ts) / 60.0)))
+                                _pk_tag = f" ({_pk_m}m)"
                             _sline = (
-                                f"📊 Picco: <b>{_max_p:+.1f}%</b> | "
+                                f"📊 Picco: <b>{_max_p:+.1f}%</b>{_pk_tag} | "
                                 f"Min: <b>{_min_p:+.1f}%</b> | "
                                 f"Media: <b>{_avg_p:+.1f}%</b>"
                             )
