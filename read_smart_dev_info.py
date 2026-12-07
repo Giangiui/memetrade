@@ -203,21 +203,40 @@ def build_smart_status_message() -> str:
         lines.append("<i>Stima indicativa su token osservati (no PnL realizzato $/€).</i>")
 
         if w_rows:
+            with_green = []
+            zero_green = []
+            for r in w_rows:
+                w, txh, sp, rh, _st, scnt, last_ts, tok_c, prz_c, grn_c, avg_p, best_p, worst_p = r
+                prz = int(prz_c or 0)
+                grn = int(grn_c or 0)
+                wr = (100.0 * grn / prz) if prz > 0 else 0.0
+                if grn > 0:
+                    with_green.append((wr, prz, r))
+                else:
+                    zero_green.append((prz, int(tok_c or 0), w))
+
+            with_green.sort(key=lambda x: (x[0], x[1]), reverse=True)
+            zero_green.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
             lines.append("")
-            lines.append("<b>Wallet monitorati (stima token):</b>")
-            for w, txh, sp, rh, _st, scnt, last_ts, tok_c, prz_c, grn_c, avg_p, best_p, worst_p in w_rows:
+            lines.append("🏆 <b>Wallet monitorati (ordinati per WR%):</b>")
+            for wr, prz, r in with_green:
+                w, txh, sp, rh, _st, scnt, last_ts, tok_c, prz_c, grn_c, avg_p, best_p, worst_p = r
                 short_w = html.escape((w or "")[:8])
-                last_hm = html.escape(str(last_ts)[11:16]) if last_ts else "--:--"
-                avg_s = f"{avg_p:+.1f}%" if avg_p is not None else "N/D"
-                best_s = f"{best_p:+.1f}%" if best_p is not None else "N/D"
-                worst_s = f"{worst_p:+.1f}%" if worst_p is not None else "N/D"
+                grn = int(grn_c or 0)
+                avg_s = f"{avg_p:+.0f}%" if avg_p is not None else "N/D"
+                best_s = f"{best_p:+.0f}%" if best_p is not None else "N/D"
                 lines.append(
-                    f"• <code>{short_w}</code> ({scnt}s, {last_hm}): "
-                    f"TOK <b>{int(tok_c or 0)}</b> | PRZ <b>{int(prz_c or 0)}</b> | VERDI <b>{int(grn_c or 0)}</b>"
+                    f"• <code>{short_w}</code> · WR <b>{wr:.0f}%</b> ({grn}/{prz}) | Avg {html.escape(avg_s)} | Best {html.escape(best_s)}"
                 )
-                lines.append(
-                    f"   AVG <b>{html.escape(avg_s)}</b> | BEST {html.escape(best_s)} | WORST {html.escape(worst_s)}"
-                )
+
+            if zero_green:
+                z_items = [
+                    f"<code>{html.escape((w or '')[:8])}</code>({prz})"
+                    for prz, _tok, w in zero_green
+                ]
+                lines.append("")
+                lines.append(f"🗑️ <b>0 verdi ({len(zero_green)}):</b> " + ", ".join(z_items))
 
         if "dev_profiles" in tables:
             d_rows = cur.execute("""
