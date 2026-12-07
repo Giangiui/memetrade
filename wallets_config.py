@@ -9,6 +9,7 @@ WALLETS = [
     {"key": "W4", "icon": "🎯", "label": "W4 [PresetB 25m 10€]", "db": os.path.join(BASE_DIR, "wave2_w4.db"), "notify": False, "tick_offset": 400000},
     {"key": "W5", "icon": "⚡", "label": "W5 [Retail+DP 15m 10€]", "db": os.path.join(BASE_DIR, "wave2_w5.db"), "notify": True, "tick_offset": 500000},
     {"key": "W6", "icon": "🔥", "label": "W6 [RetailFrenzy 15m SL-20%]", "db": os.path.join(BASE_DIR, "wave2_w6.db"), "notify": True, "tick_offset": 600000},
+    {"key": "W7", "icon": "💎", "label": "W7 [Breakout25k 30m SL-25%]", "db": os.path.join(BASE_DIR, "wave2_w7.db"), "notify": True, "tick_offset": 700000},
 ]
 
 WALLET_DB_NAMES = [os.path.basename(w["db"]) for w in WALLETS]

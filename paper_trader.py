@@ -860,7 +860,7 @@ def _wave2_dbs_info() -> str:
     base = "/home/azureuser/memecoin_bot"
     parts = []
     tot_bytes = 0
-    for ico, wk, fname in ((("🤖", "W1", "wave2_w1.db"), ("🧪", "W2", "wave2_w2.db"), ("⚖️", "W3", "wave2_w3.db"), ("🎯", "W4", "wave2_w4.db"), ("⚡", "W5", "wave2_w5.db"), ("🔥", "W6", "wave2_w6.db"))):
+    for ico, wk, fname in ((("🤖", "W1", "wave2_w1.db"), ("🧪", "W2", "wave2_w2.db"), ("⚖️", "W3", "wave2_w3.db"), ("🎯", "W4", "wave2_w4.db"), ("⚡", "W5", "wave2_w5.db"), ("🔥", "W6", "wave2_w6.db"), ("💎", "W7", "wave2_w7.db"))):
         fpath = os.path.join(base, fname)
         if not os.path.exists(fpath):
             parts.append(f"{wk} n/d")
@@ -1836,7 +1836,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram("📦 Creazione backup di codici e database in corso...")
                 threading.Thread(target=run_backup_task, kwargs={"is_auto": False}, daemon=True).start()
             elif text in ("/help", "help", "/aiuto", "aiuto"):
-                help_msg = chr(10).join(['<b>🌊 2.4 — STRATEGIE IN USO</b>', '──────────', '<b>⚡ Trigger N1 (W1–W4)</b>', '• Breakout +1% sul max | BuyR 65–95% (W4 ≤ 85%) | AvgTx ≥ $40', '', '<b>🛡️ Filtri base</b>', '• pumpfun_grad / pumpswap | Age ≤ 30m', '• Stop 3 flag RugCheck tossici + round-trip Jupiter', '• Latenza simulata: 3s | Hold base: 25m', '', '<b>🎛️ Preset</b>', '• <b>Preset A:</b> Liq ≥ $35k | AvgTx ≥ $80 | BuyR ≤ 95%', '• <b>Preset B:</b> Liq ≥ $38k | AvgTx ≥ $200 | BuyR ≤ 85%', '', '<b>💼 Wallet attivi (1000€)</b>', '🤖 <b>W1 [Base]</b> — Preset A | 10€', '🧪 <b>W2 [Scale3T]</b> — Preset A | 40%@+80%, 30%@+150%, resto 25m | 10€', '⚖️ <b>W3 [Tier]</b> — Preset A | 5€ (sotto $38k) · 10€ ($38k–$50k) · 15€ (≥$50k)', '🎯 <b>W4 [Preset B]</b> — Preset B | 10€', '⚡ <b>W5 [Retail+DP]</b> — DP ≤ 5m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $12k · Vol5 ≥ $10k · AvgTx $35–$80 · BuyR 52–65% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)', '🔥 <b>W6 [RetailFrenzy]</b> — DP ≤ 3m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · BuyR 55–75% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)'])
+                help_msg = chr(10).join(['<b>🌊 2.4 — STRATEGIE IN USO</b>', '──────────', '<b>⚡ Trigger N1 (W1–W4)</b>', '• Breakout +1% sul max | BuyR 65–95% (W4 ≤ 85%) | AvgTx ≥ $40', '', '<b>🛡️ Filtri base</b>', '• pumpfun_grad / pumpswap | Age ≤ 30m', '• Stop 3 flag RugCheck tossici + round-trip Jupiter', '• Latenza simulata: 3s | Hold base: 25m', '', '<b>🎛️ Preset</b>', '• <b>Preset A:</b> Liq ≥ $35k | AvgTx ≥ $80 | BuyR ≤ 95%', '• <b>Preset B:</b> Liq ≥ $38k | AvgTx ≥ $200 | BuyR ≤ 85%', '', '<b>💼 Wallet attivi (1000€)</b>', '🤖 <b>W1 [Base]</b> — Preset A | 10€', '🧪 <b>W2 [Scale3T]</b> — Preset A | 40%@+80%, 30%@+150%, resto 25m | 10€', '⚖️ <b>W3 [Tier]</b> — Preset A | 5€ (sotto $38k) · 10€ ($38k–$50k) · 15€ (≥$50k)', '🎯 <b>W4 [Preset B]</b> — Preset B | 10€', '⚡ <b>W5 [Retail+DP]</b> — DP ≤ 5m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $12k · Vol5 ≥ $10k · AvgTx $35–$80 · BuyR 52–65% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)', '🔥 <b>W6 [RetailFrenzy]</b> — DP ≤ 3m · Px↑ · MC ≤ $100k · RC ≤ 15 · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · BuyR 55–75% | 10€ | Hold 15m · SL -20% · Trail -20% (+25%)', '💎 <b>W7 [Breakout25k]</b> — N1 + SecOK · Liq ≥ $25k · Age ≤ 15m | 10€ | Hold 30m · SL -25%'])
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui
@@ -1991,7 +1991,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
                 tok_addr = trow[0]
 
         if not tok_addr and arg:
-            for _wdb in ("wave2_w1.db", "wave2_w2.db", "wave2_w3.db", "wave2_w4.db", "wave2_w5.db", "wave2_w6.db"):
+            for _wdb in ("wave2_w1.db", "wave2_w2.db", "wave2_w3.db", "wave2_w4.db", "wave2_w5.db", "wave2_w6.db", "wave2_w7.db"):
                 _wp = f"/home/azureuser/memecoin_bot/{_wdb}"
                 if not os.path.exists(_wp):
                     continue
@@ -2143,7 +2143,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
 
     pos_w2 = {}
     if tok_addr:
-        for _wk, _wdb in (("W1", "wave2_w1.db"), ("W2", "wave2_w2.db"), ("W3", "wave2_w3.db"), ("W4", "wave2_w4.db"), ("W5", "wave2_w5.db")):
+        for _wk, _wdb in (("W1", "wave2_w1.db"), ("W2", "wave2_w2.db"), ("W3", "wave2_w3.db"), ("W4", "wave2_w4.db"), ("W5", "wave2_w5.db"), ("W6", "wave2_w6.db"), ("W7", "wave2_w7.db")):
             _wp = f"/home/azureuser/memecoin_bot/{_wdb}"
             if not os.path.exists(_wp):
                 continue
@@ -2340,9 +2340,9 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
             lines.append(f"🧪 <b>V2 #{pid2}</b>: <b>{st2}</b> | BE={be2}")
 
     if pos_w2:
-        _w_icons = {"W1": "🤖", "W2": "🧪", "W3": "⚖️", "W4": "🎯", "W5": "⚡"}
+        _w_icons = {"W1": "🤖", "W2": "🧪", "W3": "⚖️", "W4": "🎯", "W5": "⚡", "W6": "🔥", "W7": "💎"}
         _first_w = True
-        for _wk in ("W1", "W2", "W3", "W4", "W5"):
+        for _wk in ("W1", "W2", "W3", "W4", "W5", "W6", "W7"):
             _wp_row = pos_w2.get(_wk)
             if not _wp_row:
                 continue

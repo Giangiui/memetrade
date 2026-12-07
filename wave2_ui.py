@@ -241,6 +241,8 @@ def build_w2_open_message() -> tuple[str, dict]:
                     extra = " [" + " ".join(tags) + "]"
             elif w["key"] == "W6":
                 extra = " (SL -20%)"
+            elif w["key"] == "W7":
+                extra = " (SL -25%)"
 
             p_ent_hm = datetime.fromtimestamp(p["entry_ts"], tz=ROME_TZ).strftime("%H:%M")
             p_rem_s = max(0, int(p["exit_due_ts"] - now_ts))
@@ -461,7 +463,7 @@ def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
 
     n = len(common)
     open_tokens = set()
-    for wk in ("W1", "W2", "W3", "W4", "W5", "W6"):
+    for wk in ("W1", "W2", "W3", "W4", "W5", "W6", "W7"):
         for p in wdata[wk]["open"]:
             open_tokens.add(p["token"])
 
@@ -522,6 +524,7 @@ def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
         ("🎯", "W4", "PresetB"),
         ("⚡", "W5", "Retail+DP"),
         ("🔥", "W6", "Frenzy"),
+        ("💎", "W7", "Breakout25k"),
     ]:
         if key not in wdata:
             continue

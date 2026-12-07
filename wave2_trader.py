@@ -28,6 +28,7 @@ EUR_USD = float(os.environ.get("EUR_USD", str(pt.EUR_USD)))
 START_CAPITAL = 1000.0
 HOLD_SECONDS = 25 * 60
 HOLD_SECONDS_W5 = 15 * 60
+HOLD_SECONDS_W7 = 30 * 60
 POLL_SECONDS = 3.0
 SIGNAL_INTERVAL = 5.0
 DEX_PRICE_INTERVAL = 10.0
@@ -53,7 +54,7 @@ _PENDING_CLOSES: list[dict] = []
 _CLOSE_RETRY_STATE: dict[tuple[str, int], dict] = {}
 _DEX_STATUS_CACHE: dict[str, tuple[float, tuple[str, float, float]]] = {}
 _STOP_EVENT = threading.Event()
-_W_ICONS = {"W1": "🤖", "W2": "🧪", "W3": "⚖️", "W4": "🎯", "W5": "⚡", "W6": "🔥"}
+_W_ICONS = {"W1": "🤖", "W2": "🧪", "W3": "⚖️", "W4": "🎯", "W5": "⚡", "W6": "🔥", "W7": "💎"}
 _SEP = "──────────"
 
 
@@ -67,7 +68,7 @@ def _send_unified_open(addr: str, sym: str, sig: dict, last: dict, opened: list[
         f"Token: <b>{tok_lbl}</b> (JUPITER)",
         f"<code>{addr}</code>",
         *w_parts,
-        f"Uscita: tra {int((HOLD_SECONDS_W6 if all(x['wk'] == 'W6' for x in opened) else (HOLD_SECONDS_W5 if all(x['wk'] == 'W5' for x in opened) else HOLD_SECONDS)) // 60)}m | Liq: ${sig['liq']:,.0f} | AvgTrd: ${sig['avg_trade']:,.0f} | Buy: {sig['buy_ratio']*100:.0f}%",
+        f"Uscita: tra {int((HOLD_SECONDS_W7 if all(x['wk'] == 'W7' for x in opened) else (HOLD_SECONDS_W6 if all(x['wk'] == 'W6' for x in opened) else (HOLD_SECONDS_W5 if all(x['wk'] == 'W5' for x in opened) else HOLD_SECONDS))) // 60)}m | Liq: ${sig['liq']:,.0f} | AvgTrd: ${sig['avg_trade']:,.0f} | Buy: {sig['buy_ratio']*100:.0f}%",
         f'🔗 <a href="https://dexscreener.com/solana/{addr}">Grafico DexScreener</a>',
     ]
     entry_mk = {"inline_keyboard": [[{"text": "⏳ Open", "callback_data": "send_open"}]]}
@@ -790,6 +791,28 @@ def maybe_sl_w6(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> Non
                 close_full_position(w_cfg, conn, lat_conn, row, now_ts, "TRAIL_20")
 
 
+SL_PCT_W7 = -25.0
+
+
+def maybe_sl_w7(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> None:
+    wk = w_cfg["key"]
+    rows = conn.execute(
+        "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
+        "FROM positions WHERE status='OPEN'"
+    ).fetchall()
+    for row in rows:
+        pos_id, token, sym, sz, entry_px, rem_raw, realized_eur = row
+        if (wk, pos_id) in _CLOSE_RETRY_STATE:
+            continue
+        cur_px = px_map.get(token)
+        if not cur_px or not entry_px or entry_px <= 0:
+            continue
+        chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
+        if chg_pct <= SL_PCT_W7:
+            log(f"{wk} SL_25 #{pos_id} {sym} chg={chg_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_25")
+
+
 def tier_size_w3(liq: float, vol5: float = 0.0) -> float:
     if liq < 38000.0:
         return 5.0
@@ -1223,7 +1246,7 @@ def main() -> None:
                             "FROM positions WHERE status='OPEN' AND exit_due_ts <= ?",
                             (now_ts,),
                         ).fetchall()
-                    def_reason = "TIME_15M" if wk in ("W5", "W6") else "TIME_25M"
+                    def_reason = "TIME_15M" if wk in ("W5", "W6") else ("TIME_30M" if wk == "W7" else "TIME_25M")
                     for row in due:
                         pos_id = row[0]
                         rstate = _CLOSE_RETRY_STATE.get((wk, pos_id))
@@ -1237,7 +1260,8 @@ def main() -> None:
                     w2_open = [r[0] for r in conns["W2"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()]
                     w6_open = [r[0] for r in conns["W6"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()] if "W6" in conns else []
                     w5_open = [r[0] for r in conns["W5"].execute("SELECT token FROM positions WHERE status='OPEN'").fetchall()] if "W5" in conns else []
-                    watch_toks = list(set(w2_open + w5_open + w6_open))
+                    w7_open = [r[0] for r in conns["W7"].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()] if "W7" in conns else []
+                    watch_toks = list(set(w2_open + w5_open + w6_open + w7_open))
                     if watch_toks:
                         px_map = fetch_dex_prices(watch_toks)
                         if w2_open:
@@ -1250,6 +1274,10 @@ def main() -> None:
                             w5_cfg_sl = next((w for w in WALLETS if w["key"] == "W5"), None)
                             if w5_cfg_sl:
                                 maybe_sl_w6(w5_cfg_sl, conns["W5"], lat_conn, px_map, now_ts)
+                        if w7_open:
+                            w7_cfg_sl = next((w for w in WALLETS if w["key"] == "W7"), None)
+                            if w7_cfg_sl:
+                                maybe_sl_w7(w7_cfg_sl, conns["W7"], lat_conn, px_map, now_ts)
 
                 # 3. Scansione nuovi segnali sincronizzati ogni 5s
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:
@@ -1287,7 +1315,7 @@ def main() -> None:
                         eligible = []
                         for w in WALLETS:
                             wk = w["key"]
-                            if wk in ("W5", "W6"):
+                            if wk in ("W5", "W6", "W7"):
                                 continue
                             if cb_state[wk][0]:
                                 continue
@@ -1471,11 +1499,66 @@ def main() -> None:
                             log(f"W6 OPEN #{pos_id} {sym} sz=10e px={entry_px_jup:.8f} imp={imp_10:.2f}% age={last.get('age')}")
                             _send_unified_open(addr, sym, sig6, last, [{"wk": "W6", "id": pos_id, "sz": 10.0}])
 
+                    # 6. Motore indipendente W7 [Breakout25k + SecOK + Age<=15m | Hold 30m | SL -25%]
+                    w7_cfg = next((w for w in WALLETS if w["key"] == "W7"), None)
+                    if w7_cfg and not cb_state.get("W7", (False, ""))[0] and not _STOP_EVENT.is_set():
+                        c7 = conns["W7"]
+                        for addr, series in by_token.items():
+                            if _STOP_EVENT.is_set():
+                                break
+                            ok7, sig7 = pt.check_n1_signal(series, start_ts, now_ts)
+                            if not ok7 or sig7["liq"] < 25000.0:
+                                continue
+                            last = series[-1]
+                            age7 = last.get("age")
+                            if age7 is None or age7 > 15.0:
+                                continue
+                            tmeta = meta.get(addr, {})
+                            mint_ok = tmeta.get("mint_revoked") in (1, True, "1", "true", "True")
+                            freeze_ok = tmeta.get("freeze_revoked") in (1, True, "1", "true", "True")
+                            if not (mint_ok and freeze_ok):
+                                continue
+                            if c7.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone():
+                                continue
+                            if get_cash(c7) < 10.0:
+                                continue
+                            base_usdc_raw = int(round(10.0 * EUR_USD * 1e6))
+                            q_buy = pt.jupiter_quote(pt.USDC_MINT, addr, base_usdc_raw, use_cache=False)
+                            if not q_buy:
+                                continue
+                            tok_raw_10 = int(q_buy.get("outAmount", 0))
+                            if tok_raw_10 <= 0:
+                                continue
+                            q_rt = pt.jupiter_quote(addr, pt.USDC_MINT, tok_raw_10, use_cache=False)
+                            if not q_rt:
+                                log(f"W7 SKIP {tmeta.get('symbol')} round-trip sell failed")
+                                continue
+                            back_usdc = int(q_rt.get("outAmount", 0))
+                            if back_usdc < base_usdc_raw * (1.0 - MAX_ROUNDTRIP_LOSS):
+                                log(f"W7 SKIP {tmeta.get('symbol')} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
+                                continue
+                            imp_10 = _parse_impact(q_buy)
+                            sym = tmeta.get("symbol", addr[:6])
+                            entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / 1e6)
+                            pos_id = _open_position_atomic(
+                                c7, addr, sym, now_ts, now_ts + HOLD_SECONDS_W7, 10.0, entry_px_jup,
+                                tok_raw_10, sig7["liq"], last["vol5"], sig7["avg_trade"],
+                                sig7["buy_ratio"], age7, imp_10, grads_1h, avg_vol5_1h,
+                            )
+                            if pos_id is None:
+                                continue
+                            schedule_latency_check(
+                                lat_conn, "W7", pos_id, addr, "BUY", 10.0,
+                                pt.USDC_MINT, addr, base_usdc_raw, tok_raw_10, imp_10,
+                            )
+                            log(f"W7 OPEN #{pos_id} {sym} sz=10e px={entry_px_jup:.8f} imp={imp_10:.2f}% age={age7}")
+                            _send_unified_open(addr, sym, sig7, last, [{"wk": "W7", "id": pos_id, "sz": 10.0}])
+
                     if now_ts - last_summary_ts >= 900.0:
                         last_summary_ts = now_ts
                         _op_map = {
                             wk: int(conns[wk].execute("SELECT COUNT(*) FROM positions WHERE status='OPEN'").fetchone()[0])
-                            for wk in ("W1", "W2", "W3", "W4", "W5", "W6")
+                            for wk in ("W1", "W2", "W3", "W4", "W5", "W6", "W7")
                         }
                         _log_scan_summary(
                             now_ts, by_token, grads_1h, _n1_scan_cnt, _w2_scan_cnt, _rej_scan_cnt, _op_map,
