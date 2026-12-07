@@ -1464,10 +1464,41 @@ def run_backup_task(is_auto: bool = False) -> None:
                 if not ok2:
                     send_telegram(f"⚠️ memecoins.db salvato in locale, errore invio TG: <code>{html.escape(str(err2)[:200])}</code>")
             else:
-                send_telegram(
-                    f"ℹ️ <b>memecoins.db</b> compresso pesa <b>{mc_mb:.1f} MB</b> (oltre limite Telegram 50 MB): "
-                    f"salvato in locale in <code>{mc_zip}</code>."
-                )
+                chunk_bytes = 40 * 1024 * 1024
+                total_size = os.path.getsize(mc_zip)
+                n_parts = (total_size + chunk_bytes - 1) // chunk_bytes
+                base_name = os.path.basename(mc_zip)
+                failed_parts = []
+                with open(mc_zip, "rb") as src_f:
+                    for idx in range(1, n_parts + 1):
+                        data = src_f.read(chunk_bytes)
+                        if not data:
+                            break
+                        part_path = os.path.join(tmp_dir, f"{base_name}.part{idx:03d}")
+                        with open(part_path, "wb") as pf:
+                            pf.write(data)
+                        part_mb = len(data) / (1024 * 1024)
+                        part_cap = (
+                            f"🗄️ <b>memecoins.db ({ts_str})</b> — parte <b>{idx}/{n_parts}</b> "
+                            f"({part_mb:.2f} MB / tot {mc_mb:.2f} MB)"
+                        )
+                        ok_p, err_p = send_telegram_document(part_path, caption=part_cap)
+                        if not ok_p:
+                            time.sleep(2)
+                            ok_p, err_p = send_telegram_document(part_path, caption=part_cap)
+                        if not ok_p:
+                            failed_parts.append(f"{idx}/{n_parts}: {err_p}")
+                        try:
+                            os.remove(part_path)
+                        except Exception:
+                            pass
+                        if idx < n_parts:
+                            time.sleep(1)
+                if failed_parts:
+                    send_telegram(
+                        f"⚠️ <b>memecoins.db</b> salvato in locale (<code>{mc_zip}</code>), "
+                        f"errori invio parti TG: <code>{html.escape('; '.join(failed_parts)[:250])}</code>"
+                    )
 
         # Pulizia backup locali più vecchi di 7 giorni
         cutoff = time.time() - 7 * 86400
