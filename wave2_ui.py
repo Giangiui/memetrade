@@ -465,7 +465,7 @@ def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
         for p in wdata[wk]["open"]:
             open_tokens.add(p["token"])
 
-    lines = [f"⚖️ <b>CONFRONTO A/B/C [W1 vs W2 vs W3] ({n} trade in comune)</b>"]
+    lines = [f"⚖️ <b>CONFRONTO [🌊 2.3] ({n} trade in comune)</b>"]
 
     if n == 0:
         lines.append("Nessun trade chiuso in comune tra W1, W2 e W3 finora.")
@@ -480,24 +480,29 @@ def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
             wr = 100.0 * sum(1 for x in pnls if x > 0) / len(pnls)
             return f"• {icon} {label}: {tot:+.2f}€ | WR {wr:.1f}% | PF {_pf_str(pnls)}"
 
-        lines.append(_row_stat("🤖", "W1 [Base 25m 10€]", p1_list))
-        lines.append(_row_stat("🧪", "W2 [Scale3T 25m 10€]", p2_list))
-        lines.append(_row_stat("⚖️", "W3 [Tier 5/10/15€]", p3_list))
-        lines.append(f"• Delta (W2 - W1): {sum(p2_list) - sum(p1_list):+.2f}€")
-        lines.append(f"• Delta (W3 - W1): {sum(p3_list) - sum(p1_list):+.2f}€")
+        def _cmp_row(icon: str, key: str, short: str, pnls: list[float], delta: float | None = None) -> str:
+            tot = sum(pnls)
+            wr = 100.0 * sum(1 for x in pnls if x > 0) / len(pnls)
+            d_str = f" ({delta:+.2f}€ vs W1)" if delta is not None else ""
+            return f"{icon} <b>{key}</b> [{short}] · <b>{tot:+.2f}€</b>{d_str} | WR {wr:.0f}% · PF {_pf_str(pnls)}"
 
         t1_n = sum(1 for _, m2, _ in common if m2.get("t1_done"))
         t2_n = sum(1 for _, m2, _ in common if m2.get("t2_done"))
-        lines.append(f"• Uscite W2: T1 (+80%) {t1_n} | T2 (+150%) {t2_n} | Time25m {n}")
-
         s5 = sum(1 for _, _, m3 in common if abs(float(m3.get("size_eur") or 10.0) - 5.0) < 0.5)
         s10 = sum(1 for _, _, m3 in common if abs(float(m3.get("size_eur") or 10.0) - 10.0) < 0.5)
         s15 = sum(1 for _, _, m3 in common if abs(float(m3.get("size_eur") or 10.0) - 15.0) < 0.5)
-        lines.append(f"• Tier W3: 5€ ({s5}) | 10€ ({s10}) | 15€ ({s15})")
-        lines.append(f"• ⏳ Ancora aperti (almeno 1 lato): {len(open_tokens)}")
-        lines.append(SEP)
-        lines.append("Ultimi trade in comune:")
 
+        lines.append("")
+        lines.append(_cmp_row("🤖", "W1", "Base", p1_list))
+        lines.append(_cmp_row("🧪", "W2", "Scale3T", p2_list, sum(p2_list) - sum(p1_list)))
+        lines.append(f"   T1: {t1_n} · T2: {t2_n} · Time25m: {n}")
+        lines.append(_cmp_row("⚖️", "W3", "Tier", p3_list, sum(p3_list) - sum(p1_list)))
+        lines.append(f"   5€({s5}) · 10€({s10}) · 15€({s15})")
+        if open_tokens:
+            lines.append(f"⏳ Ancora aperti (almeno 1 lato): {len(open_tokens)}")
+
+        lines.append("")
+        lines.append(f"📋 <b>Ultimi {min(last_n, n)} comuni:</b>")
         for m1, m2, m3 in reversed(common[-last_n:]):
             sym = html.escape(str(m1.get("symbol") or m1["token"][:6]))
             t_tags = []
@@ -508,46 +513,32 @@ def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
             w2_tag = f" [{'+'.join(t_tags)}]" if t_tags else ""
             w3_sz = int(round(float(m3.get("size_eur") or 10.0)))
             lines.append(
-                f"• <b>{sym}</b> | W1 {m1['pnl_eur']:+.2f}€ | W2 {m2['pnl_eur']:+.2f}€{w2_tag} | W3 {m3['pnl_eur']:+.2f}€ ({w3_sz}€)"
+                f"• <b>{sym}</b> · W1 {m1['pnl_eur']:+.2f}€ | W2 {m2['pnl_eur']:+.2f}€{w2_tag} | W3 {m3['pnl_eur']:+.2f}€ ({w3_sz}€)"
             )
 
-    w4_cl = wdata["W4"]["closed"]
-    w4_op = wdata["W4"]["open"]
-    lines.append(SEP)
-    lines.append(f"🎯 <b>W4 [Preset B: Liq ≥ $25k, AvgTx ≥ $100]</b> ({len(w4_cl)} chiusi, {len(w4_op)} open)")
-    if w4_cl:
-        p4_list = [p["pnl_eur"] for p in w4_cl]
-        tot4 = sum(p4_list)
-        wr4 = 100.0 * sum(1 for x in p4_list if x > 0) / len(p4_list)
-        lines.append(f"• 🎯 W4 [Preset B 10€]: {tot4:+.2f}€ | WR {wr4:.1f}% | PF {_pf_str(p4_list)}")
-    else:
-        lines.append("• Nessun trade chiuso su W4 finora.")
-    w5_cl = wdata["W5"]["closed"]
-    w5_op = wdata["W5"]["open"]
     lines.append("")
-    lines.append(f"⚡ <b>W5 [Retail+DexPaid: Liq ≥ $12k, AvgTx $35–$80, 15m]</b> ({len(w5_cl)} chiusi, {len(w5_op)} open)")
-    if w5_cl:
-        p5_list = [float(p.get("pnl_eur") or 0.0) for p in w5_cl]
-        tot5 = sum(p5_list)
-        wr5 = 100.0 * sum(1 for x in p5_list if x > 0) / len(p5_list)
-        lines.append(f"• ⚡ W5 [Retail+DP 10€]: {tot5:+.2f}€ | WR {wr5:.1f}% | PF {_pf_str(p5_list)}")
-    else:
-        lines.append("• Nessun trade chiuso su W5 finora.")
-    if "W6" in wdata:
-        w6_cl = wdata["W6"]["closed"]
-        w6_op = wdata["W6"]["open"]
-        lines.append("")
-        lines.append(f"🔥 <b>W6 [RetailFrenzy+N1: Liq ≥ $15k, Vol5 ≥ $40k, TX ≥ 250, 15m SL-20%]</b> ({len(w6_cl)} chiusi, {len(w6_op)} open)")
-        if w6_cl:
-            p6_list = [float(p.get("pnl_eur") or 0.0) for p in w6_cl]
-            tot6 = sum(p6_list)
-            wr6 = 100.0 * sum(1 for x in p6_list if x > 0) / len(p6_list)
-            lines.append(f"• 🔥 W6 [RetailFrenzy 10€]: {tot6:+.2f}€ | WR {wr6:.1f}% | PF {_pf_str(p6_list)}")
+    lines.append("🔎 <b>Altri wallet (ingressi indipendenti):</b>")
+    for icon, key, short in [
+        ("🎯", "W4", "PresetB"),
+        ("⚡", "W5", "Retail+DP"),
+        ("🔥", "W6", "Frenzy"),
+    ]:
+        if key not in wdata:
+            continue
+        cl = wdata[key]["closed"]
+        op = wdata[key]["open"]
+        op_tag = f" · {len(op)} open" if op else ""
+        if cl:
+            plist = [float(p.get("pnl_eur") or 0.0) for p in cl]
+            tot = sum(plist)
+            wr = 100.0 * sum(1 for x in plist if x > 0) / len(plist)
+            lines.append(
+                f"{icon} <b>{key}</b> [{short}] · <b>{tot:+.2f}€</b> | {len(cl)}t · WR {wr:.0f}% · PF {_pf_str(plist)}{op_tag}"
+            )
         else:
-            lines.append("• Nessun trade chiuso su W6 finora.")
-
-
+            lines.append(f"{icon} <b>{key}</b> [{short}] · 0t{op_tag}")
+    lines.append("")
     now_hms = datetime.fromtimestamp(time.time(), tz=ROME_TZ).strftime("%H:%M:%S")
-    lines.append(f"🕒 Aggiornato: {now_hms}")
+    lines.append(f"🕒 <i>{now_hms}</i>")
     markup = {"inline_keyboard": [[{"text": "🔄 Aggiorna", "callback_data": "refresh_compare"}]]}
     return NL.join(lines), markup
