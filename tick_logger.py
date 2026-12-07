@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 from wallets_config import PAPER_DBS
 TICKS_DB = "/home/azureuser/memecoin_bot/wave2_ticks.db"
 INTERVAL_SEC = 30.0
+POST_EXIT_SEC = 900.0
 
 
 def init_ticks_db() -> sqlite3.Connection:
@@ -48,10 +49,13 @@ def get_open_positions() -> list[tuple[int, str, float]]:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
         try:
             cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-            if "status" in cols:
+            cutoff = time.time() - POST_EXIT_SEC
+            if "status" in cols and "exit_ts" in cols:
+                where = f"(UPPER(status) = 'OPEN' OR (exit_ts IS NOT NULL AND exit_ts >= {cutoff}))"
+            elif "status" in cols:
                 where = "UPPER(status) = 'OPEN'"
             elif "exit_ts" in cols:
-                where = "exit_ts IS NULL"
+                where = f"(exit_ts IS NULL OR exit_ts >= {cutoff})"
             elif "closed_at_utc" in cols:
                 where = "closed_at_utc IS NULL"
             elif "closed_at" in cols:
