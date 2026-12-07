@@ -493,8 +493,8 @@ def build_alpha_message(arg: str = "") -> str:
             sym = html.escape(r["symbol"] or r["mint"][:6])
             usr = html.escape((r["sender_username"] or "?")[:12])
             age = fmt_age_s(r["call_ts"])
-            jup = "✅" if r["entry_jup_ok"] else "⚠️"
             liq_k = (r["entry_liq"] or 0) / 1000.0
+            jup = "💀" if liq_k < 1.0 else ("✅" if r["entry_jup_ok"] else "⚠️")
             lines.append(
                 f"{star} <b>{sym}</b> <code>{r['mint'][:8]}</code> · {usr} ({age}) {jup} ${liq_k:.0f}k"
                 + NL
