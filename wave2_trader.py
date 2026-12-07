@@ -602,7 +602,7 @@ def passes_wave2_filters(series: list[dict], sig: dict, tmeta: dict) -> tuple[bo
     age = last.get("age")
     if age is None or age > 30.0:
         return False, "age"
-    if sig["buy_ratio"] > 0.85:
+    if sig["buy_ratio"] > 0.95:
         return False, "buyr"
     if last["mc"] > 0 and (last["liq"] / last["mc"]) > 1.0:
         return False, "liq_mc"
@@ -611,8 +611,8 @@ def passes_wave2_filters(series: list[dict], sig: dict, tmeta: dict) -> tuple[bo
         return False, "exit_pump"
     if tmeta.get("mint_revoked") == 0 or tmeta.get("freeze_revoked") == 0:
         return False, "mf"
-    if sig["liq"] < 20000.0:
-        return False, "liq_20k"
+    if sig["liq"] < 35000.0:
+        return False, "liq_35k"
     if sig["avg_trade"] < 80.0:
         return False, "avgtx_80"
     rlow = (tmeta.get("risks") or "").lower()
@@ -1294,9 +1294,10 @@ def main() -> None:
                             if wk == "W4" and (sig["liq"] < 38000.0 or sig["avg_trade"] < 200.0):
                                 continue
                             c = conns[wk]
-                            already = c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
-                            if already:
-                                continue
+                            if wk not in ("W1", "W2", "W3"):
+                                already = c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
+                                if already:
+                                    continue
                             sz = tier_size_w3(sig["liq"], series[-1]["vol5"]) if wk == "W3" else 10.0
                             if get_cash(c) >= sz:
                                 eligible.append((w, sz))
