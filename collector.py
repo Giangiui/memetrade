@@ -320,7 +320,7 @@ def get_next_interval_sec(age_sec):
     if age_sec < 2 * 3600:
         return 300
     if age_sec < 12 * 3600:
-        return 900
+        return 600
     if age_sec < 48 * 3600:
         return 1800
     return 3600
