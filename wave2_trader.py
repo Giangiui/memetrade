@@ -792,6 +792,9 @@ def maybe_sl_w6(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> Non
 
 
 SL_PCT_W7 = -25.0
+BE_ARM_MULT_W7 = 1.50
+BE_FLOOR_MULT_W7 = 1.05
+_W7_PEAK_PX: dict[tuple[str, int], float] = {}
 
 
 def maybe_sl_w7(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> None:
@@ -800,6 +803,11 @@ def maybe_sl_w7(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> Non
         "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
         "FROM positions WHERE status='OPEN'"
     ).fetchall()
+    open_ids = {r[0] for r in rows}
+    for k in list(_W7_PEAK_PX.keys()):
+        if k[0] == wk and k[1] not in open_ids:
+            _W7_PEAK_PX.pop(k, None)
+
     for row in rows:
         pos_id, token, sym, sz, entry_px, rem_raw, realized_eur = row
         if (wk, pos_id) in _CLOSE_RETRY_STATE:
@@ -807,9 +815,19 @@ def maybe_sl_w7(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> Non
         cur_px = px_map.get(token)
         if not cur_px or not entry_px or entry_px <= 0:
             continue
+        pk_key = (wk, pos_id)
+        peak_px = max(_W7_PEAK_PX.get(pk_key, entry_px), cur_px)
+        _W7_PEAK_PX[pk_key] = peak_px
         chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
+        if peak_px >= entry_px * BE_ARM_MULT_W7 and cur_px <= entry_px * BE_FLOOR_MULT_W7:
+            pk_pct = ((peak_px / entry_px) - 1.0) * 100.0
+            log(f"{wk} BE_50 #{pos_id} {sym} chg={chg_pct:.1f}% peak={pk_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            _W7_PEAK_PX.pop(pk_key, None)
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "BE_50")
+            continue
         if chg_pct <= SL_PCT_W7:
             log(f"{wk} SL_25 #{pos_id} {sym} chg={chg_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            _W7_PEAK_PX.pop(pk_key, None)
             close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_25")
 
 

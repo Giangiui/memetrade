@@ -242,7 +242,7 @@ def build_w2_open_message() -> tuple[str, dict]:
             elif w["key"] == "W6":
                 extra = " (SL -20%)"
             elif w["key"] == "W7":
-                extra = " (SL -25%)"
+                extra = " (SL-25% BE50)"
 
             p_ent_hm = datetime.fromtimestamp(p["entry_ts"], tz=ROME_TZ).strftime("%H:%M")
             p_rem_s = max(0, int(p["exit_due_ts"] - now_ts))
