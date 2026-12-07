@@ -1291,13 +1291,12 @@ def main() -> None:
                                 continue
                             if cb_state[wk][0]:
                                 continue
-                            if wk == "W4" and (sig["liq"] < 38000.0 or sig["avg_trade"] < 200.0):
+                            if wk == "W4" and (sig["liq"] < 38000.0 or sig["avg_trade"] < 200.0 or sig["buy_ratio"] > 0.85):
                                 continue
                             c = conns[wk]
-                            if wk not in ("W1", "W2", "W3"):
-                                already = c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
-                                if already:
-                                    continue
+                            already = c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
+                            if already:
+                                continue
                             sz = tier_size_w3(sig["liq"], series[-1]["vol5"]) if wk == "W3" else 10.0
                             if get_cash(c) >= sz:
                                 eligible.append((w, sz))
