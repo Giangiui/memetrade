@@ -730,6 +730,12 @@ def collect_cycle(conn):
             if age_sec >= MAX_HORIZON_SEC:
                 new_status = "completed"
                 closed_completed += 1
+            elif age_sec >= 2 * 60 and (liq is None or liq < 500):
+                new_status = "dead"
+                closed_dead += 1
+            elif age_sec >= 5 * 60 and (liq is None or liq < 2000) and vol_m5_cur < 20 and txns_m5_cur == 0:
+                new_status = "dead"
+                closed_dead += 1
             elif age_sec >= 10 * 60 and (liq is None or liq < 1000):
                 new_status = "dead"
                 closed_dead += 1
