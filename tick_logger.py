@@ -84,8 +84,16 @@ def fetch_dexscreener(tokens: list[str]) -> dict[str, dict]:
         chunk = unique[idx : idx + 25]
         url = f"https://api.dexscreener.com/latest/dex/tokens/{','.join(chunk)}"
         req = urllib.request.Request(url, headers={"User-Agent": "paper-tick-logger/1.0"})
-        with urllib.request.urlopen(req, timeout=10) as resp:
-            data = json.loads(resp.read().decode("utf-8"))
+        data = None
+        for _attempt in range(2):
+            try:
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                break
+            except Exception:
+                if _attempt == 1:
+                    raise
+                time.sleep(2)
 
         by_tok: dict[str, list[dict]] = {}
         for p in data.get("pairs") or []:
