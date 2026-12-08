@@ -17,14 +17,14 @@ logging.basicConfig(
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DB_PATH = os.path.join(BASE_DIR, "memecoins.db")
 
-LOOP_INTERVAL = 60                  # ciclo principale ogni 60s
+LOOP_INTERVAL = 20                  # ciclo principale ogni 20s
 MAX_HORIZON_SEC = 168 * 3600        # 7 giorni (168h) di osservazione
 RUGCHECK_MAX_PER_CYCLE = 10         # limite per ciclo su RugCheck
-HELIUS_MAX_PER_CYCLE = 8            # limite per ciclo su Helius
-HELIUS_MAX_PAGES = 5                # max 5.000 account per token per risparmiare crediti
-HOLDER_CHECKPOINTS = [0, 3600, 21600, 86400, 259200]  # T0, 1h, 6h, 24h, 72h
+HELIUS_MAX_PER_CYCLE = 1            # max 1 token ogni 20s (anti-429)
+HELIUS_MAX_PAGES = 1                # max 1.000 holder per token (10 crediti/call)
+HOLDER_CHECKPOINTS = [0, 3600]      # T0, 1h
 
-HELIUS_API_KEY = os.environ.get("HELIUS_API_KEY", "").strip()
+HELIUS_API_KEY = (os.environ.get("HELIUS_API_KEY_2") or os.environ.get("HELIUS_API_KEY") or "").strip()
 HELIUS_RPC_URL = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}" if HELIUS_API_KEY else ""
 
 PROFILES_URL = "https://api.dexscreener.com/token-profiles/latest/v1"
@@ -141,8 +141,22 @@ def fetch_geckoterminal_pumpswap_fallback() -> int:
         send_alert("gecko_fb_err", f"🚨 <b>FALLBACK GECKOTERMINAL KO</b>\n<code>{html.escape(str(exc))[:300]}</code>", cooldown_sec=900)
     return added
 
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
+
 session = requests.Session()
 session.headers.update({"User-Agent": "memecoin-collector/3.1"})
+_retry_cfg = Retry(
+    total=3,
+    connect=2,
+    read=2,
+    backoff_factor=0.3,
+    allowed_methods=frozenset(["GET", "POST"]),
+    raise_on_status=False,
+)
+_adapter = HTTPAdapter(pool_connections=16, pool_maxsize=16, max_retries=_retry_cfg)
+session.mount("https://", _adapter)
+session.mount("http://", _adapter)
 
 
 def add_column_if_missing(conn, table, column_def):
