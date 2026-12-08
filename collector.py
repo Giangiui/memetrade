@@ -394,6 +394,19 @@ def update_boost_flags(conn, now_utc):
     return updated
 
 
+_HELIUS_ALERT_LAST_TS = 0.0
+_HELIUS_ALERT_COOLDOWN = 6 * 3600
+
+
+def _alert_helius_error(reason: str) -> None:
+    global _HELIUS_ALERT_LAST_TS
+    logging.warning("Helius holder_count errore: %s", reason)
+    now_ts = time.time()
+    if now_ts - _HELIUS_ALERT_LAST_TS >= _HELIUS_ALERT_COOLDOWN:
+        _HELIUS_ALERT_LAST_TS = now_ts
+        _notify_tg(f"⚠️ <b>COLLECTOR — ERRORE HELIUS</b>\n<code>{reason[:250]}</code>\n(Prossimo alert tra max 6h)")
+
+
 def fetch_helius_holder_count(mint_addr):
     if not HELIUS_RPC_URL:
         return None
@@ -415,8 +428,12 @@ def fetch_helius_holder_count(mint_addr):
         }
         resp = session.post(HELIUS_RPC_URL, json=payload, timeout=15)
         if resp.status_code != 200:
+            _alert_helius_error(f"HTTP {resp.status_code}: {resp.text[:160]}")
             return None
         body = resp.json()
+        if body.get("error"):
+            _alert_helius_error(f"RPC error: {body.get('error')}")
+            return None
         result = body.get("result")
         if not result:
             return None
