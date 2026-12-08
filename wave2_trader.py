@@ -29,9 +29,9 @@ START_CAPITAL = 1000.0
 HOLD_SECONDS = 25 * 60
 HOLD_SECONDS_W5 = 15 * 60
 HOLD_SECONDS_W7 = 30 * 60
-POLL_SECONDS = 3.0
-SIGNAL_INTERVAL = 5.0
-DEX_PRICE_INTERVAL = 10.0
+POLL_SECONDS = 2.0
+SIGNAL_INTERVAL = 2.0
+DEX_PRICE_INTERVAL = 2.0
 VM_CHECK_INTERVAL = 300.0
 VM_ALERT_COOLDOWN = 6 * 3600.0
 VM_THRESHOLD_PCT = 85.0
@@ -263,7 +263,7 @@ def schedule_latency_check(
 ) -> None:
     def _worker() -> None:
         try:
-            time.sleep(3.0)
+            time.sleep(2.0)
             q3 = pt.jupiter_quote(in_mint, out_mint, amount_raw, use_cache=False)
             q3_out = int(q3.get("outAmount", 0)) if q3 else 0
             q3_imp = _parse_impact(q3) if q3 else None
@@ -661,7 +661,7 @@ def check_w5_retail_dexpaid(
     buy_ratio = buys / txns
     if not (35.0 <= avg_trade <= 80.0):
         return False, {"reason": "avgtx"}
-    if not (0.52 <= buy_ratio <= 0.65):
+    if not (0.56 <= buy_ratio <= 0.65):
         return False, {"reason": "buyr"}
     if mc > 100000.0:
         return False, {"reason": "mc_high"}
