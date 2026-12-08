@@ -118,7 +118,10 @@ def build_smart_status_message() -> str:
             return "\n".join(lines + ["• Tabella <code>smart_wallets</code> non ancora presente."])
 
         tot_sig = cur.execute("SELECT COUNT(*) FROM smart_signals").fetchone()[0] if "smart_signals" in tables else 0
+        last_upd = cur.execute("SELECT MAX(ts_utc) FROM smart_signals").fetchone()[0] if "smart_signals" in tables else None
         tot_dev = cur.execute("SELECT COUNT(*) FROM dev_profiles").fetchone()[0] if "dev_profiles" in tables else 0
+        upd_txt = f" ({html.escape(str(last_upd))} UTC)" if last_upd else ""
+        lines.append(f"⚠️ <i>Modulo in pausa — dati fermi all'ultimo aggiornamento{upd_txt}</i>")
 
         perf_sql = """
         WITH sig_tokens AS (
