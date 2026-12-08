@@ -15,9 +15,10 @@ DB_PATH = "/home/azureuser/memecoin_bot/memecoins.db"
 ENV_PATH = "/home/azureuser/memecoin_bot/.env"
 
 
-def get_helius_key():
+def get_helius_keys():
     if not os.path.exists(ENV_PATH):
-        return ""
+        return []
+    keys = []
     with open(ENV_PATH, encoding="utf-8", errors="ignore") as f:
         for line in f:
             line = line.strip()
@@ -26,8 +27,82 @@ def get_helius_key():
                 v = v.strip().strip('"').strip("'")
                 if "HELIUS" in k.upper() and v:
                     m = re.search(r"api-key=([A-Za-z0-9-]+)", v)
-                    return m.group(1) if m else v
-    return ""
+                    key = m.group(1) if m else v
+                    if key and key not in keys:
+                        keys.append(key)
+    return keys
+
+
+def fetch_helius_txs(address, limit, api_keys, key_state):
+    while key_state["idx"] < len(api_keys):
+        idx = key_state["idx"]
+        url = f"https://api.helius.xyz/v0/addresses/{address}/transactions?api-key={api_keys[idx]}&limit={limit}"
+        resp = requests.get(url, timeout=15)
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code in (401, 402, 403, 429):
+            print(f"[HELIUS] Chiave #{idx + 1} errore HTTP {resp.status_code}, failover alla successiva...")
+            key_state["idx"] += 1
+            continue
+        return []
+    return []
+
+
+def get_rpc_urls():
+    if not os.path.exists(ENV_PATH):
+        return []
+    env = {}
+    with open(ENV_PATH, encoding="utf-8", errors="ignore") as f:
+        for line in f:
+            line = line.strip()
+            if "=" in line and not line.startswith("#"):
+                k, v = line.split("=", 1)
+                env[k.strip().upper()] = v.strip().strip('"').strip("'")
+    urls = []
+    for k in ("ALCHEMY_RPC_URL", "FALLBACK_RPC_URL"):
+        u = env.get(k, "")
+        if u and u.startswith("http"):
+            urls.append((k, u))
+    urls.append(("SOLANA_PUBLIC_RPC", "https://api.mainnet-beta.solana.com"))
+    return urls
+
+
+def fetch_deployer_rpc(mint, rpc_urls):
+    for name, url in rpc_urls:
+        try:
+            r1 = requests.post(url, json={
+                "jsonrpc": "2.0", "id": 1,
+                "method": "getSignaturesForAddress",
+                "params": [mint, {"limit": 50}]
+            }, timeout=15)
+            if r1.status_code != 200:
+                continue
+            sigs = (r1.json().get("result") or [])
+            if not sigs:
+                continue
+            oldest_sig = sigs[-1].get("signature")
+            if not oldest_sig:
+                continue
+            time.sleep(0.35)
+            r2 = requests.post(url, json={
+                "jsonrpc": "2.0", "id": 2,
+                "method": "getTransaction",
+                "params": [oldest_sig, {"encoding": "jsonParsed", "maxSupportedTransactionVersion": 1}]
+            }, timeout=15)
+            if r2.status_code != 200:
+                continue
+            res = r2.json().get("result") or {}
+            keys = (((res.get("transaction") or {}).get("message") or {}).get("accountKeys")) or []
+            if not keys:
+                continue
+            first = keys[0]
+            deployer = first.get("pubkey") if isinstance(first, dict) else first
+            if deployer:
+                time.sleep(0.25)
+                return deployer
+        except Exception:
+            continue
+    return None
 
 
 def ensure_tables(cur):
@@ -64,10 +139,11 @@ def ensure_tables(cur):
 
 
 def run_cycle():
-    api_key = get_helius_key()
-    if not api_key:
-        print("Chiave HELIUS non trovata in .env")
+    api_keys = get_helius_keys()
+    if not api_keys:
+        print("Nessuna chiave HELIUS trovata in .env")
         return
+    key_state = {"idx": 0}
 
     now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
 
@@ -94,10 +170,8 @@ def run_cycle():
 
     recent_buy_mints = set()
     for idx, w in enumerate(active_wallets, 1):
-        url = f"https://api.helius.xyz/v0/addresses/{w}/transactions?api-key={api_key}&limit=25"
         try:
-            resp = requests.get(url, timeout=15)
-            txs = resp.json() if resp.status_code == 200 else []
+            txs = fetch_helius_txs(w, 25, api_keys, key_state)
         except Exception as exc:
             print(f"[{idx:02d}] {w[:10]}... ERR: {exc}")
             continue
@@ -201,19 +275,13 @@ def run_cycle():
     finally:
         cm.close()
 
-    # Fase rete 2: chiamate Helius per identificare i deployer (nessun lock DB)
+    # Fase rete 2: chiamate RPC standard (Alchemy -> Chainstack) per identificare i deployer (0 crediti Helius)
+    rpc_urls = get_rpc_urls()
     dev_updates = []
     for mint in to_check_devs:
-        url = f"https://api.helius.xyz/v0/addresses/{mint}/transactions?api-key={api_key}&limit=50"
-        try:
-            resp = requests.get(url, timeout=15)
-            txs = resp.json() if resp.status_code == 200 else []
-        except Exception:
-            continue
-        if not txs:
-            continue
-
-        deployer = txs[-1].get("feePayer")
+        if not rpc_urls:
+            break
+        deployer = fetch_deployer_rpc(mint, rpc_urls)
         if not deployer:
             continue
 
