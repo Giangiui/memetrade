@@ -302,6 +302,10 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
 
     blocks = []
     inactive = []
+    grand_pnl = 0.0
+    grand_trades = 0
+    grand_wins = 0
+    grand_losses = 0
 
     for w in WALLETS:
         d = wdata_map[w["key"]]
@@ -313,7 +317,7 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         op_cnt = len(d["open"])
         n = len(cl)
 
-        if d_start is not None and n == 0 and op_cnt == 0:
+        if n == 0 and op_cnt == 0:
             inactive.append(w["key"])
             continue
 
@@ -321,6 +325,11 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         losses = [p for p in cl if p["pnl_eur"] <= 0]
         pnls = [p["pnl_eur"] for p in cl]
         tot_pnl = sum(pnls)
+        grand_pnl += tot_pnl
+        grand_trades += n
+        grand_wins += len(wins)
+        grand_losses += len(losses)
+
         wr = (100.0 * len(wins) / n) if n > 0 else 0.0
         pf = _pf_str(pnls)
         avg_t = (tot_pnl / n) if n > 0 else 0.0
@@ -333,28 +342,42 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         rug_pnl = sum(p["pnl_eur"] for p in rugs)
 
         s_lbl = html.escape(_short_label(w["label"]))
-        l1 = f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · <b>{tot_pnl:+.2f}€</b> (PF {pf} | WR {wr:.0f}%)"
-        extra = ""
+        l1 = f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · <b>{tot_pnl:+.2f}€</b>"
+        l2 = f"- {n} trade ({len(wins)}🟢 / {len(losses)}🔴) · WR {wr:.0f}% · PF {pf}"
+
+        wl_parts = []
+        if wins:
+            wl_parts.append(f"Win {avg_w:+.2f}€")
+        if losses:
+            wl_parts.append(f"Loss {avg_l:+.2f}€")
+        wl_txt = (" · " + " / ".join(wl_parts)) if wl_parts else ""
+        l3 = f"- Avg {avg_t:+.2f}€{wl_txt}"
+
+        extras = []
+        if runners:
+            extras.append(f"Run: {len(runners)} ({run_pnl:+.2f}€)")
+        if rugs:
+            extras.append(f"Rug: {len(rugs)} ({rug_pnl:+.2f}€)")
         if w["key"] == "W2" and cl:
             t1_n = sum(1 for p in cl if p.get("t1_done"))
             t2_n = sum(1 for p in cl if p.get("t2_done"))
-            extra += f" · T1:{t1_n} T2:{t2_n}"
+            extras.append(f"T1:{t1_n} T2:{t2_n}")
         elif w["key"] == "W3" and cl:
             s5 = sum(1 for p in cl if abs(p["size_eur"] - 5.0) < 0.5)
             s10 = sum(1 for p in cl if abs(p["size_eur"] - 10.0) < 0.5)
             s15 = sum(1 for p in cl if abs(p["size_eur"] - 15.0) < 0.5)
-            extra += f" · {s5}/{s10}/{s15}"
+            extras.append(f"{s5}/{s10}/{s15}")
         if op_cnt > 0:
-            extra += f" · Open {op_cnt}"
+            extras.append(f"Open: {op_cnt}")
 
-        l2 = (
-            f"{n}t ({len(wins)}🟢/{len(losses)}🔴) · Avg {avg_t:+.2f}€ · "
-            f"W/L {avg_w:+.2f}/{avg_l:+.2f}€ · "
-            f"Run {len(runners)} ({run_pnl:+.2f}€) / Rug {len(rugs)} ({rug_pnl:+.2f}€){extra}"
-        )
-        blocks.append((tot_pnl, [l1, l2]))
+        card = [l1, l2, l3]
+        if extras:
+            card.append("- " + " · ".join(extras))
+        blocks.append((tot_pnl, card))
 
-    lines = [title]
+    grand_wr = (100.0 * grand_wins / grand_trades) if grand_trades > 0 else 0.0
+    summary = f"Totale: <b>{grand_pnl:+.2f}€</b> · {grand_trades} trade ({grand_wins}🟢 / {grand_losses}🔴 · WR {grand_wr:.0f}%)"
+    lines = [title, summary]
     for _, b in blocks:
         lines.append("")
         lines.extend(b)
@@ -418,12 +441,13 @@ def build_w2_history_page(wallet_key: str = "W1", page: int = 0, per_page: int =
                 f"{em} #{p['id']} <b>{sym}</b> ({sz:.0f}€) | {pnl:+.2f}€ ({pct:+.1f}%) | {dt_s} | {html.escape(reason)}{extra}"
             )
 
-    # Switch wallet in alto
-    row_w = []
+    # Switch wallet su piu righe (max 4 per riga) per mantenere leggibili le etichette
+    w_btns = []
     for item in WALLETS:
         k = item["key"]
         lbl = f"✅ {k}" if k == wk else f"{item['icon']} {k}"
-        row_w.append({"text": lbl, "callback_data": f"w2_hist:{k}:0"})
+        w_btns.append({"text": lbl, "callback_data": f"w2_hist:{k}:0"})
+    wallet_rows = [w_btns[i : i + 4] for i in range(0, len(w_btns), 4)]
 
     # Navigazione + aggiorna
     row_nav = []
@@ -433,7 +457,7 @@ def build_w2_history_page(wallet_key: str = "W1", page: int = 0, per_page: int =
     if page + 1 < total_pages:
         row_nav.append({"text": "Succ ▶️", "callback_data": f"w2_hist:{wk}:{page + 1}"})
 
-    return NL.join(lines), {"inline_keyboard": [row_w, row_nav]}
+    return NL.join(lines), {"inline_keyboard": [*wallet_rows, row_nav]}
 
 
 def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
