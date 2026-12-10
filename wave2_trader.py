@@ -756,6 +756,17 @@ def check_w6_retail_frenzy(
     return True, {"liq": liq, "avg_trade": avg_trade, "buy_ratio": buy_ratio}
 
 
+def _confirm_jup_sl_pct(token: str, rem_raw: int, entry_px: float) -> float | None:
+    rem_int = int(rem_raw or 0)
+    if rem_int <= 0 or not entry_px or entry_px <= 0:
+        return None
+    q = pt.jupiter_quote(token, pt.USDC_MINT, rem_int, use_cache=False)
+    if not q or int(q.get("outAmount", 0)) <= 0:
+        return None
+    jup_px = (int(q["outAmount"]) / 1e6) / (rem_int / 1e6)
+    return ((jup_px / entry_px) - 1.0) * 100.0
+
+
 def maybe_sl_w6(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> None:
     wk = w_cfg["key"]
     rows = conn.execute(
@@ -775,18 +786,44 @@ def maybe_sl_w6(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> Non
         if not cur_px or not entry_px or entry_px <= 0:
             continue
         pk_key = (wk, pos_id)
-        peak_px = max(_W6_PEAK_PX.get(pk_key, entry_px), cur_px)
-        _W6_PEAK_PX[pk_key] = peak_px
+        prev_peak = _W6_PEAK_PX.get(pk_key, entry_px)
         chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
+        if cur_px > prev_peak:
+            if cur_px >= entry_px * 1.25:
+                jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+                jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
+                if jup_px is None or jup_px < entry_px * 1.25:
+                    j_str = f"{jup_chg:.1f}%" if jup_chg is not None else "err"
+                    log(f"{wk} TRAIL_20 PEAK_SKIP_JUP #{pos_id} {sym} dex={chg_pct:.1f}% jup={j_str}")
+                    peak_px = prev_peak
+                else:
+                    peak_px = max(prev_peak, jup_px)
+            else:
+                peak_px = cur_px
+        else:
+            peak_px = prev_peak
+        _W6_PEAK_PX[pk_key] = peak_px
         if chg_pct <= SL_PCT_W6:
-            log(f"{wk} SL_20 #{pos_id} {sym} chg={chg_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+            if jup_chg is None or jup_chg > SL_PCT_W6:
+                j_str = f"{jup_chg:.1f}%" if jup_chg is not None else "err"
+                log(f"{wk} SL_20 SKIP_JUP #{pos_id} {sym} dex={chg_pct:.1f}% jup={j_str}")
+                continue
+            log(f"{wk} SL_20 #{pos_id} {sym} dex={chg_pct:.1f}% jup={jup_chg:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
             _W6_PEAK_PX.pop(pk_key, None)
             close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_20")
             continue
         if peak_px >= entry_px * 1.25:
             dd_peak = ((cur_px / peak_px) - 1.0) * 100.0
             if dd_peak <= -20.0:
-                log(f"{wk} TRAIL_20 #{pos_id} {sym} chg={chg_pct:.1f}% dd_peak={dd_peak:.1f}% peak={peak_px:.8f} px={cur_px:.8f}")
+                jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+                jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
+                jup_dd = ((jup_px / peak_px) - 1.0) * 100.0 if jup_px is not None else None
+                if jup_dd is None or jup_dd > -20.0:
+                    j_str = f"{jup_dd:.1f}%" if jup_dd is not None else "err"
+                    log(f"{wk} TRAIL_20 SKIP_JUP #{pos_id} {sym} dex_dd={dd_peak:.1f}% jup_dd={j_str}")
+                    continue
+                log(f"{wk} TRAIL_20 #{pos_id} {sym} chg={chg_pct:.1f}% dd_peak={dd_peak:.1f}% jup_dd={jup_dd:.1f}% peak={peak_px:.8f} px={cur_px:.8f}")
                 _W6_PEAK_PX.pop(pk_key, None)
                 close_full_position(w_cfg, conn, lat_conn, row, now_ts, "TRAIL_20")
 
@@ -816,17 +853,42 @@ def maybe_sl_w7(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> Non
         if not cur_px or not entry_px or entry_px <= 0:
             continue
         pk_key = (wk, pos_id)
-        peak_px = max(_W7_PEAK_PX.get(pk_key, entry_px), cur_px)
-        _W7_PEAK_PX[pk_key] = peak_px
+        prev_peak = _W7_PEAK_PX.get(pk_key, entry_px)
         chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
+        if cur_px > prev_peak:
+            if cur_px >= entry_px * BE_ARM_MULT_W7 and prev_peak < entry_px * BE_ARM_MULT_W7:
+                jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+                jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
+                if jup_px is None or jup_px < entry_px * BE_ARM_MULT_W7:
+                    j_str = f"{jup_chg:.1f}%" if jup_chg is not None else "err"
+                    log(f"{wk} BE_50 ARM_SKIP_JUP #{pos_id} {sym} dex={chg_pct:.1f}% jup={j_str}")
+                    peak_px = prev_peak
+                else:
+                    peak_px = max(prev_peak, jup_px)
+            else:
+                peak_px = cur_px
+        else:
+            peak_px = prev_peak
+        _W7_PEAK_PX[pk_key] = peak_px
         if peak_px >= entry_px * BE_ARM_MULT_W7 and cur_px <= entry_px * BE_FLOOR_MULT_W7:
+            jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+            jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
+            if jup_px is None or jup_px > entry_px * BE_FLOOR_MULT_W7:
+                j_str = f"{jup_chg:.1f}%" if jup_chg is not None else "err"
+                log(f"{wk} BE_50 SKIP_JUP #{pos_id} {sym} dex={chg_pct:.1f}% jup={j_str}")
+                continue
             pk_pct = ((peak_px / entry_px) - 1.0) * 100.0
-            log(f"{wk} BE_50 #{pos_id} {sym} chg={chg_pct:.1f}% peak={pk_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            log(f"{wk} BE_50 #{pos_id} {sym} chg={chg_pct:.1f}% jup={jup_chg:.1f}% peak={pk_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
             _W7_PEAK_PX.pop(pk_key, None)
             close_full_position(w_cfg, conn, lat_conn, row, now_ts, "BE_50")
             continue
         if chg_pct <= SL_PCT_W7:
-            log(f"{wk} SL_25 #{pos_id} {sym} chg={chg_pct:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
+            jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+            if jup_chg is None or jup_chg > SL_PCT_W7:
+                j_str = f"{jup_chg:.1f}%" if jup_chg is not None else "err"
+                log(f"{wk} SL_25 SKIP_JUP #{pos_id} {sym} dex={chg_pct:.1f}% jup={j_str}")
+                continue
+            log(f"{wk} SL_25 #{pos_id} {sym} dex={chg_pct:.1f}% jup={jup_chg:.1f}% px={cur_px:.8f} entry={entry_px:.8f}")
             _W7_PEAK_PX.pop(pk_key, None)
             close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_25")
 
@@ -1059,9 +1121,13 @@ def maybe_scale_w2(
         mult = cur_px / entry_px
         if not t1 and mult >= 1.80:
             sell_raw = min(int(init_raw * 0.40), int(rem_raw))
-            q = pt.jupiter_quote(token, pt.USDC_MINT, sell_raw, use_cache=False)
+            q = pt.jupiter_quote(token, pt.USDC_MINT, sell_raw, use_cache=False) if sell_raw > 0 else None
             if q and int(q.get("outAmount", 0)) > 0:
                 out_raw = int(q["outAmount"])
+                jup_mult = ((out_raw / 1e6) / (sell_raw / 1e6)) / entry_px
+                if jup_mult < 1.80:
+                    log(f"W2 SCALE1 SKIP_JUP #{pos_id} {sym} dex={mult:.2f}x jup={jup_mult:.2f}x")
+                    continue
                 got_eur = (out_raw / 1e6) / EUR_USD
                 if _apply_scale_tranche(conn, pos_id, "t1_done", sell_raw, got_eur):
                     rem_raw -= sell_raw
@@ -1074,9 +1140,13 @@ def maybe_scale_w2(
                     log(f"W2 SCALE1 (40%@+80%) #{pos_id} {sym} +{got_eur:.2f}e")
         if not t2 and mult >= 2.50 and rem_raw > 0:
             sell_raw = min(int(init_raw * 0.30), int(rem_raw))
-            q = pt.jupiter_quote(token, pt.USDC_MINT, sell_raw, use_cache=False)
+            q = pt.jupiter_quote(token, pt.USDC_MINT, sell_raw, use_cache=False) if sell_raw > 0 else None
             if q and int(q.get("outAmount", 0)) > 0:
                 out_raw = int(q["outAmount"])
+                jup_mult = ((out_raw / 1e6) / (sell_raw / 1e6)) / entry_px
+                if jup_mult < 2.50:
+                    log(f"W2 SCALE2 SKIP_JUP #{pos_id} {sym} dex={mult:.2f}x jup={jup_mult:.2f}x")
+                    continue
                 got_eur = (out_raw / 1e6) / EUR_USD
                 if _apply_scale_tranche(conn, pos_id, "t2_done", sell_raw, got_eur):
                     rem_raw -= sell_raw
