@@ -2419,17 +2419,36 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
         f"📍 Ultimo: <b>{last_pct:+.1f}%</b> (+{last_m:.0f}m, {last_age_m}m fa) | Liq <b>${fmt_k(last_row[3])}</b> | MC <b>${fmt_k(last_row[4])}</b>"
     )
 
-    table_lines = ["Min   vsEnt   Liq  Vol5 $/tx  B/S"]
-    for i in idxs:
+    filt_idxs = [i for i in idxs if ((parsed[i][0] - ref_ts) / 60.0) >= -30.0]
+    if not filt_idxs:
+        filt_idxs = list(idxs)
+
+    disp_rows = []
+    last_sig = None
+    last_min = None
+    for i in filt_idxs:
         ts_s, _dt, px, liq, _mc, v5, b5, s5, _am, _dx = parsed[i]
         m = (ts_s - ref_ts) / 60.0
         pct = ((px / ref_px) - 1.0) * 100.0 if ref_px > 0 else 0.0
         tx_cnt = b5 + s5
         avg_t = (v5 / tx_cnt) if tx_cnt > 0 else 0.0
-        mark = "*" if i == max_idx else " "
-        table_lines.append(
-            f"{m:>3.0f}m{mark}{pct:>+6.0f}% {fmt_ks(liq):>5} {fmt_ks(v5):>5} {avg_t:>4.0f} {b5}/{s5}"
-        )
+        sig = (round(pct), fmt_ks(liq), fmt_ks(v5), b5, s5)
+        m_key = int(round(m))
+        is_peak = (i == max_idx)
+        row_txt = f"{m:>3.0f}m{'*' if is_peak else ' '}{pct:>+6.0f}% {fmt_ks(liq):>5} {fmt_ks(v5):>5} {avg_t:>4.0f} {b5}/{s5}"
+
+        if not is_peak and sig == last_sig:
+            continue
+        if last_min is not None and m_key == last_min:
+            if is_peak:
+                disp_rows[-1] = row_txt
+                last_sig = sig
+            continue
+        disp_rows.append(row_txt)
+        last_sig = sig
+        last_min = m_key
+
+    table_lines = ["Min   vsEnt   Liq  Vol5 $/tx  B/S", *disp_rows]
 
     lines.append("<pre>" + "\n".join(table_lines) + "</pre>")
     src_lbl = "Snapshot + Tick" if used_ticks_fb else "Snapshot"
