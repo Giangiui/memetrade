@@ -192,6 +192,8 @@ def init_db():
         "freeze_revoked INTEGER",
         "top10_holders_pct REAL",
         "top10_clean_pct REAL",
+        "insiders_detected INTEGER",
+        "insider_pct REAL",
         "lp_locked_pct REAL",
         "risks_summary TEXT",
         "dex_paid INTEGER NOT NULL DEFAULT 0",
@@ -237,6 +239,7 @@ def init_db():
         "price_native REAL",
         "age_minutes REAL",
         "holder_count INTEGER",
+        "real_holder_count INTEGER",
     ]:
         add_column_if_missing(conn, "snapshots", col_def)
 
@@ -407,10 +410,41 @@ def _alert_helius_error(reason: str) -> None:
         _notify_tg(f"⚠️ <b>COLLECTOR — ERRORE HELIUS</b>\n<code>{reason[:250]}</code>\n(Prossimo alert tra max 6h)")
 
 
+_B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+_ED25519_P = 2**255 - 19
+_ED25519_D = (-121665 * pow(121666, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+
+
+def _is_on_curve(pubkey: str) -> bool:
+    try:
+        n = 0
+        for ch in pubkey:
+            n = n * 58 + _B58_ALPHABET.index(ch)
+        raw = n.to_bytes((n.bit_length() + 7) // 8, "big") if n else b""
+        b = b"\x00" * (len(pubkey) - len(pubkey.lstrip("1"))) + raw
+        if len(b) != 32:
+            return False
+        y = int.from_bytes(b, "little") & ((1 << 255) - 1)
+        if y >= _ED25519_P:
+            return False
+        y2 = (y * y) % _ED25519_P
+        u = (y2 - 1) % _ED25519_P
+        v = (_ED25519_D * y2 + 1) % _ED25519_P
+        x2 = (u * pow(v, _ED25519_P - 2, _ED25519_P)) % _ED25519_P
+        if x2 == 0:
+            return True
+        x = pow(x2, (_ED25519_P + 3) // 8, _ED25519_P)
+        if (x * x - x2) % _ED25519_P != 0:
+            x = (x * pow(2, (_ED25519_P - 1) // 4, _ED25519_P)) % _ED25519_P
+        return (x * x - x2) % _ED25519_P == 0
+    except Exception:
+        return True
+
+
 def fetch_helius_holder_count(mint_addr):
     if not HELIUS_RPC_URL:
-        return None
-    owners = set()
+        return None, None
+    owner_amounts = {}
     cursor = None
     for _ in range(HELIUS_MAX_PAGES):
         params = {
@@ -429,22 +463,27 @@ def fetch_helius_holder_count(mint_addr):
         resp = session.post(HELIUS_RPC_URL, json=payload, timeout=15)
         if resp.status_code != 200:
             _alert_helius_error(f"HTTP {resp.status_code}: {resp.text[:160]}")
-            return None
+            return None, None
         body = resp.json()
         if body.get("error"):
             _alert_helius_error(f"RPC error: {body.get('error')}")
-            return None
+            return None, None
         result = body.get("result")
         if not result:
-            return None
+            return None, None
         accounts = result.get("token_accounts") or []
         for acc in accounts:
-            if (acc.get("amount") or 0) > 0 and acc.get("owner"):
-                owners.add(acc["owner"])
+            amt = acc.get("amount") or 0
+            owner = acc.get("owner")
+            if amt > 0 and owner:
+                owner_amounts[owner] = owner_amounts.get(owner, 0) + amt
         cursor = result.get("cursor")
         if not cursor or len(accounts) < 1000:
             break
-    return len(owners)
+    total_amt = sum(owner_amounts.values())
+    min_real = total_amt * 0.0001  # >= 0.01% della supply (filtra dust wallet)
+    real_cnt = sum(1 for v in owner_amounts.values() if v >= min_real) if total_amt > 0 else 0
+    return len(owner_amounts), real_cnt
 
 
 def run_rugcheck_t0(conn):
@@ -499,10 +538,18 @@ def run_rugcheck_t0(conn):
                         excluded_addrs.add(acc)
                 clean_holders = [
                     h for h in top_holders
-                    if h.get("address") not in excluded_addrs and h.get("owner") not in excluded_addrs
+                    if h.get("address") not in excluded_addrs
+                    and h.get("owner") not in excluded_addrs
+                    and (not h.get("owner") or _is_on_curve(h["owner"]))
                 ]
                 top10_clean_pct = (
                     round(sum((h.get("pct") or 0) for h in clean_holders[:10]), 2)
+                    if top_holders else None
+                )
+                raw_ins = data.get("graphInsidersDetected")
+                insiders_detected = int(raw_ins) if raw_ins is not None else None
+                insider_pct = (
+                    round(sum((h.get("pct") or 0) for h in clean_holders if h.get("insider")), 2)
                     if top_holders else None
                 )
 
@@ -518,7 +565,7 @@ def run_rugcheck_t0(conn):
                     r.get("name", "") for r in risks[:6] if r.get("name")
                 )
                 ok_updates.append(
-                    (score, mint_revoked, freeze_revoked, top10_pct, top10_clean_pct, lp_locked_pct, risks_summary, addr)
+                    (score, mint_revoked, freeze_revoked, top10_pct, top10_clean_pct, insiders_detected, insider_pct, lp_locked_pct, risks_summary, addr)
                 )
             else:
                 fail_addrs.append((addr,))
@@ -538,6 +585,8 @@ def run_rugcheck_t0(conn):
                 freeze_revoked = ?,
                 top10_holders_pct = ?,
                 top10_clean_pct = ?,
+                insiders_detected = ?,
+                insider_pct = ?,
                 lp_locked_pct = ?,
                 risks_summary = ?
             WHERE token_address = ?
@@ -673,6 +722,7 @@ def collect_cycle(conn):
 
             # Controllo Helius holder_count solo nei checkpoint (T0, 1h, 6h, 24h, 72h)
             holder_count = None
+            real_holder_count = None
             new_cp_idx = cp_idx
             if (
                 HELIUS_RPC_URL
@@ -681,7 +731,7 @@ def collect_cycle(conn):
                 and age_sec >= HOLDER_CHECKPOINTS[cp_idx]
             ):
                 try:
-                    holder_count = fetch_helius_holder_count(addr)
+                    holder_count, real_holder_count = fetch_helius_holder_count(addr)
                     helius_calls += 1
                     if holder_count is not None:
                         while new_cp_idx < len(HOLDER_CHECKPOINTS) and age_sec >= HOLDER_CHECKPOINTS[new_cp_idx]:
@@ -718,6 +768,7 @@ def collect_cycle(conn):
                 p.get("pairCreatedAt"),
                 age_min,
                 holder_count,
+                real_holder_count,
             ))
 
             new_status = "active"
@@ -768,8 +819,8 @@ def collect_cycle(conn):
                     price_usd, price_native, liquidity_usd, fdv, market_cap,
                     volume_m5, volume_h1, volume_h24,
                     buys_m5, sells_m5, buys_h1, sells_h1,
-                    pair_created_at, age_minutes, holder_count
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    pair_created_at, age_minutes, holder_count, real_holder_count
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 snap_rows,
             )
