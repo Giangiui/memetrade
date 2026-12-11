@@ -592,3 +592,107 @@ def build_latency_message() -> str:
     return NL.join(lines)
 
 
+
+
+def build_alpha_trades_message() -> str:
+    import html, os, sqlite3, time
+
+    db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
+    if not os.path.exists(db_path):
+        return "💼 <b>Alpha Paper Wallets</b>\n<i>Database non ancora inizializzato.</i>"
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+        has_w = "wallet" in cols
+        has_tr = "trough_mult" in cols
+        all_rows = conn.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
+    finally:
+        conn.close()
+
+    now_ts = time.time()
+    lines = [
+        "💼 <b>Alpha Paper Wallets (A/B)</b>",
+        "<i>TOP + Liq≥$10k + Imp≤2% + RC≤50 | Size 10€ | TP 5x / 24h</i>",
+        "",
+    ]
+
+    for wk, label in [("W_ALPHA", "🎯 W_ALPHA (puro)"), ("W_ALPHA_BE", "🛡️ W_ALPHA_BE (BE 2x→+5%)")]:
+        w_rows = [r for r in all_rows if (r["wallet"] if has_w else "W_ALPHA") == wk]
+        op = [r for r in w_rows if r["status"] == "OPEN"]
+        cl = [r for r in w_rows if r["status"] == "CLOSED"]
+        n = len(cl)
+        lines.append(f"<b>{label}</b>")
+        if n == 0:
+            lines.append(f"📊 0 chiusi · {len(op)} aperti | Tot: <b>0.00€</b>")
+        else:
+            pnls = [float(r["pnl_eur"] or 0.0) for r in cl]
+            tot = sum(pnls)
+            wins = [p for p in pnls if p > 0]
+            losses = [p for p in pnls if p <= 0]
+            wr = len(wins) / n * 100.0
+            gw, gl = sum(wins), abs(sum(losses))
+            pf = f"{gw/gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
+            tp5 = sum(1 for r in cl if r["exit_reason"] == "TP_5X")
+            be_n = sum(1 for r in cl if r["exit_reason"] == "BE_2X")
+            ex2 = tot - sum(sorted(pnls, reverse=True)[:2]) if n > 2 else 0.0
+            be_s = f" · BE {be_n}" if wk == "W_ALPHA_BE" else ""
+            lines.append(f"📊 Tot: <b>{tot:+.2f}€</b> ({n} chiusi · {len(op)} aperti)")
+            lines.append(f"📈 WR {wr:.0f}% · PF {pf} · 5x: {tp5}/{n}{be_s} · Ex2: <b>{ex2:+.2f}€</b>")
+        lines.append("")
+
+    open_main = [r for r in all_rows if r["status"] == "OPEN"]
+    if open_main:
+        lines.append(f"🟢 <b>Posizioni Aperte ({len(open_main)})</b>")
+        for r in open_main[:12]:
+            wk = r["wallet"] if has_w else "W_ALPHA"
+            tag = "BE" if wk == "W_ALPHA_BE" else "AL"
+            sym = html.escape(r["symbol"] or r["mint"][:6])
+            lm = float(r["last_mult"] or 1.0)
+            pm = float(r["peak_mult"] or 1.0)
+            tm = float(r["trough_mult"] or 1.0) if has_tr else 1.0
+            pnl_now = (lm - 1.0) * float(r["size_eur"] or 10.0)
+            age_m = max(0.0, (now_ts - float(r["entry_ts"])) / 60.0)
+            age_s = f"{age_m:.0f}m" if age_m < 60 else f"{int(age_m//60)}h{int(age_m%60):02d}m"
+            lines.append(f"• [{tag}] <b>{sym}</b> · <b>{lm:.2f}x</b> ({pnl_now:+.1f}€) · pk {pm:.2f}x / min {tm:.2f}x · {age_s}")
+    else:
+        lines.append("🟢 <b>Posizioni Aperte:</b> nessuna")
+
+    closed_all = [r for r in all_rows if r["status"] == "CLOSED"]
+    if closed_all:
+        lines.append("")
+        lines.append("📜 <b>Ultimi Chiusi (max 8)</b>")
+        for r in closed_all[:8]:
+            wk = r["wallet"] if has_w else "W_ALPHA"
+            tag = "BE" if wk == "W_ALPHA_BE" else "AL"
+            sym = html.escape(r["symbol"] or r["mint"][:6])
+            em = float(r["exit_mult"] or 0.0)
+            tm = float(r["trough_mult"] or 1.0) if has_tr else 1.0
+            pnl = float(r["pnl_eur"] or 0.0)
+            rsn = r["exit_reason"] or "?"
+            ic = "🚀" if pnl > 0 else ("🛡️" if rsn == "BE_2X" else "🔴")
+            lines.append(f"{ic} [{tag}] <b>{sym}</b> [{rsn}] · {em:.2f}x (min {tm:.2f}x) · <b>{pnl:+.2f}€</b>")
+
+    return "\n".join(lines)
+
+
+def build_alpha_view(mode: str = "group", arg: str = ""):
+    if mode == "trades":
+        txt = build_alpha_trades_message()
+        mk = {
+            "inline_keyboard": [[
+                {"text": "📡 Stats Gruppo", "callback_data": "alpha:group:"},
+                {"text": "🔄 Aggiorna", "callback_data": "alpha:trades:"},
+            ]]
+        }
+        return txt, mk
+    txt = build_alpha_message(arg)
+    safe_arg = (arg or "")[:20]
+    mk = {
+        "inline_keyboard": [[
+            {"text": "💼 Trade W_ALPHA", "callback_data": "alpha:trades:"},
+            {"text": "🔄 Aggiorna", "callback_data": f"alpha:group:{safe_arg}"},
+        ]]
+    }
+    return txt, mk
