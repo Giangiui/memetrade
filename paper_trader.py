@@ -1656,6 +1656,14 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         answer_callback_query(cb_id, "Aggiornato")
                         d_txt, d_mk = daily_report.build_daily_view(d_arg)
                         edit_telegram_message(cb_chat_id, int(cb_msg_id), d_txt, reply_markup=d_mk)
+                    elif cb_data.startswith("alpha:"):
+                        import sys_commands
+                        parts_a = cb_data.split(":", 2)
+                        a_mode = parts_a[1] if len(parts_a) > 1 else "group"
+                        a_arg = parts_a[2] if len(parts_a) > 2 else ""
+                        answer_callback_query(cb_id, "Aggiornato")
+                        a_txt, a_mk = sys_commands.build_alpha_view(a_mode, a_arg)
+                        edit_telegram_message(cb_chat_id, int(cb_msg_id), a_txt, reply_markup=a_mk)
                     elif cb_data.startswith("daily_coin:"):
                         coin_arg = cb_data.split(":", 1)[1].strip()
                         answer_callback_query(cb_id, "Apro TRACK COIN...")
@@ -1859,7 +1867,9 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 import sys_commands
                 parts = text.split(maxsplit=1)
                 arg = parts[1].strip() if len(parts) > 1 else ""
-                send_telegram(sys_commands.build_alpha_message(arg))
+                mode = "trades" if arg.lower() in ("trades", "trade", "wallet") else "group"
+                a_txt, a_mk = sys_commands.build_alpha_view(mode, "" if mode == "trades" else arg)
+                send_telegram(a_txt, reply_markup=a_mk)
             elif text in ("/daily", "daily") or text.startswith(("/daily ", "daily ")):
                 import daily_report
                 parts = text.split(maxsplit=1)
