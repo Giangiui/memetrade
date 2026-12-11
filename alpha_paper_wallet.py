@@ -261,7 +261,7 @@ def check_open_positions(pconn: sqlite3.Connection):
 
     for pid, wallet, entry_ts, caller, mint, sym, tok_raw, peak_m, trough_m, last_m, last_chk in rows:
         age_sec = now_ts - entry_ts
-        min_gap = 60.0 if age_sec < 3600 else 300.0
+        min_gap = 60.0 if age_sec < 10800 else 120.0
         if age_sec < MAX_HOLD_SEC and (now_ts - (last_chk or 0.0)) < min_gap:
             continue
 
