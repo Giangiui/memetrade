@@ -2206,8 +2206,8 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
                 trows = []
                 if pos_v1:
                     trows = tconn.execute(
-                        "SELECT ts_sec, price_usd, liq_usd, mc_usd, vol5_usd, buys5, sells5 FROM ticks WHERE pos_id = ? ORDER BY ts_sec ASC",
-                        (pos_v1[0],),
+                        "SELECT ts_sec, price_usd, liq_usd, mc_usd, vol5_usd, buys5, sells5 FROM ticks WHERE pos_id = ? AND token = ? ORDER BY ts_sec ASC",
+                        (pos_v1[0], tok_addr),
                     ).fetchall()
                 if not trows:
                     trows = tconn.execute(
