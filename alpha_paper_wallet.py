@@ -261,7 +261,9 @@ def check_open_positions(pconn: sqlite3.Connection):
 
     for pid, wallet, entry_ts, caller, mint, sym, tok_raw, peak_m, trough_m, last_m, last_chk in rows:
         age_sec = now_ts - entry_ts
-        min_gap = 60.0 if age_sec < 10800 else 120.0
+        be_armed = (wallet == "W_ALPHA_BE" and (peak_m or 1.0) >= BE_ARM_MULT)
+        near_tp = ((last_m or 0.0) >= (TP_MULT * 0.8))
+        min_gap = 12.0 if (be_armed or near_tp) else (60.0 if age_sec < 10800 else 120.0)
         if age_sec < MAX_HOLD_SEC and (now_ts - (last_chk or 0.0)) < min_gap:
             continue
 
