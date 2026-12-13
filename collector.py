@@ -548,10 +548,21 @@ def run_rugcheck_t0(conn):
                 )
                 raw_ins = data.get("graphInsidersDetected")
                 insiders_detected = int(raw_ins) if raw_ins is not None else None
-                insider_pct = (
-                    round(sum((h.get("pct") or 0) for h in clean_holders if h.get("insider")), 2)
-                    if top_holders else None
-                )
+                ins_pct_th = sum((h.get("pct") or 0) for h in clean_holders if h.get("insider")) if top_holders else 0.0
+                ins_nets = data.get("insiderNetworks") or []
+                supply_raw = float(token_info.get("supply") or 0)
+                ins_pct_net = 0.0
+                if ins_nets and supply_raw > 0:
+                    net_amt = sum(float(n.get("tokenAmount") or 0) for n in ins_nets)
+                    ins_pct_net = min(100.0, (net_amt / supply_raw) * 100.0)
+                elif ins_nets and top_holders:
+                    th0_amt = float(top_holders[0].get("amount") or 0)
+                    th0_pct = float(top_holders[0].get("pct") or 0)
+                    if th0_amt > 0 and th0_pct > 0:
+                        est_supply = th0_amt / (th0_pct / 100.0)
+                        net_amt = sum(float(n.get("tokenAmount") or 0) for n in ins_nets)
+                        ins_pct_net = min(100.0, (net_amt / est_supply) * 100.0)
+                insider_pct = round(max(ins_pct_th, ins_pct_net), 2) if (top_holders or ins_nets) else None
 
                 lp_locked_vals = []
                 for m in (data.get("markets") or []):

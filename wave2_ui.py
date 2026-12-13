@@ -8,14 +8,14 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 
+from wallets_config import WALLETS
+
 BASE_DIR = "/home/azureuser/memecoin_bot"
 EUR_USD = float(os.environ.get("EUR_USD", "1.08"))
 START_CAPITAL = 1000.0
 ROME_TZ = timezone(timedelta(hours=1))
 NL = chr(10)
 SEP = "──────────"
-
-from wallets_config import WALLETS
 
 
 def _fmt_px(px: float) -> str:
@@ -28,16 +28,14 @@ def _fmt_px(px: float) -> str:
     return f"${px:.4f}"
 
 
-def _fmt_dur(sec: float) -> str:
+def _fmt_rem(sec: float) -> str:
     sec = max(0, int(sec))
-    d, rem = divmod(sec, 86400)
-    h, rem = divmod(rem, 3600)
-    m, _ = divmod(rem, 60)
-    if d > 0:
-        return f"{d}g {h}h"
-    if h > 0:
-        return f"{h}h {m}m"
-    return f"{m}m"
+    if sec >= 3600:
+        h, rem = divmod(sec, 3600)
+        m, _ = divmod(rem, 60)
+        return f"{h}h {m:02d}m"
+    m, s = divmod(sec, 60)
+    return f"{m}m {s:02d}s"
 
 
 def _pf_str(pnls: list[float]) -> str:
@@ -49,10 +47,7 @@ def _pf_str(pnls: list[float]) -> str:
 
 
 def _load_wallet_data(db_path: str) -> dict:
-    out = {
-        "exists": False, "cash": START_CAPITAL, "closed": [], "open": [],
-        "first_ts": None,
-    }
+    out = {"exists": False, "cash": START_CAPITAL, "closed": [], "open": [], "first_ts": None}
     if not os.path.exists(db_path):
         return out
     out["exists"] = True
@@ -69,10 +64,7 @@ def _load_wallet_data(db_path: str) -> dict:
             "SELECT * FROM positions WHERE status='OPEN' ORDER BY id ASC"
         ).fetchall()]
         r_first = conn.execute("SELECT MIN(entry_ts) AS m FROM positions").fetchone()
-        if r_first and r_first["m"]:
-            out["first_ts"] = float(r_first["m"])
-        else:
-            out["first_ts"] = os.path.getctime(db_path)
+        out["first_ts"] = float(r_first["m"]) if (r_first and r_first["m"]) else os.path.getctime(db_path)
     finally:
         conn.close()
     return out
@@ -85,7 +77,7 @@ def _fetch_dex_live(tokens: list[str]) -> dict[str, dict]:
     for i in range(0, len(tokens), 25):
         batch = ",".join(tokens[i:i + 25])
         url = f"https://api.dexscreener.com/latest/dex/tokens/{batch}"
-        req = urllib.request.Request(url, headers={"User-Agent": "wave2-ui/1.0"})
+        req = urllib.request.Request(url, headers={"User-Agent": "wave3-ui/1.0"})
         try:
             with urllib.request.urlopen(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
@@ -112,30 +104,10 @@ def _day_bounds(day_str: str) -> tuple[float, float]:
     return start, start + 86400.0
 
 
-def _wallet_footer_lines(wdata: dict, now_ts: float) -> list[str]:
-    t_start, t_end, _ = _today_bounds(now_ts)
-    all_pos = wdata["closed"] + wdata["open"]
-    op_today = sum(1 for p in all_pos if t_start <= (p.get("entry_ts") or 0) < t_end)
-    cl_today = [p for p in wdata["closed"] if t_start <= (p.get("exit_ts") or 0) < t_end]
-    n_ct = len(cl_today)
-    wr_ct = (100.0 * sum(1 for p in cl_today if p["pnl_eur"] > 0) / n_ct) if n_ct > 0 else 0.0
-    pnl_ct = sum(p["pnl_eur"] for p in cl_today)
-
-    open_cnt = len(wdata["open"])
-    open_sz = sum(p["size_eur"] for p in wdata["open"])
-    cash = wdata["cash"]
-    tot_pnl = sum(p["pnl_eur"] for p in wdata["closed"])
-    equity = cash + open_sz
-    return [
-        f"📈 Oggi: {op_today} aperti | {n_ct} chiusi ({wr_ct:.0f}% WR) | PnL: {pnl_ct:+.2f}€",
-        f"💰 Liquidità: {cash:.2f}€ liberi | {open_cnt} open ({open_sz:.0f}€)",
-        f"🏦 Equity: {equity:.2f}€ ({tot_pnl:+.2f}€ tot)",
-    ]
-
-
 def _short_label(label: str) -> str:
     if "[" in label and "]" in label:
-        return label.split("[", 1)[1].split("]", 1)[0].split()[0]
+        parts = label.split("[", 1)[1].split("]", 1)[0].split()
+        return " ".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else label)
     return label.split()[0]
 
 
@@ -170,13 +142,14 @@ def build_w2_wallet_message() -> str:
             today_parts.append(f"{w['key']} {pnl_t:+.2f}€")
 
         op_tag = f" | {op_cnt} open" if op_cnt > 0 else ""
+        s_lbl = html.escape(_short_label(w["label"]))
         line = (
-            f"{w['icon']} <b>{w['key']}</b> · {equity:.2f}€ (<b>{tot_pnl:+.2f}€</b>) | "
+            f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · {equity:.2f}€ (<b>{tot_pnl:+.2f}€</b>) | "
             f"{n}t · WR {wr:.0f}% · PF {pf}{op_tag}"
         )
         rows.append((tot_pnl, line))
 
-    lines = ["💼 <b>PORTAFOGLI [🌊 2.4]</b>", ""]
+    lines = ["💼 <b>PORTAFOGLI [🌊 3.0]</b>", ""]
     lines.extend(r[1] for r in rows)
     lines.append("")
     t_det = f" ({', '.join(today_parts)})" if today_parts else ""
@@ -195,7 +168,7 @@ def build_w2_open_message() -> tuple[str, dict]:
 
     now_hms = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%H:%M:%S")
     if not by_tok:
-        lines = ["⏳ <b>Nessuna posizione aperta [🌊 2.4]</b>", f"🕒 <i>{now_hms}</i>"]
+        lines = ["⏳ <b>Nessuna posizione aperta [🌊 3.0]</b>", f"🕒 <i>{now_hms}</i>"]
         kb = [[{"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}]]
         return NL.join(lines), {"inline_keyboard": kb}
 
@@ -214,8 +187,7 @@ def build_w2_open_message() -> tuple[str, dict]:
         tok_pnl = 0.0
         w_lines = []
         ent_hm = datetime.fromtimestamp(first_p["entry_ts"], tz=ROME_TZ).strftime("%H:%M")
-        rem_s = max(0, int(first_p["exit_due_ts"] - now_ts))
-        rm, rs = divmod(rem_s, 60)
+        rem_str = _fmt_rem(first_p["exit_due_ts"] - now_ts)
 
         for w, p in items:
             sz = float(p.get("size_eur") or 10.0)
@@ -228,44 +200,38 @@ def build_w2_open_message() -> tuple[str, dict]:
             tot_unr += live_pnl
             pcts.append(live_pct)
 
-            extra = ""
-            if w["key"] == "W2":
-                tags = []
-                if p.get("t1_done"):
-                    tags.append("T1✓")
-                if p.get("t2_done"):
-                    tags.append("T2✓")
-                if real_eur > 0:
-                    tags.append(f"inc {real_eur:.2f}€")
-                if tags:
-                    extra = " [" + " ".join(tags) + "]"
-            elif w["key"] == "W6":
-                extra = " (SL -20%)"
-            elif w["key"] == "W7":
+            wk = w["key"]
+            if wk in ("W1", "W2"):
                 extra = " (SL-25% BE50)"
+            elif wk in ("W3", "W5"):
+                extra = " (SL-20% TR25)"
+            elif wk == "W4":
+                extra = " (SL-20% H15)"
+            elif wk == "W6":
+                extra = f" [MB75✓ inc {real_eur:.2f}€] (6h)" if p.get("t1_done") else " (SL-20% TR25 MB)"
+            else:
+                extra = ""
 
             p_ent_hm = datetime.fromtimestamp(p["entry_ts"], tz=ROME_TZ).strftime("%H:%M")
-            p_rem_s = max(0, int(p["exit_due_ts"] - now_ts))
             if abs(p["exit_due_ts"] - first_p["exit_due_ts"]) >= 30 or p_ent_hm != ent_hm:
-                p_rm, p_rs = divmod(p_rem_s, 60)
-                extra += f" | ⏱ {p_rm}m {p_rs:02d}s (In {p_ent_hm})"
+                extra += f" | ⏱ {_fmt_rem(p['exit_due_ts'] - now_ts)} (In {p_ent_hm})"
 
             w_lines.append(
-                f"{w['icon']} <b>{w['key']}</b> #{p['id']} ({sz:.0f}€): <b>{live_pnl:+.2f}€</b>{extra}"
+                f"{w['icon']} <b>{wk}</b> #{p['id']} ({sz:.0f}€): <b>{live_pnl:+.2f}€</b>{extra}"
             )
 
         avg_pct = sum(pcts) / len(pcts) if pcts else 0.0
         em_tok = "🟢" if avg_pct >= 0 else "🔴"
         blk = [
             "",
-            f"{em_tok} <b>{sym}</b> · <b>{avg_pct:+.1f}%</b> (<b>{tok_pnl:+.2f}€</b>) | ⏱ <b>{rm}m {rs:02d}s</b>",
+            f"{em_tok} <b>{sym}</b> · <b>{avg_pct:+.1f}%</b> (<b>{tok_pnl:+.2f}€</b>) | ⏱ <b>{rem_str}</b>",
             f"Now: {_fmt_px(cur_px)} | Liq: ${cur_liq:,.0f} | In: {ent_hm}",
             *w_lines,
             f'🔗 <a href="https://dexscreener.com/solana/{tok}">DexScreener</a> | <code>{tok}</code>',
         ]
         tok_blocks.append(blk)
 
-    lines = [f"⏳ <b>APERTE [🌊 2.4]</b> · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
+    lines = [f"⏳ <b>APERTE [🌊 3.0]</b> · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
     for blk in tok_blocks:
         lines.extend(blk)
     lines.append("")
@@ -295,10 +261,10 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         d_start, d_end = _day_bounds(day_filter)
         d_lbl = datetime.strptime(day_filter, "%Y-%m-%d").strftime("%d/%m")
         now_hm = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%H:%M")
-        title = f"📊 <b>OGGI {d_lbl} [🌊 2.4]</b> · {now_hm}"
+        title = f"📊 <b>OGGI {d_lbl} [🌊 3.0]</b> · {now_hm}"
     else:
         d_start = d_end = None
-        title = f"📊 <b>STATISTICHE [🌊 2.4]</b> · {now_str}"
+        title = f"📊 <b>STATISTICHE [🌊 3.0]</b> · {now_str}"
 
     blocks = []
     inactive = []
@@ -358,15 +324,10 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
             extras.append(f"Run: {len(runners)} ({run_pnl:+.2f}€)")
         if rugs:
             extras.append(f"Rug: {len(rugs)} ({rug_pnl:+.2f}€)")
-        if w["key"] == "W2" and cl:
-            t1_n = sum(1 for p in cl if p.get("t1_done"))
-            t2_n = sum(1 for p in cl if p.get("t2_done"))
-            extras.append(f"T1:{t1_n} T2:{t2_n}")
-        elif w["key"] == "W3" and cl:
-            s5 = sum(1 for p in cl if abs(p["size_eur"] - 5.0) < 0.5)
-            s10 = sum(1 for p in cl if abs(p["size_eur"] - 10.0) < 0.5)
-            s15 = sum(1 for p in cl if abs(p["size_eur"] - 15.0) < 0.5)
-            extras.append(f"{s5}/{s10}/{s15}")
+        if w["key"] == "W6" and cl:
+            mb_n = sum(1 for p in cl if p.get("t1_done"))
+            if mb_n:
+                extras.append(f"MB75:{mb_n}")
         if op_cnt > 0:
             extras.append(f"Open: {op_cnt}")
 
@@ -396,10 +357,10 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
 
 def build_w2_history_page(wallet_key: str = "W1", page: int = 0, per_page: int = 10) -> tuple[str, dict]:
     wmap = {w["key"]: w for w in WALLETS}
-    wk = wallet_key.upper() if wallet_key and wallet_key.upper() in wmap else "W1"
+    wk = wallet_key.upper() if wallet_key and wallet_key.upper() in wmap else WALLETS[0]["key"]
     w = wmap[wk]
     d = _load_wallet_data(w["db"])
-    cl = list(reversed(d["closed"]))  # piu recenti prima
+    cl = list(reversed(d["closed"]))
     total = len(cl)
     total_pages = max(1, (total + per_page - 1) // per_page)
     page = max(0, min(page, total_pages - 1))
@@ -427,29 +388,19 @@ def build_w2_history_page(wallet_key: str = "W1", page: int = 0, per_page: int =
             ts_exit = p.get("exit_ts") or p.get("entry_ts") or 0.0
             dt_s = datetime.fromtimestamp(ts_exit, tz=ROME_TZ).strftime("%d/%m %H:%M")
             em = "🟢" if pnl > 0 else "🔴"
-            reason = str(p.get("exit_reason") or "25m")
-            extra = ""
-            if wk == "W2":
-                tags = []
-                if p.get("t1_done"):
-                    tags.append("T1")
-                if p.get("t2_done"):
-                    tags.append("T2")
-                if tags:
-                    extra = f" [{'+'.join(tags)}]"
+            reason = str(p.get("exit_reason") or "TIME")
+            extra = " [MB75]" if (wk == "W6" and p.get("t1_done")) else ""
             lines.append(
                 f"{em} #{p['id']} <b>{sym}</b> ({sz:.0f}€) | {pnl:+.2f}€ ({pct:+.1f}%) | {dt_s} | {html.escape(reason)}{extra}"
             )
 
-    # Switch wallet su piu righe (max 4 per riga) per mantenere leggibili le etichette
     w_btns = []
     for item in WALLETS:
         k = item["key"]
         lbl = f"✅ {k}" if k == wk else f"{item['icon']} {k}"
         w_btns.append({"text": lbl, "callback_data": f"w2_hist:{k}:0"})
-    wallet_rows = [w_btns[i : i + 4] for i in range(0, len(w_btns), 4)]
+    wallet_rows = [w_btns[i : i + 3] for i in range(0, len(w_btns), 3)]
 
-    # Navigazione + aggiorna
     row_nav = []
     if page > 0:
         row_nav.append({"text": "◀️ Prec", "callback_data": f"w2_hist:{wk}:{page - 1}"})
@@ -460,110 +411,83 @@ def build_w2_history_page(wallet_key: str = "W1", page: int = 0, per_page: int =
     return NL.join(lines), {"inline_keyboard": [*wallet_rows, row_nav]}
 
 
-def build_w2_compare_message(last_n: int = 10) -> tuple[str, dict]:
+def _match_pair_trades(cl_a: list[dict], cl_b: list[dict]) -> list[tuple[dict, dict]]:
+    used_b: set[int] = set()
+    pairs: list[tuple[dict, dict]] = []
+    for pa in cl_a:
+        tok = pa["token"]
+        ta = float(pa.get("entry_ts") or 0.0)
+        mb = next(
+            (p for p in cl_b if p["id"] not in used_b and p["token"] == tok and abs(float(p.get("entry_ts") or 0.0) - ta) <= 120.0),
+            None,
+        )
+        if mb:
+            used_b.add(mb["id"])
+            pairs.append((pa, mb))
+    return pairs
+
+
+def _wallet_summary_line(w: dict, d: dict) -> str:
+    cl, op = d["closed"], d["open"]
+    s_lbl = html.escape(_short_label(w["label"]))
+    op_tag = f" · {len(op)} open" if op else ""
+    if not cl:
+        return f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · 0t{op_tag}"
+    pnls = [float(p.get("pnl_eur") or 0.0) for p in cl]
+    tot = sum(pnls)
+    wr = 100.0 * sum(1 for x in pnls if x > 0) / len(pnls)
+    mb_tag = ""
+    if w["key"] == "W6":
+        mb_n = sum(1 for p in cl if p.get("t1_done"))
+        if mb_n:
+            mb_tag = f" · MB75:{mb_n}"
+    return f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · <b>{tot:+.2f}€</b> | {len(cl)}t · WR {wr:.0f}% · PF {_pf_str(pnls)}{mb_tag}{op_tag}"
+
+
+def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
+    wmap = {w["key"]: w for w in WALLETS}
     wdata = {w["key"]: _load_wallet_data(w["db"]) for w in WALLETS}
 
-    used_w2: set[int] = set()
-    used_w3: set[int] = set()
-    common: list[tuple[dict, dict, dict]] = []
+    lines = ["⚖️ <b>CONFRONTO A/B [🌊 3.0]</b>"]
 
-    for p1 in wdata["W1"]["closed"]:
-        tok = p1["token"]
-        t1 = float(p1.get("entry_ts") or 0.0)
-        m2 = next(
-            (p for p in wdata["W2"]["closed"]
-             if p["id"] not in used_w2 and p["token"] == tok and abs(float(p.get("entry_ts") or 0.0) - t1) <= 120.0),
-            None,
-        )
-        m3 = next(
-            (p for p in wdata["W3"]["closed"]
-             if p["id"] not in used_w3 and p["token"] == tok and abs(float(p.get("entry_ts") or 0.0) - t1) <= 120.0),
-            None,
-        )
-        if m2 and m3:
-            used_w2.add(m2["id"])
-            used_w3.add(m3["id"])
-            common.append((p1, m2, m3))
-
-    n = len(common)
-    open_tokens = set()
-    for wk in ("W1", "W2", "W3", "W4", "W5", "W6", "W7"):
-        for p in wdata[wk]["open"]:
-            open_tokens.add(p["token"])
-
-    lines = [f"⚖️ <b>CONFRONTO [🌊 2.4] ({n} trade in comune)</b>"]
-
-    if n == 0:
-        lines.append("Nessun trade chiuso in comune tra W1, W2 e W3 finora.")
-        lines.append(f"• ⏳ Ancora aperti (almeno 1 lato): {len(open_tokens)}")
-    else:
-        p1_list = [x[0]["pnl_eur"] for x in common]
-        p2_list = [x[1]["pnl_eur"] for x in common]
-        p3_list = [x[2]["pnl_eur"] for x in common]
-
-        def _row_stat(icon: str, label: str, pnls: list[float]) -> str:
-            tot = sum(pnls)
-            wr = 100.0 * sum(1 for x in pnls if x > 0) / len(pnls)
-            return f"• {icon} {label}: {tot:+.2f}€ | WR {wr:.1f}% | PF {_pf_str(pnls)}"
-
-        def _cmp_row(icon: str, key: str, short: str, pnls: list[float], delta: float | None = None) -> str:
-            tot = sum(pnls)
-            wr = 100.0 * sum(1 for x in pnls if x > 0) / len(pnls)
-            d_str = f" ({delta:+.2f}€ vs W1)" if delta is not None else ""
-            return f"{icon} <b>{key}</b> [{short}] · <b>{tot:+.2f}€</b>{d_str} | WR {wr:.0f}% · PF {_pf_str(pnls)}"
-
-        t1_n = sum(1 for _, m2, _ in common if m2.get("t1_done"))
-        t2_n = sum(1 for _, m2, _ in common if m2.get("t2_done"))
-        s5 = sum(1 for _, _, m3 in common if abs(float(m3.get("size_eur") or 10.0) - 5.0) < 0.5)
-        s10 = sum(1 for _, _, m3 in common if abs(float(m3.get("size_eur") or 10.0) - 10.0) < 0.5)
-        s15 = sum(1 for _, _, m3 in common if abs(float(m3.get("size_eur") or 10.0) - 15.0) < 0.5)
-
-        lines.append("")
-        lines.append(_cmp_row("🤖", "W1", "Base", p1_list))
-        lines.append(_cmp_row("🧪", "W2", "Scale3T", p2_list, sum(p2_list) - sum(p1_list)))
-        lines.append(f"   T1: {t1_n} · T2: {t2_n} · Time25m: {n}")
-        lines.append(_cmp_row("⚖️", "W3", "Tier", p3_list, sum(p3_list) - sum(p1_list)))
-        lines.append(f"   5€({s5}) · 10€({s10}) · 15€({s15})")
-        if open_tokens:
-            lines.append(f"⏳ Ancora aperti (almeno 1 lato): {len(open_tokens)}")
-
-        lines.append("")
-        lines.append(f"📋 <b>Ultimi {min(last_n, n)} comuni:</b>")
-        for m1, m2, m3 in reversed(common[-last_n:]):
-            sym = html.escape(str(m1.get("symbol") or m1["token"][:6]))
-            t_tags = []
-            if m2.get("t1_done"):
-                t_tags.append("T1")
-            if m2.get("t2_done"):
-                t_tags.append("T2")
-            w2_tag = f" [{'+'.join(t_tags)}]" if t_tags else ""
-            w3_sz = int(round(float(m3.get("size_eur") or 10.0)))
-            lines.append(
-                f"• <b>{sym}</b> · W1 {m1['pnl_eur']:+.2f}€ | W2 {m2['pnl_eur']:+.2f}€{w2_tag} | W3 {m3['pnl_eur']:+.2f}€ ({w3_sz}€)"
-            )
-
+    # 1. A/B Breakout: W1 (Core) vs W2 (Clean)
     lines.append("")
-    lines.append("🔎 <b>Altri wallet (ingressi indipendenti):</b>")
-    for icon, key, short in [
-        ("🎯", "W4", "PresetB"),
-        ("⚡", "W5", "Retail+DP"),
-        ("🔥", "W6", "Frenzy"),
-        ("💎", "W7", "Breakout25k"),
-    ]:
-        if key not in wdata:
-            continue
-        cl = wdata[key]["closed"]
-        op = wdata[key]["open"]
-        op_tag = f" · {len(op)} open" if op else ""
-        if cl:
-            plist = [float(p.get("pnl_eur") or 0.0) for p in cl]
-            tot = sum(plist)
-            wr = 100.0 * sum(1 for x in plist if x > 0) / len(plist)
-            lines.append(
-                f"{icon} <b>{key}</b> [{short}] · <b>{tot:+.2f}€</b> | {len(cl)}t · WR {wr:.0f}% · PF {_pf_str(plist)}{op_tag}"
-            )
-        else:
-            lines.append(f"{icon} <b>{key}</b> [{short}] · 0t{op_tag}")
+    lines.append("💎 <b>BREAKOUT (30m): W1 Core vs W2 Clean</b>")
+    for wk in ("W1", "W2"):
+        if wk in wmap:
+            lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
+    if "W1" in wdata and "W2" in wdata:
+        p12 = _match_pair_trades(wdata["W1"]["closed"], wdata["W2"]["closed"])
+        if p12:
+            d12 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in p12)
+            only_w1 = [p for p in wdata["W1"]["closed"] if p["id"] not in {a["id"] for a, _ in p12}]
+            o_pnl = sum(p["pnl_eur"] for p in only_w1)
+            lines.append(f"• In comune: {len(p12)}t (Δ {d12:+.2f}€) | Scartati da W2: {len(only_w1)}t ({o_pnl:+.2f}€)")
+
+    # 2. A/B Frenzy Moonbag: W3 (Trail25) vs W6 (Moonbag 6h)
+    lines.append("")
+    lines.append("🔥 <b>FRENZY DP≤3m: W3 Trail25 vs W6 Moonbag</b>")
+    for wk in ("W3", "W6"):
+        if wk in wmap:
+            lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
+    if "W3" in wdata and "W6" in wdata:
+        p36 = _match_pair_trades(wdata["W3"]["closed"], wdata["W6"]["closed"])
+        if p36:
+            t3 = sum(a["pnl_eur"] for a, _ in p36)
+            t6 = sum(b["pnl_eur"] for _, b in p36)
+            lines.append(f"• In comune ({len(p36)}t): W3 {t3:+.2f}€ vs W6 {t6:+.2f}€ (<b>Δ W6 {t6 - t3:+.2f}€</b>)")
+            for a, b in reversed(p36[-last_n:]):
+                sym = html.escape(str(a.get("symbol") or a["token"][:6]))
+                mb_t = " [MB75]" if b.get("t1_done") else ""
+                lines.append(f"  · <b>{sym}</b>: W3 {a['pnl_eur']:+.2f}€ | W6 {b['pnl_eur']:+.2f}€{mb_t}")
+
+    # 3. Altri Frenzy indipendenti: W4 Sniper & W5 Raw
+    lines.append("")
+    lines.append("🔎 <b>FRENZY INDIPENDENTI (W4 Sniper · W5 Raw)</b>")
+    for wk in ("W4", "W5"):
+        if wk in wmap:
+            lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
+
     lines.append("")
     now_hms = datetime.fromtimestamp(time.time(), tz=ROME_TZ).strftime("%H:%M:%S")
     lines.append(f"🕒 <i>{now_hms}</i>")
