@@ -22,7 +22,7 @@ MAX_IMPACT_PCT = 2.0
 MAX_RC_SCORE = 50.0
 MIN_LIQ_USD = 10000.0
 
-WALLETS = ("W_ALPHA", "W_ALPHA_BE")
+WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_VERITAS", "W_VERITAS_PTP")
 
 
 def log(msg: str):
@@ -30,6 +30,8 @@ def log(msg: str):
 
 
 def notify(msg: str):
+    if "W_SNOW" in msg or "W_VERITAS" in msg:
+        return
     try:
         pt.send_telegram(msg)
     except Exception as exc:
@@ -127,6 +129,16 @@ def init_paper_db() -> sqlite3.Connection:
             """)
             conn.execute("DROP TABLE positions_old;")
 
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+    for col, col_def in [
+        ("tp1_done", "INTEGER DEFAULT 0"),
+        ("tp1_mult", "REAL"),
+        ("realized_eur", "REAL DEFAULT 0.0"),
+        ("tp2_done", "INTEGER DEFAULT 0"),
+        ("tp2_mult", "REAL"),
+    ]:
+        if col not in pcols:
+            conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {col_def};")
     conn.commit()
     return conn
 
@@ -197,19 +209,47 @@ def poll_new_calls(pconn: sqlite3.Connection):
         cid = r["id"]
         set_meta(pconn, "last_call_id", str(cid))
 
-        if r["is_top_caller"] != 1:
+        is_snow = (r["sender_username"] == "sn0wiper")
+        is_veritas = (r["sender_username"] == "veritas")
+        if r["is_top_caller"] != 1 and not is_snow and not is_veritas:
             continue
         if r["entry_jup_ok"] != 1 or (r["entry_tok_raw"] or 0) <= 0:
             continue
         imp = r["entry_price_impact"]
-        if imp is None or float(imp) > MAX_IMPACT_PCT:
-            continue
         rc = r["rc_score"]
-        if rc is not None and float(rc) > MAX_RC_SCORE:
-            continue
         liq = float(r["entry_liq"] or 0.0)
-        if liq < MIN_LIQ_USD:
-            continue
+        mc = float(r["entry_mc"] or 0.0)
+
+        if is_snow:
+            is_bc = r["snow_is_bc"] if "snow_is_bc" in r.keys() else None
+            t10 = r["snow_top10"] if "snow_top10" in r.keys() else None
+            dev = r["snow_dev"] if "snow_dev" in r.keys() else None
+            if is_bc == 1 or liq < 6000.0 or not (5000.0 <= mc <= 50000.0):
+                continue
+            if imp is None or float(imp) > 3.0:
+                continue
+            if (dev is not None and float(dev) > 2.0) or (t10 is not None and float(t10) > 25.0):
+                continue
+            target_wallets = ("W_SNOW", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25") + (("W_SNOW_T18",) if (t10 is not None and 18.0 < float(t10) <= 25.0) else ())
+        elif is_veritas:
+            vt10 = r["ver_top10"] if "ver_top10" in r.keys() else None
+            vdvl = r["ver_dev_linked"] if "ver_dev_linked" in r.keys() else None
+            vtax = r["ver_tax"] if "ver_tax" in r.keys() else 0
+            if vtax == 1 or liq < 10000.0 or not (20000.0 <= mc <= 100000.0):
+                continue
+            if imp is None or float(imp) > 3.0:
+                continue
+            if (vt10 is not None and float(vt10) > 25.0) or (vdvl is not None and float(vdvl) > 5.0):
+                continue
+            target_wallets = ("W_VERITAS", "W_VERITAS_PTP")
+        else:
+            if imp is None or float(imp) > MAX_IMPACT_PCT:
+                continue
+            if rc is not None and float(rc) > MAX_RC_SCORE:
+                continue
+            if liq < MIN_LIQ_USD:
+                continue
+            continue  # W_ALPHA_PAUSED
 
         sym = r["symbol"] or r["mint"][:8]
         caller = r["sender_username"] or str(r["sender_id"])
@@ -217,7 +257,7 @@ def poll_new_calls(pconn: sqlite3.Connection):
         opened = []
         now_ts = time.time()
 
-        for wk in WALLETS:
+        for wk in target_wallets:
             try:
                 pconn.execute("""
                     INSERT INTO positions (
@@ -253,25 +293,72 @@ def check_open_positions(pconn: sqlite3.Connection):
     now_ts = time.time()
     rows = pconn.execute("""
         SELECT id, wallet, entry_ts, caller, mint, symbol, entry_tok_raw,
-               peak_mult, trough_mult, last_mult, last_check_ts
+               peak_mult, trough_mult, last_mult, last_check_ts,
+               COALESCE(tp1_done, 0), tp1_mult, COALESCE(realized_eur, 0.0),
+               COALESCE(tp2_done, 0), tp2_mult
         FROM positions WHERE status='OPEN'
     """).fetchall()
 
     quote_cache: dict[tuple[str, int], float | None] = {}
+    due_keys: set[tuple[str, int]] = set()
+    for _r in rows:
+        _w, _ets, _mint, _traw, _pk, _lm, _lchk, _tp1d, _tp2d = _r[1], _r[2], _r[4], _r[6], _r[7], _r[9], _r[10], _r[11], _r[14]
+        _age = now_ts - _ets
+        _be_armed = (_w in ("W_ALPHA_BE", "W_SNOW_BE") and (_pk or 1.0) >= BE_ARM_MULT)
+        if _w in ("W_SNOW", "W_SNOW_BE", "W_VERITAS"):
+            _tp_t, _hlim = 2.5, 7200
+        elif _w == "W_SNOW_PTP":
+            _tp_t, _hlim = (3.5 if _tp1d else 2.0), 7200
+        elif _w == "W_SNOW_PRO":
+            _tp_t, _hlim = (3.5 if _tp2d else (2.0 if _tp1d else 1.5)), 7200
+        elif _w in ("W_SNOW_PRO25", "W_SNOW_T18"):
+            _tp_t, _hlim = (2.5 if _tp2d else (2.0 if _tp1d else 1.5)), 7200
+        elif _w == "W_VERITAS_PTP":
+            _tp_t, _hlim = (4.0 if _tp1d else 2.0), 14400
+        else:
+            _tp_t, _hlim = TP_MULT, MAX_HOLD_SEC
+        _near = ((_lm or 0.0) >= (_tp_t * 0.8))
+        _gap = 12.0 if (_be_armed or _near or _tp1d or _tp2d) else (60.0 if _age < 10800 else 120.0)
+        if _age >= _hlim or (now_ts - (_lchk or 0.0)) >= _gap:
+            due_keys.add((_mint, int(_traw)))
 
-    for pid, wallet, entry_ts, caller, mint, sym, tok_raw, peak_m, trough_m, last_m, last_chk in rows:
+    for pid, wallet, entry_ts, caller, mint, sym, tok_raw, peak_m, trough_m, last_m, last_chk, tp1_done, tp1_mult, realized_eur, tp2_done, tp2_mult in rows:
         age_sec = now_ts - entry_ts
-        be_armed = (wallet == "W_ALPHA_BE" and (peak_m or 1.0) >= BE_ARM_MULT)
-        near_tp = ((last_m or 0.0) >= (TP_MULT * 0.8))
-        min_gap = 12.0 if (be_armed or near_tp) else (60.0 if age_sec < 10800 else 120.0)
-        if age_sec < MAX_HOLD_SEC and (now_ts - (last_chk or 0.0)) < min_gap:
+        is_snow_w = wallet in ("W_SNOW", "W_SNOW_BE")
+        is_snow_ptp = (wallet == "W_SNOW_PTP")
+        is_snow_pro = (wallet == "W_SNOW_PRO")
+        is_snow_pro25 = (wallet in ("W_SNOW_PRO25", "W_SNOW_T18"))
+        is_ver_base = (wallet == "W_VERITAS")
+        is_ver_ptp = (wallet == "W_VERITAS_PTP")
+        be_armed = (wallet in ("W_ALPHA_BE", "W_SNOW_BE") and (peak_m or 1.0) >= BE_ARM_MULT)
+        if is_snow_w or is_ver_base:
+            tp_target = 2.5
+            hold_limit = 7200
+        elif is_snow_ptp:
+            tp_target = 3.5 if tp1_done else 2.0
+            hold_limit = 7200
+        elif is_snow_pro:
+            tp_target = 3.5 if tp2_done else (2.0 if tp1_done else 1.5)
+            hold_limit = 7200
+        elif is_snow_pro25:
+            tp_target = 2.5 if tp2_done else (2.0 if tp1_done else 1.5)
+            hold_limit = 7200
+        elif is_ver_ptp:
+            tp_target = 4.0 if tp1_done else 2.0
+            hold_limit = 14400
+        else:
+            tp_target = TP_MULT
+            hold_limit = MAX_HOLD_SEC
+        near_tp = ((last_m or 0.0) >= (tp_target * 0.8))
+        min_gap = 12.0 if (be_armed or near_tp or tp1_done or tp2_done) else (60.0 if age_sec < 10800 else 120.0)
+        if (mint, int(tok_raw)) not in due_keys:
             continue
 
         q_key = (mint, int(tok_raw))
         if q_key not in quote_cache:
             mult_val = None
             try:
-                q = pt.jupiter_quote(mint, USDC_MINT, int(tok_raw))
+                q = pt.jupiter_quote(mint, USDC_MINT, int(tok_raw), use_cache=False)
                 if q and q.get("outAmount"):
                     mult_val = (int(q["outAmount"]) / 1_000_000.0) / ENTRY_USDC
             except Exception as exc:
@@ -288,18 +375,139 @@ def check_open_positions(pconn: sqlite3.Connection):
 
         exit_reason = None
         exit_mult = None
-        if mult is not None and mult >= TP_MULT:
-            exit_reason = "TP_5X"
-            exit_mult = mult
-        elif wallet == "W_ALPHA_BE" and mult is not None and peak_m >= BE_ARM_MULT and mult <= BE_FLOOR_MULT:
-            exit_reason = "BE_2X"
-            exit_mult = mult
-        elif age_sec >= MAX_HOLD_SEC:
-            exit_reason = "TIME_24H"
-            exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+        if wallet in ("W_SNOW", "W_SNOW_BE", "W_VERITAS"):
+            if mult is not None and mult >= 2.5:
+                exit_reason = "TP_2_5X"
+                exit_mult = mult
+            elif wallet == "W_SNOW_BE" and mult is not None and peak_m >= BE_ARM_MULT and mult <= BE_FLOOR_MULT:
+                exit_reason = "BE_2X"
+                exit_mult = mult
+            elif mult is not None and mult <= 0.75:
+                exit_reason = "SL_25"
+                exit_mult = mult
+            elif age_sec >= 7200:
+                exit_reason = "TIME_2H"
+                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+        elif wallet == "W_SNOW_PTP":
+            if not tp1_done and mult is not None and mult >= 3.5:
+                exit_reason = "TP_3_5X"
+                exit_mult = mult
+            elif not tp1_done and mult is not None and mult >= 2.0:
+                tp1_done = 1
+                tp1_mult = round(mult, 4)
+                realized_eur = round((mult - 1.0) * (SIZE_EUR * 0.5), 2)
+                pconn.execute(
+                    "UPDATE positions SET tp1_done=1, tp1_mult=?, realized_eur=?, peak_mult=?, trough_mult=?, last_mult=?, last_check_ts=? WHERE id=?",
+                    (tp1_mult, realized_eur, round(peak_m, 4), round(trough_m, 4), round(mult, 4), now_ts, pid),
+                )
+                pconn.commit()
+                log(f"PARTIAL TP1 W_SNOW_PTP | {sym} | 50% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
+                continue
+            elif tp1_done and mult is not None and mult >= 3.5:
+                exit_reason = "TP1_TP3_5X"
+                exit_mult = mult
+            elif mult is not None and mult <= 0.75:
+                exit_reason = "TP1_SL25" if tp1_done else "SL_25"
+                exit_mult = mult
+            elif age_sec >= 7200:
+                exit_reason = "TP1_TIME2H" if tp1_done else "TIME_2H"
+                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+        elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18"):
+            _ftp = 2.5 if wallet in ("W_SNOW_PRO25", "W_SNOW_T18") else 3.5
+            _ftag = "TP2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18") else "TP3_5X"
+            _rtag = "TP_2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18") else "TP_3_5X"
+            if not tp1_done and mult is not None and mult >= _ftp:
+                exit_reason = _rtag
+                exit_mult = mult
+            elif not tp1_done and mult is not None and mult >= 2.0:
+                tp1_done = 1
+                tp2_done = 1
+                m_r = round(mult, 4)
+                realized_eur = round((mult - 1.0) * (SIZE_EUR * 0.7), 2)
+                pconn.execute(
+                    "UPDATE positions SET tp1_done=1, tp1_mult=?, tp2_done=1, tp2_mult=?, realized_eur=?, peak_mult=?, trough_mult=?, last_mult=?, last_check_ts=? WHERE id=?",
+                    (m_r, m_r, realized_eur, round(peak_m, 4), round(trough_m, 4), m_r, now_ts, pid),
+                )
+                pconn.commit()
+                log(f"PARTIAL TP1+TP2 {wallet} | {sym} | 70% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
+                continue
+            elif not tp1_done and mult is not None and mult >= 1.5:
+                tp1_done = 1
+                m_r = round(mult, 4)
+                realized_eur = round((mult - 1.0) * (SIZE_EUR * 0.4), 2)
+                pconn.execute(
+                    "UPDATE positions SET tp1_done=1, tp1_mult=?, realized_eur=?, peak_mult=?, trough_mult=?, last_mult=?, last_check_ts=? WHERE id=?",
+                    (m_r, realized_eur, round(peak_m, 4), round(trough_m, 4), m_r, now_ts, pid),
+                )
+                pconn.commit()
+                log(f"PARTIAL TP1 {wallet} | {sym} | 40% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
+                continue
+            elif tp1_done and not tp2_done and mult is not None and mult >= _ftp:
+                exit_reason = "TP1_" + _ftag
+                exit_mult = mult
+            elif tp1_done and not tp2_done and mult is not None and mult >= 2.0:
+                tp2_done = 1
+                m_r = round(mult, 4)
+                realized_eur = round(realized_eur + (mult - 1.0) * (SIZE_EUR * 0.3), 2)
+                pconn.execute(
+                    "UPDATE positions SET tp2_done=1, tp2_mult=?, realized_eur=?, peak_mult=?, trough_mult=?, last_mult=?, last_check_ts=? WHERE id=?",
+                    (m_r, realized_eur, round(peak_m, 4), round(trough_m, 4), m_r, now_ts, pid),
+                )
+                pconn.commit()
+                log(f"PARTIAL TP2 {wallet} | {sym} | +30% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
+                continue
+            elif tp2_done and mult is not None and mult >= _ftp:
+                exit_reason = "TP2_" + _ftag
+                exit_mult = mult
+            elif mult is not None and mult <= 0.75:
+                exit_reason = "TP2_SL25" if tp2_done else ("TP1_SL25" if tp1_done else "SL_25")
+                exit_mult = mult
+            elif age_sec >= 7200:
+                exit_reason = "TP2_TIME2H" if tp2_done else ("TP1_TIME2H" if tp1_done else "TIME_2H")
+                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+        elif wallet == "W_VERITAS_PTP":
+            if not tp1_done and mult is not None and mult >= 4.0:
+                exit_reason = "TP_4X"
+                exit_mult = mult
+            elif not tp1_done and mult is not None and mult >= 2.0:
+                tp1_done = 1
+                tp1_mult = round(mult, 4)
+                realized_eur = round((mult - 1.0) * (SIZE_EUR * 0.5), 2)
+                pconn.execute(
+                    "UPDATE positions SET tp1_done=1, tp1_mult=?, realized_eur=?, peak_mult=?, trough_mult=?, last_mult=?, last_check_ts=? WHERE id=?",
+                    (tp1_mult, realized_eur, round(peak_m, 4), round(trough_m, 4), round(mult, 4), now_ts, pid),
+                )
+                pconn.commit()
+                log(f"PARTIAL TP1 W_VERITAS_PTP | {sym} | 50% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
+                continue
+            elif tp1_done and mult is not None and mult >= 4.0:
+                exit_reason = "TP1_TP4X"
+                exit_mult = mult
+            elif mult is not None and mult <= 0.75:
+                exit_reason = "TP1_SL25" if tp1_done else "SL_25"
+                exit_mult = mult
+            elif age_sec >= 14400:
+                exit_reason = "TP1_TIME4H" if tp1_done else "TIME_4H"
+                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+        else:
+            if mult is not None and mult >= TP_MULT:
+                exit_reason = "TP_5X"
+                exit_mult = mult
+            elif wallet == "W_ALPHA_BE" and mult is not None and peak_m >= BE_ARM_MULT and mult <= BE_FLOOR_MULT:
+                exit_reason = "BE_2X"
+                exit_mult = mult
+            elif age_sec >= MAX_HOLD_SEC:
+                exit_reason = "TIME_24H"
+                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
 
         if exit_reason:
-            pnl = (exit_mult - 1.0) * SIZE_EUR
+            if wallet in ("W_VERITAS_PTP", "W_SNOW_PTP") and tp1_done:
+                pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * 0.5)
+            elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18"):
+                rem_frac = 0.3 if tp2_done else (0.6 if tp1_done else 1.0)
+                pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * rem_frac)
+            else:
+                pnl = (exit_mult - 1.0) * SIZE_EUR
             pconn.execute("""
                 UPDATE positions
                 SET status='CLOSED', exit_ts=?, exit_mult=?, exit_reason=?, pnl_eur=?,
@@ -329,7 +537,7 @@ def check_open_positions(pconn: sqlite3.Connection):
 
 def main():
     pconn = init_paper_db()
-    log("Alpha Paper Wallets avviati: W_ALPHA (TP 5x/24h) + W_ALPHA_BE (BE 2x->1.05x + TP 5x/24h) | Liq>=$10k | 10€")
+    log("Alpha Paper Wallets avviati: W_ALPHA/BE + W_SNOW + W_SNOW_PTP (50%@2x) + W_SNOW_PRO (40%@1.5x+30%@2x) + W_VERITAS/PTP | 10€")
     while True:
         try:
             poll_new_calls(pconn)

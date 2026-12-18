@@ -1650,6 +1650,11 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         answer_callback_query(cb_id, "Apro /open")
                         op_txt, op_mk = wave2_ui.build_w2_open_message()
                         send_telegram(op_txt, reply_markup=op_mk)
+                    elif cb_data == "open_moonbag":
+                        import wave2_ui
+                        answer_callback_query(cb_id, "Moonbag aperte")
+                        op_txt, op_mk = wave2_ui.build_w2_open_message(only_moonbag=True)
+                        edit_telegram_message(cb_chat_id, int(cb_msg_id), op_txt, reply_markup=op_mk)
                     elif cb_data.startswith("daily:"):
                         import daily_report
                         d_arg = cb_data.split(":", 1)[1].strip()
@@ -1844,7 +1849,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram("📦 Creazione backup di codici e database in corso...")
                 threading.Thread(target=run_backup_task, kwargs={"is_auto": False}, daemon=True).start()
             elif text in ("/help", "help", "/aiuto", "aiuto"):
-                help_msg = chr(10).join(['<b>🌊 3.0 — STRATEGIE IN USO</b>', '──────────', '<b>🛡️ Base comune (10€ · Latenza 3s)</b>', '• Round-trip anti-honeypot Jupiter + conferma Jupiter sugli stop', '• Capitale iniziale: 1000€ per wallet', '', '<b>💎 Breakout (30m · SL -25% · BE +50%→+5%)</b>', '💎 <b>W1 [Breakout Core]</b> — N1 + SecOK · Liq $25k–$60k · AvgTx ≤ $300 · Age ≤ 15m', '🛡️ <b>W2 [Breakout Clean]</b> — Come W1 + Vol5/Liq ≥ 1x · BuyR ≤ 85%', '', '<b>🔥 Frenzy (15m · SL -20% · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · Px↑ · RC ≤ 15)</b>', '🔥 <b>W3 [Frenzy Trail25]</b> — DP ≤ 3m · BR 55–75% · MC ≤ $100k | Trail -25% (+35%)', '🎯 <b>W4 [Frenzy Sniper]</b> — DP ≤ 5m · BR ≥ 60% · V/L ≥ 2x · MC ≤ $120k | Hold 15m (no Trail)', '⚡ <b>W5 [Frenzy Raw]</b> — No DP · BR ≥ 60% · V/L ≥ 3x · MC ≤ $120k | Trail -25% (+35%)', '🌙 <b>W6 [Frenzy Moonbag]</b> — Come W3 | Se in profitto: incassa 75% + 25% libero fino a 6h'])
+                help_msg = chr(10).join(['<b>🌊 3.0 — STRATEGIE IN USO</b>', '──────────', '<b>🛡️ Base comune (10€ · Latenza 3s)</b>', '• Round-trip anti-honeypot Jupiter + conferma Jupiter sugli stop', '• Capitale iniziale: 1000€ per wallet', '', '<b>💎 Breakout (30m · SL -25% · BE +50%→+5%)</b>', '💎 <b>W1 [Breakout Core]</b> — N1 + SecOK · Liq $25k–$60k · AvgTx ≤ $300 · Age ≤ 15m', '🛡️ <b>W2 [Breakout Clean]</b> — Come W1 + Vol5/Liq ≥ 1x · BuyR ≤ 85%', '', '<b>🔥 Frenzy (15m · SL -20% · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · Px↑ · RC ≤ 15)</b>', '🔥 <b>W3 [Frenzy Trail25]</b> — DP ≤ 3m · BR 55–75% · MC ≤ $100k | Trail -25% (+35%)', '🎯 <b>W4 [Frenzy Sniper]</b> — DP ≤ 5m · BR ≥ 60% · V/L ≥ 2x · MC ≤ $120k | Hold 15m (no Trail)', '⚡ <b>W5 [Frenzy Raw · IN PAUSA]</b> — No DP · BR ≥ 60% · V/L ≥ 3x · MC ≤ $120k | Trail -25% (+35%)', '🌙 <b>W6 [Frenzy Moonbag]</b> — Come W3 | Se in profitto: incassa 75% + 25% libero fino a 6h', '☄️ <b>W7 [Moonbag TR35]</b> — Come W6 | 25% residuo con Trail -35%@+200%', '🧬 <b>W8 [Frenzy Clean TR35]</b> — Come W7 + filtro AvgTx ≥ $30'])
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui
@@ -1867,8 +1872,18 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 import sys_commands
                 parts = text.split(maxsplit=1)
                 arg = parts[1].strip() if len(parts) > 1 else ""
-                mode = "trades" if arg.lower() in ("trades", "trade", "wallet") else "group"
-                a_txt, a_mk = sys_commands.build_alpha_view(mode, "" if mode == "trades" else arg)
+                al = arg.lower()
+                if al in ("trades", "trade", "wallet", "wallets", "alpha"):
+                    mode, clean_arg = "trades", ""
+                elif al in ("snow", "sn0wiper"):
+                    mode, clean_arg = "snow", ""
+                elif al in ("veritas", "ver"):
+                    mode, clean_arg = "veritas", ""
+                elif al in ("top", "caller", "callers", "classifica"):
+                    mode, clean_arg = "top", ""
+                else:
+                    mode, clean_arg = "group", arg
+                a_txt, a_mk = sys_commands.build_alpha_view(mode, clean_arg)
                 send_telegram(a_txt, reply_markup=a_mk)
             elif text in ("/daily", "daily") or text.startswith(("/daily ", "daily ")):
                 import daily_report
@@ -1895,12 +1910,14 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram(sys_commands.build_logs_message(arg))
             elif text in ("/schema", "schema") or text.startswith("/schema ") or text.startswith("schema "):
                 import sys_commands
-                parts = text.split(None, 1)
+                raw_text = (msg.get("text") or "").strip()
+                parts = raw_text.split(None, 1)
                 arg = parts[1].strip() if len(parts) > 1 else ""
                 send_telegram(sys_commands.build_schema_message(arg))
             elif text in ("/sql", "sql") or text.startswith("/sql ") or text.startswith("/sql" + chr(10)):
                 import sys_commands
-                parts = text.split(None, 1)
+                raw_text = (msg.get("text") or "").strip()
+                parts = raw_text.split(None, 1)
                 arg = parts[1].strip() if len(parts) > 1 else ""
                 send_telegram(sys_commands.build_sql_message(arg))
         except Exception as exc:
@@ -2001,7 +2018,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
                 tok_addr = trow[0]
 
         if not tok_addr and arg:
-            for _wdb in ("wave2_w1.db", "wave2_w2.db", "wave2_w3.db", "wave2_w4.db", "wave2_w5.db", "wave2_w6.db", "wave2_w7.db"):
+            for _wdb in ("wave2_w1.db", "wave2_w2.db", "wave2_w3.db", "wave2_w4.db", "wave2_w5.db", "wave2_w6.db", "wave2_w7.db", "wave2_w8.db"):
                 _wp = f"/home/azureuser/memecoin_bot/{_wdb}"
                 if not os.path.exists(_wp):
                     continue
@@ -2153,7 +2170,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
 
     pos_w2 = {}
     if tok_addr:
-        for _wk, _wdb in (("W1", "wave2_w1.db"), ("W2", "wave2_w2.db"), ("W3", "wave2_w3.db"), ("W4", "wave2_w4.db"), ("W5", "wave2_w5.db"), ("W6", "wave2_w6.db")):
+        for _wk, _wdb in (("W1", "wave2_w1.db"), ("W2", "wave2_w2.db"), ("W3", "wave2_w3.db"), ("W4", "wave2_w4.db"), ("W5", "wave2_w5.db"), ("W6", "wave2_w6.db"), ("W7", "wave2_w7.db"), ("W8", "wave2_w8.db")):
             _wp = f"/home/azureuser/memecoin_bot/{_wdb}"
             if not os.path.exists(_wp):
                 continue
@@ -2350,9 +2367,9 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
             lines.append(f"🧪 <b>V2 #{pid2}</b>: <b>{st2}</b> | BE={be2}")
 
     if pos_w2:
-        _w_icons = {"W1": "💎", "W2": "🛡️", "W3": "🔥", "W4": "🎯", "W5": "⚡", "W6": "🌙"}
+        _w_icons = {"W1": "💎", "W2": "🛡️", "W3": "🔥", "W4": "🎯", "W5": "⚡", "W6": "🌙", "W7": "☄️", "W8": "🧬"}
         _first_w = True
-        for _wk in ("W1", "W2", "W3", "W4", "W5", "W6"):
+        for _wk in ("W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8"):
             _wp_row = pos_w2.get(_wk)
             if not _wp_row:
                 continue

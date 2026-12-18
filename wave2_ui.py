@@ -117,59 +117,67 @@ def build_w2_wallet_message() -> str:
     rows = []
     tot_open = 0
     tot_today = 0.0
-    today_parts = []
+    tot_pnl_all = 0.0
 
     for w in WALLETS:
         d = _load_wallet_data(w["db"])
         if not d["exists"]:
-            rows.append((-1e9, f"{w['icon']} <b>{w['key']}</b> · DB non inizializzato"))
+            rows.append(f"{w['icon']} <b>{w['key']}</b> · DB non init")
             continue
         cl = d["closed"]
         n = len(cl)
         pnls = [p["pnl_eur"] for p in cl]
         tot_pnl = sum(pnls)
+        tot_pnl_all += tot_pnl
         wr = (100.0 * sum(1 for x in pnls if x > 0) / n) if n > 0 else 0.0
         pf = _pf_str(pnls)
         op_cnt = len(d["open"])
         tot_open += op_cnt
-        open_sz = sum(p["size_eur"] for p in d["open"])
-        equity = d["cash"] + open_sz
 
         cl_today = [p for p in cl if t_start <= (p.get("exit_ts") or 0) < t_end]
         if cl_today:
-            pnl_t = sum(p["pnl_eur"] for p in cl_today)
-            tot_today += pnl_t
-            today_parts.append(f"{w['key']} {pnl_t:+.2f}€")
+            tot_today += sum(p["pnl_eur"] for p in cl_today)
 
-        op_tag = f" | {op_cnt} open" if op_cnt > 0 else ""
-        s_lbl = html.escape(_short_label(w["label"]))
-        line = (
-            f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · {equity:.2f}€ (<b>{tot_pnl:+.2f}€</b>) | "
-            f"{n}t · WR {wr:.0f}% · PF {pf}{op_tag}"
+        op_tag = f" · {op_cnt}⏳" if op_cnt > 0 else ""
+        p_tag = " [IN PAUSA]" if w["key"] == "W5" else ""
+        rows.append(
+            f"{w['icon']} <b>{w['key']}</b>{p_tag} · <b>{tot_pnl:+.2f}€</b> | {n}t · WR {wr:.0f}% · PF {pf}{op_tag}"
         )
-        rows.append((tot_pnl, line))
 
-    lines = ["💼 <b>PORTAFOGLI [🌊 3.0]</b>", ""]
-    lines.extend(r[1] for r in rows)
-    lines.append("")
-    t_det = f" ({', '.join(today_parts)})" if today_parts else ""
-    lines.append(f"📌 Open: {tot_open} | Oggi: <b>{tot_today:+.2f}€</b>{t_det}")
+    lines = [
+        "💼 <b>PORTAFOGLI [🌊 3.0]</b>",
+        "",
+        *rows,
+        "",
+        f"📌 Open: {tot_open} | Oggi: <b>{tot_today:+.2f}€</b> | Tot: <b>{tot_pnl_all:+.2f}€</b>",
+    ]
     return NL.join(lines)
 
 
-def build_w2_open_message() -> tuple[str, dict]:
+def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
     now_ts = time.time()
     wdata_map = {w["key"]: _load_wallet_data(w["db"]) for w in WALLETS}
 
+    mb_count = sum(1 for wk in ("W6", "W7", "W8") for p in wdata_map.get(wk, {}).get("open", []) if p.get("t1_done"))
     by_tok: dict[str, list[tuple[dict, dict]]] = {}
     for w in WALLETS:
         for p in wdata_map[w["key"]]["open"]:
+            is_mb = (w["key"] in ("W6", "W7", "W8") and bool(p.get("t1_done")))
+            if only_moonbag and not is_mb:
+                continue
+            if not only_moonbag and is_mb:
+                continue
             by_tok.setdefault(p["token"], []).append((w, p))
 
     now_hms = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%H:%M:%S")
     if not by_tok:
-        lines = ["⏳ <b>Nessuna posizione aperta [🌊 3.0]</b>", f"🕒 <i>{now_hms}</i>"]
-        kb = [[{"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}]]
+        if only_moonbag:
+            lines = ["🌙 <b>Nessuna Moonbag aperta [🌊 3.0]</b>", f"🕒 <i>{now_hms}</i>"]
+            kb = [[{"text": "⏳ Tutte", "callback_data": "refresh_open"}, {"text": "🔄 Aggiorna", "callback_data": "open_moonbag"}]]
+        else:
+            lines = ["⏳ <b>Nessuna posizione aperta [🌊 3.0]</b>", f"🕒 <i>{now_hms}</i>"]
+            mb_lbl = f"🌙 Moonbag ({mb_count})" if mb_count > 0 else "🌙 Moonbag"
+            kb = [[{"text": mb_lbl, "callback_data": "open_moonbag"}, {"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}]]
         return NL.join(lines), {"inline_keyboard": kb}
 
     live_map = _fetch_dex_live(list(by_tok.keys()))
@@ -209,6 +217,8 @@ def build_w2_open_message() -> tuple[str, dict]:
                 extra = " (SL-20% H15)"
             elif wk == "W6":
                 extra = f" [MB75✓ inc {real_eur:.2f}€] (6h)" if p.get("t1_done") else " (SL-20% TR25 MB)"
+            elif wk in ("W7", "W8"):
+                extra = f" [MB75✓ inc {real_eur:.2f}€] (TR35@200% 6h)" if p.get("t1_done") else " (SL-20% TR25 MB+)"
             else:
                 extra = ""
 
@@ -231,7 +241,8 @@ def build_w2_open_message() -> tuple[str, dict]:
         ]
         tok_blocks.append(blk)
 
-    lines = [f"⏳ <b>APERTE [🌊 3.0]</b> · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
+    hdr_lbl = "🌙 <b>MOONBAG APERTE [🌊 3.0]</b>" if only_moonbag else "⏳ <b>APERTE [🌊 3.0]</b>"
+    lines = [f"{hdr_lbl} · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
     for blk in tok_blocks:
         lines.extend(blk)
     lines.append("")
@@ -244,7 +255,17 @@ def build_w2_open_message() -> tuple[str, dict]:
     ]
     for i in range(0, len(coin_btns), 2):
         kb.append(coin_btns[i:i + 2])
-    kb.append([{"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}])
+    if only_moonbag:
+        kb.append([
+            {"text": "⏳ Tutte", "callback_data": "refresh_open"},
+            {"text": "🔄 Aggiorna", "callback_data": "open_moonbag"},
+        ])
+    else:
+        mb_lbl = f"🌙 Moonbag ({mb_count})" if mb_count > 0 else "🌙 Moonbag"
+        kb.append([
+            {"text": mb_lbl, "callback_data": "open_moonbag"},
+            {"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"},
+        ])
     return NL.join(lines), {"inline_keyboard": kb}
 
 
@@ -308,6 +329,8 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         rug_pnl = sum(p["pnl_eur"] for p in rugs)
 
         s_lbl = html.escape(_short_label(w["label"]))
+        if w["key"] == "W5":
+            s_lbl = s_lbl + " · IN PAUSA"
         l1 = f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · <b>{tot_pnl:+.2f}€</b>"
         l2 = f"- {n} trade ({len(wins)}🟢 / {len(losses)}🔴) · WR {wr:.0f}% · PF {pf}"
 
@@ -324,7 +347,7 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
             extras.append(f"Run: {len(runners)} ({run_pnl:+.2f}€)")
         if rugs:
             extras.append(f"Rug: {len(rugs)} ({rug_pnl:+.2f}€)")
-        if w["key"] == "W6" and cl:
+        if w["key"] in ("W6", "W7", "W8") and cl:
             mb_n = sum(1 for p in cl if p.get("t1_done"))
             if mb_n:
                 extras.append(f"MB75:{mb_n}")
@@ -389,7 +412,7 @@ def build_w2_history_page(wallet_key: str = "W1", page: int = 0, per_page: int =
             dt_s = datetime.fromtimestamp(ts_exit, tz=ROME_TZ).strftime("%d/%m %H:%M")
             em = "🟢" if pnl > 0 else "🔴"
             reason = str(p.get("exit_reason") or "TIME")
-            extra = " [MB75]" if (wk == "W6" and p.get("t1_done")) else ""
+            extra = " [MB75]" if (wk in ("W6", "W7", "W8") and p.get("t1_done")) else ""
             lines.append(
                 f"{em} #{p['id']} <b>{sym}</b> ({sz:.0f}€) | {pnl:+.2f}€ ({pct:+.1f}%) | {dt_s} | {html.escape(reason)}{extra}"
             )
@@ -430,6 +453,8 @@ def _match_pair_trades(cl_a: list[dict], cl_b: list[dict]) -> list[tuple[dict, d
 def _wallet_summary_line(w: dict, d: dict) -> str:
     cl, op = d["closed"], d["open"]
     s_lbl = html.escape(_short_label(w["label"]))
+    if w["key"] == "W5":
+        s_lbl = s_lbl + " · IN PAUSA"
     op_tag = f" · {len(op)} open" if op else ""
     if not cl:
         return f"{w['icon']} <b>{w['key']}</b> [{s_lbl}] · 0t{op_tag}"
@@ -437,7 +462,7 @@ def _wallet_summary_line(w: dict, d: dict) -> str:
     tot = sum(pnls)
     wr = 100.0 * sum(1 for x in pnls if x > 0) / len(pnls)
     mb_tag = ""
-    if w["key"] == "W6":
+    if w["key"] in ("W6", "W7", "W8"):
         mb_n = sum(1 for p in cl if p.get("t1_done"))
         if mb_n:
             mb_tag = f" · MB75:{mb_n}"
@@ -464,10 +489,10 @@ def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
             o_pnl = sum(p["pnl_eur"] for p in only_w1)
             lines.append(f"• In comune: {len(p12)}t (Δ {d12:+.2f}€) | Scartati da W2: {len(only_w1)}t ({o_pnl:+.2f}€)")
 
-    # 2. A/B Frenzy Moonbag: W3 (Trail25) vs W6 (Moonbag 6h)
+    # 2. A/B Frenzy Moonbag: W3 (Trail25) vs W6 (Moonbag 6h) vs W7 (MB Trail35@200%)
     lines.append("")
-    lines.append("🔥 <b>FRENZY DP≤3m: W3 Trail25 vs W6 Moonbag</b>")
-    for wk in ("W3", "W6"):
+    lines.append("🔥 <b>FRENZY DP≤3m: W3 vs W6 vs W7 vs W8 (AvgTx≥$30)</b>")
+    for wk in ("W3", "W6", "W7", "W8"):
         if wk in wmap:
             lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
     if "W3" in wdata and "W6" in wdata:

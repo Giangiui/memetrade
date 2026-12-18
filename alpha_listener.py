@@ -115,6 +115,19 @@ def init_db() -> sqlite3.Connection:
         ("h24_mult", "REAL"),
         ("last_check_ts", "REAL DEFAULT 0"),
         ("alerted_mult", "REAL DEFAULT 1.0"),
+        ("snow_score", "REAL"),
+        ("snow_is_bc", "INTEGER"),
+        ("snow_top10", "REAL"),
+        ("snow_dev", "REAL"),
+        ("snow_sw", "INTEGER"),
+        ("ver_top10", "REAL"),
+        ("ver_bundler", "REAL"),
+        ("ver_bot", "REAL"),
+        ("ver_fresh", "REAL"),
+        ("ver_dev_linked", "REAL"),
+        ("ver_smart", "INTEGER"),
+        ("ver_tax", "INTEGER"),
+        ("ver_img_copies", "INTEGER"),
     ]:
         if col not in existing:
             conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {col_def};")
@@ -181,10 +194,10 @@ def extract_mints(text: str) -> list:
     return found
 
 
-def is_recent_mint(conn: sqlite3.Connection, mint: str, now_ts: float) -> bool:
+def is_recent_mint(conn: sqlite3.Connection, chat_id: int, mint: str, now_ts: float) -> bool:
     row = conn.execute(
-        "SELECT 1 FROM calls WHERE mint=? AND call_ts > ? LIMIT 1",
-        (mint, now_ts - DEDUP_WINDOW_SEC),
+        "SELECT 1 FROM calls WHERE chat_id=? AND mint=? AND call_ts > ? LIMIT 1",
+        (chat_id, mint, now_ts - DEDUP_WINDOW_SEC),
     ).fetchone()
     return row is not None
 
@@ -205,8 +218,117 @@ def fmt_elapsed(age_min: float) -> str:
     return f"{int(age_min // 60)}h{int(age_min % 60):02d}m"
 
 
-async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float):
-    if is_recent_mint(conn, mint, call_ts):
+def parse_snowiper_meta(text: str) -> dict:
+    if not text or "SN0WIPER RADAR" not in text:
+        return {}
+    m_sc = re.search(r"(\d+)/100", text)
+    m_t10 = re.search(r"top10\s+(\d+(?:\.\d+)?)%", text, re.I)
+    m_dev = re.search(r"dev\s+(\d+(?:\.\d+)?)%", text, re.I)
+    m_sw = re.search(r"smart wallet\s+(\d+)", text, re.I)
+    return {
+        "snow_score": float(m_sc.group(1)) if m_sc else None,
+        "snow_is_bc": 1 if "bonding curve" in text.lower() else 0,
+        "snow_top10": float(m_t10.group(1)) if m_t10 else None,
+        "snow_dev": float(m_dev.group(1)) if m_dev else None,
+        "snow_sw": int(m_sw.group(1)) if m_sw else None,
+    }
+
+
+VERITAS_DONATION_WALLET = "45hmRX3ikV7YikDuwivoTihctZd8C2xbwrfZpSDLLiZg"
+
+
+def _flatten_rich_node(o) -> str:
+    if not o:
+        return ""
+    if isinstance(o, str):
+        return o
+    if isinstance(o, list):
+        return chr(10).join(x for x in (_flatten_rich_node(i) for i in o) if x)
+    if isinstance(o, dict):
+        t = o.get("_", "")
+        if t == "TextPlain":
+            return o.get("text", "")
+        if t == "TextConcat":
+            return "".join(_flatten_rich_node(x) for x in o.get("texts", []))
+        if t == "PageBlockTable":
+            rows = []
+            for r in o.get("rows", []):
+                cells = [_flatten_rich_node(c.get("text")).strip() for c in r.get("cells", [])]
+                rows.append(" | ".join(x for x in cells if x))
+            return chr(10).join(rows)
+        if t == "PageBlockDetails":
+            return (_flatten_rich_node(o.get("title")) + chr(10) + _flatten_rich_node(o.get("blocks", []))).strip()
+        if "blocks" in o:
+            return _flatten_rich_node(o["blocks"])
+        if "items" in o:
+            return _flatten_rich_node(o["items"])
+        if "text" in o:
+            return _flatten_rich_node(o["text"])
+    return ""
+
+
+def extract_event_text(event) -> str:
+    raw = getattr(event, "raw_text", None) or ""
+    if raw.strip():
+        return raw
+    msg = getattr(event, "message", None)
+    if not msg:
+        return ""
+    try:
+        d = msg.to_dict()
+        parts = []
+        rm = d.get("rich_message")
+        if rm:
+            flat = _flatten_rich_node(rm)
+            if flat:
+                parts.append(flat)
+        mk = d.get("reply_markup")
+        if mk:
+            mints = [m for m in extract_mints(json.dumps(mk, default=str)) if m != VERITAS_DONATION_WALLET]
+            if mints:
+                parts.append(chr(10).join(mints))
+        return chr(10).join(parts)
+    except Exception:
+        return ""
+
+
+def parse_veritas_meta(text: str) -> tuple[str | None, dict]:
+    if not text or "MC called at" not in text:
+        return None, {}
+    low = text.lower()
+    if any(k in low for k in ("dex paid", "dalla prima call", "dalla prima quotazione", "report feed", "last 10 calls")):
+        return None, {}
+    m_ca = re.search(r"\bCA\s+([1-9A-HJ-NP-Za-km-z]{32,44})\b", text)
+    mint = m_ca.group(1) if m_ca else None
+    if not mint or mint == VERITAS_DONATION_WALLET:
+        cands = [m for m in extract_mints(text) if m != VERITAS_DONATION_WALLET]
+        mint = cands[0] if cands else None
+    if not mint:
+        return None, {}
+    m_t10 = re.search(r"Top10\s+(\d+(?:\.\d+)?)%", text, re.I)
+    m_bnd = re.search(r"Bundler\s+(\d+(?:\.\d+)?)%", text, re.I)
+    m_bot = re.search(r"Bot\s+(\d+(?:\.\d+)?)%", text, re.I)
+    m_frs = re.search(r"Fresh\s+(\d+(?:\.\d+)?)%", text, re.I)
+    m_dvl = re.search(r"Dev-linked wallets\s+(\d+(?:\.\d+)?)%", text, re.I)
+    m_smt = re.search(r"Smart\s+(\d+)", text, re.I)
+    m_img = re.search(r"Image:\s*(Original|(\d+)\s*copies)", text, re.I)
+    img_copies = None
+    if m_img:
+        img_copies = 0 if m_img.group(1).lower() == "original" else int(m_img.group(2))
+    return mint, {
+        "ver_top10": float(m_t10.group(1)) if m_t10 else None,
+        "ver_bundler": float(m_bnd.group(1)) if m_bnd else None,
+        "ver_bot": float(m_bot.group(1)) if m_bot else None,
+        "ver_fresh": float(m_frs.group(1)) if m_frs else None,
+        "ver_dev_linked": float(m_dvl.group(1)) if m_dvl else None,
+        "ver_smart": int(m_smt.group(1)) if m_smt else None,
+        "ver_tax": 1 if "transfer tax" in low else 0,
+        "ver_img_copies": img_copies,
+    }
+
+
+async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float, snow_meta: dict = None, ver_meta: dict = None):
+    if is_recent_mint(conn, chat_id, mint, call_ts):
         return
 
     await asyncio.sleep(LATENCY_DELAY_SEC)
@@ -230,18 +352,25 @@ async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sende
     sym = dex.get("symbol") or mint[:8]
     dex_name = dex.get("dex") or "bonding"
 
+    sm = snow_meta or {}
+    vm = ver_meta or {}
     conn.execute("""
         INSERT INTO calls (
             call_ts, chat_id, msg_id, sender_id, sender_username, is_top_caller,
             mint, symbol, dex, entry_jup_ok, entry_tok_raw, entry_price_impact,
             entry_px_dex, entry_liq, entry_mc, entry_vol5, rc_score, rc_risks,
-            last_check_ts, alerted_mult
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0)
+            last_check_ts, alerted_mult,
+            snow_score, snow_is_bc, snow_top10, snow_dev, snow_sw,
+            ver_top10, ver_bundler, ver_bot, ver_fresh, ver_dev_linked, ver_smart, ver_tax, ver_img_copies
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         call_ts, chat_id, msg_id, sender_id, label_user, is_top,
         mint, dex.get("symbol", ""), dex.get("dex", ""), jup_ok, tok_raw, price_impact,
         dex.get("px", 0.0), dex.get("liq", 0.0), dex.get("mc", 0.0), dex.get("vol5", 0.0),
         rc_score, rc_risks, time.time(),
+        sm.get("snow_score"), sm.get("snow_is_bc"), sm.get("snow_top10"), sm.get("snow_dev"), sm.get("snow_sw"),
+        vm.get("ver_top10"), vm.get("ver_bundler"), vm.get("ver_bot"), vm.get("ver_fresh"),
+        vm.get("ver_dev_linked"), vm.get("ver_smart"), vm.get("ver_tax"), vm.get("ver_img_copies"),
     ))
     conn.commit()
 
@@ -336,7 +465,7 @@ async def tracker_loop(conn: sqlite3.Connection):
                     crossed = [m for m in ALERT_MILESTONES if mult >= m and m > (alerted_m or 1.0)]
                     new_alerted = max(crossed) if crossed else (alerted_m or 1.0)
 
-                    status = "DONE" if age_min >= 1445.0 else "TRACKING"
+                    status = "DONE" if age_min >= (125.0 if usr == "sn0wiper" else (250.0 if usr == "veritas" else 1445.0)) else "TRACKING"
                     conn.execute("""
                         UPDATE calls
                         SET m5_mult=?, m15_mult=?, m30_mult=?, m60_mult=?,
@@ -362,10 +491,11 @@ async def tracker_loop(conn: sqlite3.Connection):
                             f"{star} Caller: <b>{html.escape(usr or '?')}</b>",
                             f"🔑 Mint: <code>{mint}</code>",
                         ])
-                        await notify_tg(alert_msg)
+                        if usr not in ("sn0wiper", "veritas"):
+                            await notify_tg(alert_msg)
                         log(f"ALERT {new_alerted:.0f}x | {sym or mint[:8]} ({mult:.2f}x in {age_min:.1f}m)")
                 else:
-                    status = "DONE" if age_min >= 1450.0 else "TRACKING"
+                    status = "DONE" if age_min >= (130.0 if usr == "sn0wiper" else (255.0 if usr == "veritas" else 1450.0)) else "TRACKING"
                     conn.execute(
                         "UPDATE calls SET last_check_ts=?, status=? WHERE id=?",
                         (now_ts, status, cid),
@@ -383,31 +513,105 @@ async def main():
     api_hash = env["TG_API_HASH"]
     session_str = env["TG_STRING_SESSION"]
     chat_id = int(env["ALPHA_CHAT_ID"])
+    snow_chat_id = int(env.get("SNOW_CHAT_ID", "0"))
+    veritas_chat_id = int(env.get("VERITAS_CHAT_ID", "0"))
+    target_chats = [chat_id] + ([snow_chat_id] if snow_chat_id else []) + ([veritas_chat_id] if veritas_chat_id else [])
 
     conn = init_db()
     client = TelegramClient(StringSession(session_str), api_id, api_hash)
     await client.start()
     me = await client.get_me()
-    log(f"Alpha Listener v1.2 (24h + TG alerts) avviato come {me.username or me.id} | Chat target: {chat_id}")
+    log(f"Alpha Listener v1.4 (24h + TG + Sn0wiper + Veritas Rich) avviato come {me.username or me.id} | Chats: {target_chats}")
 
-    @client.on(events.NewMessage(chats=chat_id))
+    @client.on(events.NewMessage(chats=target_chats))
     async def on_new_msg(event):
         try:
+            raw_txt = extract_event_text(event)
+            if snow_chat_id and event.chat_id == snow_chat_id:
+                if event.is_reply or "SN0WIPER RADAR" not in raw_txt or "bonding curve" in raw_txt.lower():
+                    return
+                mints = extract_mints(raw_txt)
+                if not mints:
+                    return
+                sm = parse_snowiper_meta(raw_txt)
+                asyncio.create_task(handle_mint(
+                    conn, event.chat_id, event.id,
+                    snow_chat_id, "sn0wiper",
+                    mints[0], time.time(), snow_meta=sm,
+                ))
+                return
+
+            if veritas_chat_id and event.chat_id == veritas_chat_id:
+                if event.is_reply:
+                    return
+                v_mint, vm = parse_veritas_meta(raw_txt)
+                if not v_mint:
+                    return
+                asyncio.create_task(handle_mint(
+                    conn, event.chat_id, event.id,
+                    veritas_chat_id, "veritas",
+                    v_mint, time.time(), ver_meta=vm,
+                ))
+                return
+
             sender = await event.get_sender()
             if not sender or getattr(sender, "bot", False):
                 return
-            mints = extract_mints(event.raw_text or "")
+            mints = extract_mints(raw_txt)
             if not mints:
                 return
             now_ts = time.time()
             for mint in mints[:3]:
                 asyncio.create_task(handle_mint(
-                    conn, chat_id, event.id,
+                    conn, event.chat_id, event.id,
                     sender.id, getattr(sender, "username", "") or "",
                     mint, now_ts,
                 ))
         except Exception as exc:
             log(f"ERR on_new_msg: {exc}")
+
+    if veritas_chat_id:
+        @client.on(events.MessageEdited(chats=[veritas_chat_id]))
+        async def on_edit_veritas(event):
+            try:
+                if event.is_reply:
+                    return
+                raw_txt = extract_event_text(event)
+                v_mint, vm = parse_veritas_meta(raw_txt)
+                if not v_mint or not vm:
+                    return
+                if all(v is None for k, v in vm.items() if k != "ver_tax"):
+                    return
+                for _ in range(6):
+                    cur = conn.execute(
+                        "UPDATE calls SET "
+                        "ver_top10 = COALESCE(?, ver_top10), "
+                        "ver_bundler = COALESCE(?, ver_bundler), "
+                        "ver_bot = COALESCE(?, ver_bot), "
+                        "ver_fresh = COALESCE(?, ver_fresh), "
+                        "ver_dev_linked = COALESCE(?, ver_dev_linked), "
+                        "ver_smart = COALESCE(?, ver_smart), "
+                        "ver_tax = COALESCE(?, ver_tax), "
+                        "ver_img_copies = COALESCE(?, ver_img_copies) "
+                        "WHERE chat_id=? AND msg_id=?",
+                        (
+                            vm.get("ver_top10"), vm.get("ver_bundler"), vm.get("ver_bot"),
+                            vm.get("ver_fresh"), vm.get("ver_dev_linked"), vm.get("ver_smart"),
+                            vm.get("ver_tax"), vm.get("ver_img_copies"),
+                            event.chat_id, event.id,
+                        ),
+                    )
+                    conn.commit()
+                    if cur.rowcount > 0:
+                        log(
+                            f"EDIT VERITAS | msg={event.id} | {v_mint[:8]} | "
+                            f"T10={vm.get('ver_top10')} Bnd={vm.get('ver_bundler')} "
+                            f"Dvl={vm.get('ver_dev_linked')} Smt={vm.get('ver_smart')}"
+                        )
+                        break
+                    await asyncio.sleep(1.5)
+            except Exception as exc:
+                log(f"ERR on_edit_veritas: {exc}")
 
     asyncio.create_task(tracker_loop(conn))
     await client.run_until_disconnected()

@@ -39,6 +39,8 @@ BE_FLOOR_MULT_BREAKOUT = 1.05
 SL_PCT_FRENZY = -20.0
 TRAIL_ARM_MULT_FRENZY = 1.35
 TRAIL_DD_PCT_FRENZY = -25.0
+MOONBAG_TRAIL_ARM_MULT = 3.0
+MOONBAG_TRAIL_DD_PCT = -35.0
 
 POLL_SECONDS = 2.0
 SIGNAL_INTERVAL = 2.0
@@ -61,7 +63,7 @@ _CLOSE_RETRY_STATE: dict[tuple[str, int], dict] = {}
 _DEX_STATUS_CACHE: dict[str, tuple[float, tuple[str, float, float]]] = {}
 _PEAK_PX: dict[tuple[str, int], float] = {}
 _STOP_EVENT = threading.Event()
-_W_ICONS = {"W1": "💎", "W2": "🛡️", "W3": "🔥", "W4": "🎯", "W5": "⚡", "W6": "🌙"}
+_W_ICONS = {"W1": "💎", "W2": "🛡️", "W3": "🔥", "W4": "🎯", "W5": "⚡", "W6": "🌙", "W7": "☄️", "W8": "🧬"}
 _SEP = "──────────"
 
 
@@ -157,8 +159,8 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
         for x, _sline in zip(items, _item_stats):
             ico = _W_ICONS.get(x["wk"], "")
             tag = ""
-            if x["wk"] == "W6":
-                r_sc = conns["W6"].execute(
+            if x["wk"] in ("W6", "W7", "W8"):
+                r_sc = conns[x["wk"]].execute(
                     "SELECT t1_done FROM positions WHERE id=?", (x["id"],)
                 ).fetchone()
                 if r_sc and r_sc[0]:
@@ -172,7 +174,9 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
         if _single_shared_stat:
             lines.append(_valid_stats[0])
         lines.append(f'🔗 <a href="https://dexscreener.com/solana/{addr}">Grafico DexScreener</a>')
-        pt.send_telegram(NL.join(lines))
+        _btn_lbl = str(items[0]["sym"] or addr[:8])[:20]
+        close_mk = {"inline_keyboard": [[{"text": f"📈 {_btn_lbl}", "callback_data": f"coin:{addr}"}]]}
+        pt.send_telegram(NL.join(lines), reply_markup=close_mk)
 
 
 def tg_send(msg: str) -> None:
@@ -459,12 +463,14 @@ def _try_moonbag_75(
             token, pt.USDC_MINT, sell_raw, out_raw, _parse_impact(q),
         )
         chg = ((jup_px / entry_px) - 1.0) * 100.0
-        log(f"{wcfg['key']} MOONBAG_75 ({trigger_reason}) #{pos_id} {sym} +{got_eur:.2f}e ({chg:+.1f}%) | 25% hold 6h")
+        wk_ico = _W_ICONS.get(wcfg["key"], "🌙")
+        mb_mode = "TRAIL -35%@+200% (6h)" if wcfg["key"] in ("W7", "W8") else "libero fino a 6h"
+        log(f"{wcfg['key']} MOONBAG_75 ({trigger_reason}) #{pos_id} {sym} +{got_eur:.2f}e ({chg:+.1f}%) | 25% {mb_mode}")
         pt.send_telegram(NL.join([
-            f"🌙 <b>MOONBAG 75% ({html.escape(trigger_reason)}) [🌊 3.0]</b>",
+            f"{wk_ico} <b>MOONBAG 75% ({html.escape(trigger_reason)}) [🌊 3.0]</b>",
             f"Token: <b>{html.escape(str(sym or token[:8]))}</b> (JUPITER)",
             f"<code>{token}</code>",
-            f"🌙 <b>W6</b> #{pos_id}: incassato 75% = <b>{got_eur:.2f}€</b> ({chg:+.1f}%) | 25% libero fino a 6h",
+            f"{wk_ico} <b>{wcfg['key']}</b> #{pos_id}: incassato 75% = <b>{got_eur:.2f}€</b> ({chg:+.1f}%) | 25% {mb_mode}",
         ]))
         return True
     return False
@@ -774,6 +780,7 @@ def maybe_sl_frenzy(
     now_ts: float,
     use_trail: bool = True,
     moonbag: bool = False,
+    mb_trail: bool = False,
 ) -> None:
     """W3/W5: SL -20% + TRAIL -25%@+35% | W4: solo SL -20% | W6: come W3 ma 75% Moonbag se in profitto."""
     wk = w_cfg["key"]
@@ -789,7 +796,40 @@ def maybe_sl_frenzy(
     for full_row in rows:
         pos_id, token, sym, sz, entry_px, rem_raw, realized_eur, t1_done = full_row
         if moonbag and t1_done:
-            continue  # 25% residuo libero fino a 6h
+            if not mb_trail:
+                continue  # W6: 25% residuo libero fino a 6h
+            if (wk, pos_id) in _CLOSE_RETRY_STATE:
+                continue
+            cur_px = px_map.get(token)
+            if not cur_px or not entry_px or entry_px <= 0:
+                continue
+            row = full_row[:7]
+            pk_key = (wk, pos_id)
+            prev_peak = _PEAK_PX.get(pk_key, entry_px)
+            if cur_px > prev_peak:
+                if cur_px >= entry_px * MOONBAG_TRAIL_ARM_MULT:
+                    jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+                    jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
+                    if jup_px is None or jup_px < entry_px * MOONBAG_TRAIL_ARM_MULT:
+                        peak_px = prev_peak
+                    else:
+                        peak_px = max(prev_peak, jup_px)
+                else:
+                    peak_px = cur_px
+            else:
+                peak_px = prev_peak
+            _PEAK_PX[pk_key] = peak_px
+            if peak_px >= entry_px * MOONBAG_TRAIL_ARM_MULT:
+                dd_peak = ((cur_px / peak_px) - 1.0) * 100.0
+                if dd_peak <= MOONBAG_TRAIL_DD_PCT:
+                    jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
+                    jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
+                    jup_dd = ((jup_px / peak_px) - 1.0) * 100.0 if jup_px is not None else None
+                    if jup_dd is not None and jup_dd <= MOONBAG_TRAIL_DD_PCT:
+                        log(f"{wk} MB_TRAIL35 #{pos_id} {sym} dd_peak={dd_peak:.1f}% jup_dd={jup_dd:.1f}%")
+                        _PEAK_PX.pop(pk_key, None)
+                        close_full_position(w_cfg, conn, lat_conn, row, now_ts, "MB_TRAIL35")
+            continue
         if (wk, pos_id) in _CLOSE_RETRY_STATE:
             continue
         cur_px = px_map.get(token)
@@ -1105,9 +1145,14 @@ def main() -> None:
             last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
 
         log("Avvio 🌊 3.0 Engine (W1-W2 Breakout Cap 30m | W3-W6 Frenzy 15m + Moonbag 6h | Latency 3s)")
+        def _eq_now(wk: str) -> float:
+            c = conns[wk]
+            op_sz = float(c.execute("SELECT COALESCE(SUM(size_eur), 0.0) FROM positions WHERE status='OPEN'").fetchone()[0])
+            return get_cash(c) + op_sz
+
         pt.send_telegram(NL.join([
             "🚀 <b>Paper Trader [🌊 3.0] avviato</b>",
-            *[f"{w['icon']} <b>{w['label']}</b> · 1000€" for w in WALLETS],
+            *[f"{w['icon']} <b>{w['label']}</b> · {_eq_now(w['key']):.2f}€" for w in WALLETS],
         ]))
 
         while not _STOP_EVENT.is_set():
@@ -1142,11 +1187,11 @@ def main() -> None:
                         if rstate and now_ts < rstate["next_retry_ts"]:
                             continue
                         row = full_row[:7]
-                        if wk == "W6" and not t1_done:
+                        if wk in ("W6", "W7", "W8") and not t1_done:
                             if _try_moonbag_75(w, c, lat_conn, row, now_ts, "TIME_15M"):
                                 continue
                             def_reason = "TIME_15M"
-                        elif wk == "W6" and t1_done:
+                        elif wk in ("W6", "W7", "W8") and t1_done:
                             def_reason = "TIME_6H"
                         elif wk in ("W1", "W2"):
                             def_reason = "TIME_30M"
@@ -1174,7 +1219,11 @@ def main() -> None:
                         if open_by_w.get("W5"):
                             maybe_sl_frenzy(w_by_key["W5"], conns["W5"], lat_conn, px_map, now_ts, use_trail=True, moonbag=False)
                         if open_by_w.get("W6"):
-                            maybe_sl_frenzy(w_by_key["W6"], conns["W6"], lat_conn, px_map, now_ts, use_trail=True, moonbag=True)
+                            maybe_sl_frenzy(w_by_key["W6"], conns["W6"], lat_conn, px_map, now_ts, use_trail=True, moonbag=True, mb_trail=False)
+                        if open_by_w.get("W7"):
+                            maybe_sl_frenzy(w_by_key["W7"], conns["W7"], lat_conn, px_map, now_ts, use_trail=True, moonbag=True, mb_trail=True)
+                        if open_by_w.get("W8"):
+                            maybe_sl_frenzy(w_by_key["W8"], conns["W8"], lat_conn, px_map, now_ts, use_trail=True, moonbag=True, mb_trail=True)
 
                 # 3. Scansione segnali ogni 2s
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:
@@ -1215,11 +1264,14 @@ def main() -> None:
                             req_dp=True, dp_max_sec=180.0, br_min=0.55, br_max=0.75, vl_min=0.0, mc_max=100000.0,
                         )
                         if ok_f3:
-                            elig_f3 = [
-                                w_by_key[wk] for wk in ("W3", "W6")
-                                if not conns[wk].execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
-                                and get_cash(conns[wk]) >= 10.0
-                            ]
+                            elig_f3 = []
+                            for wk in ("W3", "W6", "W7", "W8"):
+                                if wk not in conns:
+                                    continue
+                                if wk == "W8" and sig_f3["avg_trade"] < 30.0:
+                                    continue
+                                if not conns[wk].execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(conns[wk]) >= 10.0:
+                                    elig_f3.append(w_by_key[wk])
                             if elig_f3:
                                 _execute_open_group(elig_f3, conns, lat_conn, addr, sym, sig_f3, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
 
@@ -1238,7 +1290,7 @@ def main() -> None:
                             series, tmeta, start_ts, now_ts,
                             req_dp=False, dp_max_sec=0.0, br_min=0.60, br_max=1.01, vl_min=3.0, mc_max=120000.0,
                         )
-                        if ok_f5:
+                        if False and ok_f5:  # W5_PAUSED
                             c5 = conns["W5"]
                             if not c5.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c5) >= 10.0:
                                 _execute_open_group([w_by_key["W5"]], conns, lat_conn, addr, sym, sig_f5, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
