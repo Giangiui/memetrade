@@ -14,13 +14,14 @@ NL = chr(10)
 
 # Soglie target per il prossimo ciclo di analisi
 TARGETS = [
-    {"key": "W2", "icon": "🛡️", "name": "Breakout Clean", "db": "wave2_w2.db", "wallet": None, "target": 15},
-    {"key": "W4", "icon": "🎯", "name": "Frenzy Sniper", "db": "wave2_w4.db", "wallet": None, "target": 15},
-    {"key": "W7", "icon": "☄️", "name": "Moonbag TR35", "db": "wave2_w7.db", "wallet": None, "target": 25},
-    {"key": "W8", "icon": "🧬", "name": "Frenzy Clean", "db": "wave2_w8.db", "wallet": None, "target": 15},
-    {"key": "W_VERITAS", "icon": "🟣", "name": "Veritas A/B", "db": "alpha_paper.db", "wallet": "W_VERITAS", "target": 25},
-    {"key": "W_SNOW_PRO25", "icon": "❄️", "name": "Sn0wiper PRO25", "db": "alpha_paper.db", "wallet": "W_SNOW_PRO25", "target": 20},
-    {"key": "W_SNOW_T18", "icon": "🧪", "name": "Sn0wiper T18", "db": "alpha_paper.db", "wallet": "W_SNOW_T18", "target": 10},
+    {"key": "B2", "icon": "🛡️", "name": "Breakout Clean v2 (age<=8.5m)", "db": "wave2_w2.db", "wallet": None, "target": 30},
+    {"key": "B3", "icon": "⚡", "name": "Breakout BE35 (+10%@+35%)",     "db": "wave2_b3.db", "wallet": None, "target": 15},
+    {"key": "F2", "icon": "🎯", "name": "Frenzy Sniper (ex W4)",         "db": "wave2_w4.db", "wallet": None, "target": 15},
+    {"key": "F3", "icon": "☄️", "name": "Moonbag TR35 (ex W7)",          "db": "wave2_w7.db", "wallet": None, "target": 25},
+    {"key": "F4", "icon": "🧬", "name": "Frenzy Clean (ex W8)",          "db": "wave2_w8.db", "wallet": None, "target": 15},
+    {"key": "W_VERITAS_CLEAN", "icon": "🧼", "name": "Veritas v2 (CLEAN/BE/FAST)", "db": "alpha_paper.db", "wallet": "W_VERITAS_CLEAN", "target": 15},
+    {"key": "W_SNOW_T18", "icon": "🧪", "name": "Sn0wiper T18 (t10 18-25%)", "db": "alpha_paper.db", "wallet": "W_SNOW_T18", "target": 25},
+    {"key": "W_SNOW_T18_SW", "icon": "🎯", "name": "Sn0wiper T18+SW (sw>=1, MC<=38k)", "db": "alpha_paper.db", "wallet": "W_SNOW_T18_SW", "target": 15},
 ]
 
 

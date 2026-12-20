@@ -22,7 +22,7 @@ MAX_IMPACT_PCT = 2.0
 MAX_RC_SCORE = 50.0
 MIN_LIQ_USD = 10000.0
 
-WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_VERITAS", "W_VERITAS_PTP")
+WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_VERITAS", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST")
 
 
 def log(msg: str):
@@ -230,18 +230,30 @@ def poll_new_calls(pconn: sqlite3.Connection):
                 continue
             if (dev is not None and float(dev) > 2.0) or (t10 is not None and float(t10) > 25.0):
                 continue
-            target_wallets = ("W_SNOW", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25") + (("W_SNOW_T18",) if (t10 is not None and 18.0 < float(t10) <= 25.0) else ())
+            if t10 is None or not (18.0 < float(t10) <= 25.0):
+                continue
+            sw = r["snow_sw"] if "snow_sw" in r.keys() else None
+            target_wallets = ("W_SNOW_T18",) + (("W_SNOW_T18_SW",) if (sw is not None and float(sw) >= 1.0 and mc <= 38000.0) else ())
         elif is_veritas:
             vt10 = r["ver_top10"] if "ver_top10" in r.keys() else None
+            vbnd = r["ver_bundler"] if "ver_bundler" in r.keys() else None
             vdvl = r["ver_dev_linked"] if "ver_dev_linked" in r.keys() else None
             vtax = r["ver_tax"] if "ver_tax" in r.keys() else 0
+            vdex = (r["dex"] or "").lower()
             if vtax == 1 or liq < 10000.0 or not (20000.0 <= mc <= 100000.0):
                 continue
             if imp is None or float(imp) > 3.0:
                 continue
             if (vt10 is not None and float(vt10) > 25.0) or (vdvl is not None and float(vdvl) > 5.0):
                 continue
-            target_wallets = ("W_VERITAS", "W_VERITAS_PTP")
+            is_ver_clean = (
+                vdex == "pumpswap"
+                and liq < 25000.0
+                and vt10 is not None and float(vt10) <= 25.0
+                and vbnd is not None and float(vbnd) <= 20.0
+                and vdvl is not None and float(vdvl) == 0.0
+            )
+            target_wallets = ("W_VERITAS_PTP",) + (("W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST") if is_ver_clean else ())
         else:
             if imp is None or float(imp) > MAX_IMPACT_PCT:
                 continue
@@ -311,9 +323,9 @@ def check_open_positions(pconn: sqlite3.Connection):
             _tp_t, _hlim = (3.5 if _tp1d else 2.0), 7200
         elif _w == "W_SNOW_PRO":
             _tp_t, _hlim = (3.5 if _tp2d else (2.0 if _tp1d else 1.5)), 7200
-        elif _w in ("W_SNOW_PRO25", "W_SNOW_T18"):
+        elif _w in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW"):
             _tp_t, _hlim = (2.5 if _tp2d else (2.0 if _tp1d else 1.5)), 7200
-        elif _w == "W_VERITAS_PTP":
+        elif _w in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"):
             _tp_t, _hlim = (4.0 if _tp1d else 2.0), 14400
         else:
             _tp_t, _hlim = TP_MULT, MAX_HOLD_SEC
@@ -327,9 +339,9 @@ def check_open_positions(pconn: sqlite3.Connection):
         is_snow_w = wallet in ("W_SNOW", "W_SNOW_BE")
         is_snow_ptp = (wallet == "W_SNOW_PTP")
         is_snow_pro = (wallet == "W_SNOW_PRO")
-        is_snow_pro25 = (wallet in ("W_SNOW_PRO25", "W_SNOW_T18"))
+        is_snow_pro25 = (wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW"))
         is_ver_base = (wallet == "W_VERITAS")
-        is_ver_ptp = (wallet == "W_VERITAS_PTP")
+        is_ver_ptp = (wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"))
         be_armed = (wallet in ("W_ALPHA_BE", "W_SNOW_BE") and (peak_m or 1.0) >= BE_ARM_MULT)
         if is_snow_w or is_ver_base:
             tp_target = 2.5
@@ -412,10 +424,10 @@ def check_open_positions(pconn: sqlite3.Connection):
             elif age_sec >= 7200:
                 exit_reason = "TP1_TIME2H" if tp1_done else "TIME_2H"
                 exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
-        elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18"):
-            _ftp = 2.5 if wallet in ("W_SNOW_PRO25", "W_SNOW_T18") else 3.5
-            _ftag = "TP2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18") else "TP3_5X"
-            _rtag = "TP_2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18") else "TP_3_5X"
+        elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW"):
+            _ftp = 2.5 if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW") else 3.5
+            _ftag = "TP2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW") else "TP3_5X"
+            _rtag = "TP_2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW") else "TP_3_5X"
             if not tp1_done and mult is not None and mult >= _ftp:
                 exit_reason = _rtag
                 exit_mult = mult
@@ -465,7 +477,11 @@ def check_open_positions(pconn: sqlite3.Connection):
             elif age_sec >= 7200:
                 exit_reason = "TP2_TIME2H" if tp2_done else ("TP1_TIME2H" if tp1_done else "TIME_2H")
                 exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
-        elif wallet == "W_VERITAS_PTP":
+        elif wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"):
+            has_be = wallet in ("W_VERITAS_BE", "W_VERITAS_FAST")
+            is_fast = (wallet == "W_VERITAS_FAST")
+            sl_thr = 0.82 if is_fast else 0.75
+            sl_tag = "SL_18" if is_fast else "SL_25"
             if not tp1_done and mult is not None and mult >= 4.0:
                 exit_reason = "TP_4X"
                 exit_mult = mult
@@ -478,13 +494,22 @@ def check_open_positions(pconn: sqlite3.Connection):
                     (tp1_mult, realized_eur, round(peak_m, 4), round(trough_m, 4), round(mult, 4), now_ts, pid),
                 )
                 pconn.commit()
-                log(f"PARTIAL TP1 W_VERITAS_PTP | {sym} | 50% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
+                log(f"PARTIAL TP1 {wallet} | {sym} | 50% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
                 continue
             elif tp1_done and mult is not None and mult >= 4.0:
                 exit_reason = "TP1_TP4X"
                 exit_mult = mult
-            elif mult is not None and mult <= 0.75:
-                exit_reason = "TP1_SL25" if tp1_done else "SL_25"
+            elif tp1_done and has_be and mult is not None and mult <= 1.05:
+                exit_reason = "TP1_BE"
+                exit_mult = mult
+            elif not tp1_done and mult is not None and mult <= sl_thr:
+                exit_reason = sl_tag
+                exit_mult = mult
+            elif tp1_done and not has_be and mult is not None and mult <= 0.75:
+                exit_reason = "TP1_SL25"
+                exit_mult = mult
+            elif is_fast and not tp1_done and age_sec >= 900 and mult is not None and mult < 1.00:
+                exit_reason = "DEAD_15M"
                 exit_mult = mult
             elif age_sec >= 14400:
                 exit_reason = "TP1_TIME4H" if tp1_done else "TIME_4H"
@@ -501,9 +526,9 @@ def check_open_positions(pconn: sqlite3.Connection):
                 exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
 
         if exit_reason:
-            if wallet in ("W_VERITAS_PTP", "W_SNOW_PTP") and tp1_done:
+            if wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_SNOW_PTP") and tp1_done:
                 pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * 0.5)
-            elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18"):
+            elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW"):
                 rem_frac = 0.3 if tp2_done else (0.6 if tp1_done else 1.0)
                 pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * rem_frac)
             else:
@@ -537,7 +562,7 @@ def check_open_positions(pconn: sqlite3.Connection):
 
 def main():
     pconn = init_paper_db()
-    log("Alpha Paper Wallets avviati: W_ALPHA/BE + W_SNOW + W_SNOW_PTP (50%@2x) + W_SNOW_PRO (40%@1.5x+30%@2x) + W_VERITAS/PTP | 10€")
+    log("Alpha Paper Wallets avviati: W_SNOW* + W_VERITAS_PTP/CLEAN/BE/FAST (W_VERITAS BASE spento) | 10€")
     while True:
         try:
             poll_new_calls(pconn)

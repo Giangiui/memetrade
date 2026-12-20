@@ -1819,8 +1819,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     f"• alpha_listener.py: {_proc_status('alpha_listener.py')}{_proc_uptime('alpha_listener.py')}\n"
                     f"──────────\n"
                     f"🗄️ <b>Database</b>\n"
-                    f"• <b>🌊 3.0</b>: {_wave2_dbs_info()}\n"
-                    f"• <b>Tick 🌊 3.0</b>: {_ticks_db_info()}\n"
+                    f"• <b>🌊 3.2</b>: {_wave2_dbs_info()}\n"
+                    f"• <b>Tick 🌊 3.2</b>: {_ticks_db_info()}\n"
                     f"• <b>Alpha Calls</b>: {alpha_db_str}\n"
                     f"• <b>memecoins.db</b>: {_last_snap_info(SOURCE_DB, schema)}\n"
                     f"• <b>Snapshot totali</b>: {_db_entries_approx(SOURCE_DB, schema)}\n"
@@ -1849,7 +1849,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram("📦 Creazione backup di codici e database in corso...")
                 threading.Thread(target=run_backup_task, kwargs={"is_auto": False}, daemon=True).start()
             elif text in ("/help", "help", "/aiuto", "aiuto"):
-                help_msg = chr(10).join(['<b>🌊 3.0 — STRATEGIE IN USO</b>', '──────────', '<b>🛡️ Base comune (10€ · Latenza 3s)</b>', '• Round-trip anti-honeypot Jupiter + conferma Jupiter sugli stop', '• Capitale iniziale: 1000€ per wallet', '', '<b>💎 Breakout (30m · SL -25% · BE +50%→+5%)</b>', '💎 <b>W1 [Breakout Core]</b> — N1 + SecOK · Liq $25k–$60k · AvgTx ≤ $300 · Age ≤ 15m', '🛡️ <b>W2 [Breakout Clean]</b> — Come W1 + Vol5/Liq ≥ 1x · BuyR ≤ 85%', '', '<b>🔥 Frenzy (15m · SL -20% · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · Px↑ · RC ≤ 15)</b>', '🔥 <b>W3 [Frenzy Trail25]</b> — DP ≤ 3m · BR 55–75% · MC ≤ $100k | Trail -25% (+35%)', '🎯 <b>W4 [Frenzy Sniper]</b> — DP ≤ 5m · BR ≥ 60% · V/L ≥ 2x · MC ≤ $120k | Hold 15m (no Trail)', '⚡ <b>W5 [Frenzy Raw · IN PAUSA]</b> — No DP · BR ≥ 60% · V/L ≥ 3x · MC ≤ $120k | Trail -25% (+35%)', '🌙 <b>W6 [Frenzy Moonbag]</b> — Come W3 | Se in profitto: incassa 75% + 25% libero fino a 6h', '☄️ <b>W7 [Moonbag TR35]</b> — Come W6 | 25% residuo con Trail -35%@+200%', '🧬 <b>W8 [Frenzy Clean TR35]</b> — Come W7 + filtro AvgTx ≥ $30'])
+                help_msg = chr(10).join(['<b>🌊 3.2 — STRATEGIE IN USO</b>', '──────────', '<b>🛡️ Base comune (10€ · Latenza 3s)</b>', '• Round-trip anti-honeypot Jupiter + conferma Jupiter sugli stop', '• Capitale iniziale: 1000€ per wallet', '', '<b>💎 Breakout (30m · SL -25% · BE +50%→+5%)</b>', '💎 <b>W1 [Breakout Core]</b> — N1 + SecOK · Liq $25k–$60k · AvgTx ≤ $300 · Age ≤ 15m', '🛡️ <b>W2 [Breakout Clean]</b> — Come W1 + Vol5/Liq ≥ 1x · BuyR ≤ 85%', '', '<b>🔥 Frenzy (15m · SL -20% · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · Px↑ · RC ≤ 15)</b>', '🔥 <b>W3 [Frenzy Trail25]</b> — DP ≤ 3m · BR 55–75% · MC ≤ $100k | Trail -25% (+35%)', '🎯 <b>W4 [Frenzy Sniper]</b> — DP ≤ 5m · BR ≥ 60% · V/L ≥ 2x · MC ≤ $120k | Hold 15m (no Trail)', '⚡ <b>W5 [Frenzy Raw · IN PAUSA]</b> — No DP · BR ≥ 60% · V/L ≥ 3x · MC ≤ $120k | Trail -25% (+35%)', '🌙 <b>W6 [Frenzy Moonbag]</b> — Come W3 | Se in profitto: incassa 75% + 25% libero fino a 6h', '☄️ <b>W7 [Moonbag TR35]</b> — Come W6 | 25% residuo con Trail -35%@+200%', '🧬 <b>W8 [Frenzy Clean TR35]</b> — Come W7 + filtro AvgTx ≥ $30'])
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui

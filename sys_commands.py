@@ -1,5 +1,6 @@
 import glob
 import html
+import json
 import os
 import shutil
 import sqlite3
@@ -33,6 +34,13 @@ DB_MAP = {
     "w6": os.path.join(BASE_DIR, "wave2_w6.db"),
     "w7": os.path.join(BASE_DIR, "wave2_w7.db"),
     "w8": os.path.join(BASE_DIR, "wave2_w8.db"),
+    "b1": os.path.join(BASE_DIR, "wave2_w1.db"),
+    "b2": os.path.join(BASE_DIR, "wave2_w2.db"),
+    "b3": os.path.join(BASE_DIR, "wave2_b3.db"),
+    "f1": os.path.join(BASE_DIR, "wave2_w3.db"),
+    "f2": os.path.join(BASE_DIR, "wave2_w4.db"),
+    "f3": os.path.join(BASE_DIR, "wave2_w7.db"),
+    "f4": os.path.join(BASE_DIR, "wave2_w8.db"),
     "lat": os.path.join(BASE_DIR, "wave2_latency.db"),
 }
 
@@ -393,15 +401,15 @@ def _alpha_now_hms() -> str:
     return datetime.now(tz).strftime("%H:%M:%S")
 
 
-def _alpha_wallet_card(w_rows: list, label: str, tp_reason: str, tp_label: str, show_be: bool) -> tuple[list[str], dict[int, float]]:
+def _alpha_wallet_card(w_rows: list, label: str, tp_reason: str, tp_label: str, show_be: bool, target: int = 0) -> tuple[list[str], dict[int, float]]:
     op = [r for r in w_rows if r["status"] == "OPEN"]
     cl = [r for r in w_rows if r["status"] == "CLOSED"]
     n = len(cl)
     closed_by_cid = {int(r["call_id"]): float(r["pnl_eur"] or 0.0) for r in cl if r["call_id"] is not None}
     if n == 0:
         return [
-            f"<b>{label}</b>",
-            f"• 0 chiusi · {len(op)} open | PnL: <b>0.00€</b>",
+            f"<b>{label}</b> · 0t | <b>0.00€</b>",
+            f"• 0 chiusi · {len(op)} open",
         ], closed_by_cid
 
     pnls = [float(r["pnl_eur"] or 0.0) for r in cl]
@@ -413,18 +421,18 @@ def _alpha_wallet_card(w_rows: list, label: str, tp_reason: str, tp_label: str, 
     pf = f"{gw / gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
     tp_n = sum(1 for r in cl if r["exit_reason"] == tp_reason)
     be_n = sum(1 for r in cl if r["exit_reason"] == "BE_2X")
-    ex2 = tot - sum(sorted(pnls, reverse=True)[:2]) if n > 2 else 0.0
     avg_w = (gw / len(wins)) if wins else 0.0
     avg_l = (sum(losses) / len(losses)) if losses else 0.0
-    be_s = f" · BE 2x: <b>{be_n}</b>" if show_be else ""
     op_s = f" · {len(op)} open" if op else ""
+    be_s = f" · BE {be_n}" if show_be else ""
+    ex_s = ""
+    if n >= 6:
+        ex2 = tot - sum(sorted(pnls, reverse=True)[:2])
+        ex_s = f" · Ex2 <b>{ex2:+.2f}€</b>"
     return [
-        f"<b>{label}</b>",
-        f"• PnL: <b>{tot:+.2f}€</b> | {n}t ({len(wins)}🟢 / {len(losses)}🔴){op_s}",
-        f"• WR <b>{wr:.0f}%</b> · PF <b>{pf}</b> · {tp_label}: <b>{tp_n}/{n}</b> ({tp_n / n * 100.0:.0f}%){be_s}",
-        f"• Ex-Top2: <b>{ex2:+.2f}€</b> · Avg W +{avg_w:.2f}€ / L {avg_l:.2f}€",
+        f"<b>{label}</b> · {n}t | <b>{tot:+.2f}€</b> ({len(wins)}🟢/{len(losses)}🔴){op_s}",
+        f"• WR <b>{wr:.0f}%</b> · PF <b>{pf}</b> · {tp_label} <b>{tp_n}/{n}</b>{be_s}{ex_s} · Avg +{avg_w:.2f} / {avg_l:.2f}€",
     ], closed_by_cid
-
 
 def build_alpha_top_message() -> str:
     db_path = "/home/azureuser/memecoin_bot/alpha_calls.db"
@@ -558,79 +566,111 @@ def build_alpha_message(arg: str = "") -> str:
     return NL.join(lines)
 
 
+LAST_SEEN_FILE = os.path.join(BASE_DIR, "tg_last_seen.json")
+
+
+def _get_and_update_last_seen(section: str, now_ts: float):
+    data = {}
+    try:
+        if os.path.exists(LAST_SEEN_FILE):
+            with open(LAST_SEEN_FILE, "r", encoding="utf-8") as fh:
+                data = json.load(fh) or {}
+    except Exception:
+        data = {}
+    prev = data.get(section)
+    prev_ts = float(prev) if isinstance(prev, (int, float)) else None
+    data[section] = now_ts
+    try:
+        tmp = LAST_SEEN_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2)
+        os.replace(tmp, LAST_SEEN_FILE)
+    except Exception:
+        pass
+    return prev_ts
+
+
+def _fmt_elapsed(sec: float) -> str:
+    s = max(0, int(sec))
+    if s < 60:
+        return f"{s}s fa"
+    if s < 3600:
+        return f"{s // 60}m fa"
+    if s < 86400:
+        return f"{s // 3600}h {(s % 3600) // 60:02d}m fa"
+    return f"{s // 86400}g {(s % 86400) // 3600}h fa"
+
+
+def _build_since_last_block(section: str, active_rows: list, tag_map: dict, has_exit_ts: bool, now_ts: float) -> list[str]:
+    prev_ts = _get_and_update_last_seen(section, now_ts)
+    if prev_ts is None:
+        return ["🆕 <i>Prima apertura registrata: da ora mostro le novità.</i>"]
+    since_s = _fmt_elapsed(now_ts - prev_ts)
+    new_closed = []
+    new_open = []
+    for r in active_rows:
+        ets = float(r["entry_ts"] or 0.0)
+        if r["status"] == "CLOSED":
+            xts = float(r["exit_ts"] or 0.0) if has_exit_ts else ets
+            if xts > prev_ts:
+                new_closed.append(r)
+        elif r["status"] == "OPEN" and ets > prev_ts:
+            new_open.append(r)
+    if not new_closed and not new_open:
+        return [f"🆕 <b>Dall'ultima apertura ({since_s}):</b> nessuna novità"]
+    out = [f"🆕 <b>Dall'ultima apertura ({since_s})</b>"]
+    parts = []
+    if new_closed:
+        c_pnl = sum(float(r["pnl_eur"] or 0.0) for r in new_closed)
+        c_w = sum(1 for r in new_closed if float(r["pnl_eur"] or 0.0) > 0)
+        c_l = len(new_closed) - c_w
+        parts.append(f"Chiusi: <b>{len(new_closed)}</b> (<b>{c_pnl:+.2f}€</b> · {c_w}🟢/{c_l}🔴)")
+    if new_open:
+        parts.append(f"Nuovi open: <b>+{len(new_open)}</b>")
+    out.append("• " + " | ".join(parts))
+    for r in new_closed[:4]:
+        tag = tag_map.get(r["wallet"], r["wallet"])
+        sym = html.escape(r["symbol"] or r["mint"][:6])
+        pnl = float(r["pnl_eur"] or 0.0)
+        rsn = r["exit_reason"] or "?"
+        ic = "🚀" if pnl > 0 else ("🛡️" if "TP1_" in rsn else "🔴")
+        out.append(f"  {ic} [{tag}] <b>{sym}</b> [{rsn}] · <b>{pnl:+.2f}€</b>")
+    if len(new_closed) > 4:
+        out.append(f"  <i>... e altri {len(new_closed) - 4} chiusi</i>")
+    return out
+
+
+def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp1_wallets: set, now_ts: float) -> list[str]:
+    open_rows = [r for r in rows if r["status"] == "OPEN"]
+    if not open_rows:
+        return ["🟢 <b>Open:</b> nessuna"]
+    out = [f"🟢 <b>Open ({len(open_rows)})</b>"]
+    for r in open_rows[:8]:
+        wk = r["wallet"]
+        tag = tag_map.get(wk, wk)
+        sym = html.escape(r["symbol"] or r["mint"][:6])
+        lm = float(r["last_mult"] or 1.0)
+        pm = float(r["peak_mult"] or 1.0)
+        tm = float(r["trough_mult"] or 1.0) if has_tr else 1.0
+        sz = float(r["size_eur"] or 10.0)
+        tp1 = int(r["tp1_done"] or 0) if has_tp1 else 0
+        if wk in tp1_wallets and tp1:
+            real = float(r["realized_eur"] or 0.0)
+            pnl_now = real + (lm - 1.0) * (sz * 0.5)
+            tp1_s = " · TP1✅"
+        else:
+            pnl_now = (lm - 1.0) * sz
+            tp1_s = ""
+        age_m = max(0.0, (now_ts - float(r["entry_ts"])) / 60.0)
+        age_s = f"{age_m:.0f}m" if age_m < 60 else f"{int(age_m // 60)}h{int(age_m % 60):02d}m"
+        out.append(f"• [{tag}] <b>{sym}</b> · <b>{lm:.2f}x</b> ({pnl_now:+.1f}€){tp1_s} · pk {pm:.2f}x / min {tm:.2f}x · {age_s}")
+    return out
+
+
 def build_alpha_snow_message() -> str:
     db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
     if not os.path.exists(db_path):
-        return "❄️ <b>WALLET SN0WIPER — A/B/C TEST</b>" + NL + "<i>Database non ancora inizializzato.</i>"
-
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-        has_w = "wallet" in cols
-        all_rows = conn.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
-    finally:
-        conn.close()
-
-    snow_rows = [r for r in all_rows if (r["wallet"] if has_w else "W_ALPHA") == "W_SNOW"]
-    ptp_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_PTP"]
-    pro_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_PRO"]
-    pro25_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_PRO25"]
-    t18_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18"]
-    be_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_BE"]
-
-    c_snow, map_snow = _alpha_wallet_card(snow_rows, "❄️ W_SNOW [Puro · TP 2.5x]", "TP_2_5X", "TP 2.5x", show_be=False)
-    c_ptp, map_ptp = _alpha_wallet_card(ptp_rows, "🟢 W_SNOW_PTP [50%@2x + TP 3.5x]", "TP1_TP3_5X", "TP 3.5x", show_be=False)
-    c_pro, map_pro = _alpha_wallet_card(pro_rows, "⚡ W_SNOW_PRO [40%@1.5x + 30%@2x + 3.5x]", "TP2_TP3_5X", "TP 3.5x", show_be=False)
-    c_pro25, map_pro25 = _alpha_wallet_card(pro25_rows, "🎯 W_SNOW_PRO25 [40%@1.5x + 30%@2x + 2.5x]", "TP2_TP2_5X", "TP 2.5x", show_be=False)
-    c_t18, _ = _alpha_wallet_card(t18_rows, "🧪 W_SNOW_T18 [t10 18-25% · PRO25]", "TP2_TP2_5X", "TP 2.5x", show_be=False)
-
-    lines = [
-        "❄️ <b>WALLET SN0WIPER — A/B/C/D TEST</b>",
-        "<i>DEX · Liq ≥ $6k · MC $5k–$50k · Imp ≤ 3% · SL -25% / 2h (10€)</i>",
-        "",
-        *c_snow,
-        "",
-        *c_ptp,
-        "",
-        *c_pro,
-        "",
-        *c_pro25,
-        "",
-        *c_t18,
-    ]
-    c_ptp_s = set(map_snow) & set(map_ptp)
-    c_pro_s = set(map_snow) & set(map_pro)
-    c_pro25_s = set(map_snow) & set(map_pro25)
-    if c_ptp_s or c_pro_s or c_pro25_s:
-        lines.append("")
-        parts_ab = []
-        if c_ptp_s:
-            d_ptp = sum(map_ptp[c] - map_snow[c] for c in c_ptp_s)
-            parts_ab.append(f"Δ PTP {d_ptp:+.2f}€ ({len(c_ptp_s)}t)")
-        if c_pro_s:
-            d_pro = sum(map_pro[c] - map_snow[c] for c in c_pro_s)
-            parts_ab.append(f"Δ PRO {d_pro:+.2f}€ ({len(c_pro_s)}t)")
-        if c_pro25_s:
-            d_pro25 = sum(map_pro25[c] - map_snow[c] for c in c_pro25_s)
-            parts_ab.append(f"Δ PRO25 {d_pro25:+.2f}€ ({len(c_pro25_s)}t)")
-        lines.append(f"⚖️ <b>vs W_SNOW:</b> {' · '.join(parts_ab)}")
-
-    if be_rows:
-        be_cl = [r for r in be_rows if r["status"] == "CLOSED"]
-        be_pnl = sum(float(r["pnl_eur"] or 0.0) for r in be_cl)
-        lines.append("")
-        lines.append(f"📦 <i>Archiviato — W_SNOW_BE: {be_pnl:+.2f}€ ({len(be_cl)}t)</i>")
-
-    lines.append("")
-    lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
-    return NL.join(lines)
-
-
-def build_alpha_veritas_message() -> str:
-    db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
-    if not os.path.exists(db_path):
-        return "🟣 <b>WALLET VERITAS — A/B TEST</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+        return "❄️ <b>SN0WIPER — A/B TEST v2</b>" + NL + "<i>Database non ancora inizializzato.</i>"
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -639,78 +679,115 @@ def build_alpha_veritas_message() -> str:
         has_w = "wallet" in cols
         has_tr = "trough_mult" in cols
         has_tp1 = "tp1_done" in cols
+        has_exit_ts = "exit_ts" in cols
         all_rows = conn.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
     finally:
         conn.close()
 
-    base_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS"]
-    ptp_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS_PTP"]
-    ver_rows = base_rows + ptp_rows
-    ver_rows.sort(key=lambda r: int(r["id"]), reverse=True)
+    snow_tags = {"W_SNOW_T18": "T18", "W_SNOW_T18_SW": "T18_SW"}
+    t18_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18"]
+    t18_sw_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18_SW"]
+    active_rows = sorted(t18_rows + t18_sw_rows, key=lambda r: int(r["id"]), reverse=True)
 
-    c_base, map_base = _alpha_wallet_card(base_rows, "🟣 W_VERITAS [TP 2.5x / 2h]", "TP_2_5X", "TP 2.5x", show_be=False)
-    c_ptp, map_ptp = _alpha_wallet_card(ptp_rows, "🟢 W_VERITAS_PTP [50%@2x + TP 4x/4h]", "TP1_TP4X", "TP 4x", show_be=False)
+    c_t18, map_t18 = _alpha_wallet_card(t18_rows, "🧪 T18", "TP2_TP2_5X", "TP2.5x", show_be=False)
+    c_t18_sw, map_t18_sw = _alpha_wallet_card(t18_sw_rows, "🎯 T18_SW", "TP2_TP2_5X", "TP2.5x", show_be=False)
 
     now_ts = time.time()
+    delta_lines = _build_since_last_block("snow", active_rows, snow_tags, has_exit_ts, now_ts)
+
     lines = [
-        "🟣 <b>WALLET VERITAS — A/B TEST</b>",
-        "<i>DEX · Liq ≥ $10k · MC $20k–$100k · Imp ≤ 3% · Top10 ≤ 25% · DevL ≤ 5% (10€)</i>",
+        "❄️ <b>SN0WIPER — A/B TEST v2</b>",
+        *delta_lines,
         "",
-        *c_base,
+        *c_t18,
         "",
-        *c_ptp,
+        *c_t18_sw,
+        "",
     ]
-    common = set(map_base) & set(map_ptp)
-    if common:
-        delta_c = sum(map_ptp[c] - map_base[c] for c in common)
-        lines.append("")
-        lines.append(f"⚖️ <b>Confronto A/B ({len(common)}t comuni): Δ PTP {delta_c:+.2f}€</b>")
+    c_sw_s = set(map_t18) & set(map_t18_sw)
+    if c_sw_s:
+        d_sw = sum(map_t18_sw[c] - map_t18[c] for c in c_sw_s)
+        lines.append(f"⚖️ <b>Δ vs T18:</b> T18_SW {d_sw:+.2f}€ ({len(c_sw_s)}t)")
 
-    open_rows = [r for r in ver_rows if r["status"] == "OPEN"]
-    lines.append("")
-    if open_rows:
-        lines.append(f"🟢 <b>Posizioni Aperte ({len(open_rows)})</b>")
-        for r in open_rows[:8]:
-            wk = r["wallet"]
-            tag = "PTP" if wk == "W_VERITAS_PTP" else "BASE"
-            sym = html.escape(r["symbol"] or r["mint"][:6])
-            lm = float(r["last_mult"] or 1.0)
-            pm = float(r["peak_mult"] or 1.0)
-            tm = float(r["trough_mult"] or 1.0) if has_tr else 1.0
-            sz = float(r["size_eur"] or 10.0)
-            tp1 = int(r["tp1_done"] or 0) if has_tp1 else 0
-            if wk == "W_VERITAS_PTP" and tp1:
-                real = float(r["realized_eur"] or 0.0)
-                pnl_now = real + (lm - 1.0) * (sz * 0.5)
-                tp1_s = " · TP1✅"
-            else:
-                pnl_now = (lm - 1.0) * sz
-                tp1_s = ""
-            age_m = max(0.0, (now_ts - float(r["entry_ts"])) / 60.0)
-            age_s = f"{age_m:.0f}m" if age_m < 60 else f"{int(age_m // 60)}h{int(age_m % 60):02d}m"
-            lines.append(f"• [{tag}] <b>{sym}</b> · <b>{lm:.2f}x</b> ({pnl_now:+.1f}€){tp1_s} · pk {pm:.2f}x / min {tm:.2f}x · {age_s}")
+    lines.extend(_render_open_only(active_rows, snow_tags, has_tr, has_tp1, {"W_SNOW_T18", "W_SNOW_T18_SW"}, now_ts))
+
+    arch_parts = []
+    for wk, lbl in (("W_SNOW", "BASE"), ("W_SNOW_BE", "BE"), ("W_SNOW_PTP", "PTP"), ("W_SNOW_PRO", "PRO"), ("W_SNOW_PRO25", "PRO25")):
+        w_cl = [r for r in all_rows if (r["wallet"] if has_w else "") == wk and r["status"] == "CLOSED"]
+        if w_cl:
+            w_pnl = sum(float(r["pnl_eur"] or 0.0) for r in w_cl)
+            arch_parts.append(f"{lbl} {w_pnl:+.2f}€")
+    if arch_parts:
+        lines.append(f"📦 <i>Archiviati: {' · '.join(arch_parts)} · 🕒 {_alpha_now_hms()}</i>")
     else:
-        lines.append("🟢 <b>Posizioni Aperte:</b> nessuna")
-
-    closed_rows = [r for r in ver_rows if r["status"] == "CLOSED"]
-    if closed_rows:
-        lines.append("")
-        lines.append("📜 <b>Ultimi Chiusi (max 6)</b>")
-        for r in closed_rows[:6]:
-            wk = r["wallet"]
-            tag = "PTP" if wk == "W_VERITAS_PTP" else "BASE"
-            sym = html.escape(r["symbol"] or r["mint"][:6])
-            em = float(r["exit_mult"] or 0.0)
-            tm = float(r["trough_mult"] or 1.0) if has_tr else 1.0
-            pnl = float(r["pnl_eur"] or 0.0)
-            rsn = r["exit_reason"] or "?"
-            ic = "🚀" if pnl > 0 else ("🛡️" if "TP1_" in rsn else "🔴")
-            lines.append(f"{ic} [{tag}] <b>{sym}</b> [{rsn}] · {em:.2f}x (min {tm:.2f}x) · <b>{pnl:+.2f}€</b>")
-
-    lines.append("")
-    lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
+        lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
     return NL.join(lines)
 
+
+def build_alpha_veritas_message() -> str:
+    db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
+    if not os.path.exists(db_path):
+        return "🟣 <b>VERITAS — A/B TEST v2</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    conn.row_factory = sqlite3.Row
+    try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+        has_w = "wallet" in cols
+        has_tr = "trough_mult" in cols
+        has_tp1 = "tp1_done" in cols
+        has_exit_ts = "exit_ts" in cols
+        all_rows = conn.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
+    finally:
+        conn.close()
+
+    ver_tags = {"W_VERITAS": "BASE", "W_VERITAS_PTP": "PTP", "W_VERITAS_CLEAN": "CLEAN", "W_VERITAS_BE": "BE", "W_VERITAS_FAST": "FAST"}
+    base_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS"]
+    ptp_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS_PTP"]
+    clean_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS_CLEAN"]
+    be_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS_BE"]
+    fast_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS_FAST"]
+    active_rows = sorted(ptp_rows + clean_rows + be_rows + fast_rows, key=lambda r: int(r["id"]), reverse=True)
+
+    c_ptp, map_ptp = _alpha_wallet_card(ptp_rows, "🟢 PTP", "TP1_TP4X", "TP4x", show_be=False)
+    c_clean, map_clean = _alpha_wallet_card(clean_rows, "🧼 CLEAN", "TP1_TP4X", "TP4x", show_be=False)
+    c_be, map_be = _alpha_wallet_card(be_rows, "🛡️ BE", "TP1_TP4X", "TP4x", show_be=False)
+    c_fast, map_fast = _alpha_wallet_card(fast_rows, "⚡ FAST", "TP1_TP4X", "TP4x", show_be=False)
+
+    now_ts = time.time()
+    delta_lines = _build_since_last_block("veritas", active_rows, ver_tags, has_exit_ts, now_ts)
+
+    lines = [
+        "🟣 <b>VERITAS — A/B TEST v2</b>",
+        *delta_lines,
+        "",
+        *c_ptp,
+        "",
+        *c_clean,
+        "",
+        *c_be,
+        "",
+        *c_fast,
+        "",
+    ]
+    deltas = []
+    for _lbl, _mp in (("CLEAN", map_clean), ("BE", map_be), ("FAST", map_fast)):
+        _com = set(map_ptp) & set(_mp)
+        if _com:
+            _dc = sum(_mp[c] - map_ptp[c] for c in _com)
+            deltas.append(f"{_lbl} {_dc:+.2f}€")
+    if deltas:
+        lines.append("⚖️ <b>Δ vs PTP:</b> " + " · ".join(deltas))
+
+    lines.extend(_render_open_only(active_rows, ver_tags, has_tr, has_tp1, {"W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"}, now_ts))
+
+    base_cl = [r for r in base_rows if r["status"] == "CLOSED"]
+    if base_cl:
+        b_tot = sum(float(r["pnl_eur"] or 0.0) for r in base_cl)
+        lines.append(f"📦 <i>Archiviato: BASE {b_tot:+.2f}€ ({len(base_cl)}t) · 🕒 {_alpha_now_hms()}</i>")
+    else:
+        lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
+    return NL.join(lines)
 
 def build_alpha_trades_message() -> str:
     db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"

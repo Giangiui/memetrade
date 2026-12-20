@@ -63,7 +63,8 @@ _CLOSE_RETRY_STATE: dict[tuple[str, int], dict] = {}
 _DEX_STATUS_CACHE: dict[str, tuple[float, tuple[str, float, float]]] = {}
 _PEAK_PX: dict[tuple[str, int], float] = {}
 _STOP_EVENT = threading.Event()
-_W_ICONS = {"W1": "💎", "W2": "🛡️", "W3": "🔥", "W4": "🎯", "W5": "⚡", "W6": "🌙", "W7": "☄️", "W8": "🧬"}
+_W_ICONS = {w["key"]: w["icon"] for w in WALLETS}
+_W_MAP = {w["key"]: w for w in WALLETS}
 _SEP = "──────────"
 
 
@@ -72,9 +73,11 @@ def _send_unified_open(addr: str, sym: str, sig: dict, last: dict, opened: list[
         return
     tok_lbl = html.escape(str(sym or addr[:8]))
     w_parts = [f"{_W_ICONS.get(x['wk'], '')} {x['wk']} #{x['id']}: {x['sz']:.0f}€" for x in opened]
-    hold_m = int((HOLD_SECONDS_BREAKOUT if all(x["wk"] in ("W1", "W2") for x in opened) else HOLD_SECONDS_FRENZY) // 60)
+    is_brk = all(_W_MAP.get(x["wk"], {}).get("category") == "BREAKOUT" for x in opened)
+    cat_lbl = "BREAKOUT" if is_brk else "FRENZY"
+    hold_m = int((HOLD_SECONDS_BREAKOUT if is_brk else HOLD_SECONDS_FRENZY) // 60)
     lines = [
-        "🚀 <b>INGRESSO [🌊 3.0]</b>",
+        f"🚀 <b>INGRESSO [🌊 3.2 · {cat_lbl}]</b>",
         f"Token: <b>{tok_lbl}</b> (JUPITER)",
         f"<code>{addr}</code>",
         *w_parts,
@@ -99,7 +102,7 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
         reason = html.escape(str(items[0]["reason"]))
         sym = html.escape(str(items[0]["sym"] or addr[:8]))
         lines = [
-            f"{em_hdr} <b>USCITA {reason} [🌊 3.0]</b>",
+            f"{em_hdr} <b>USCITA {reason} [🌊 3.2]</b>",
             f"Token: <b>{sym}</b> (JUPITER)",
             f"<code>{addr}</code>",
         ]
@@ -159,7 +162,7 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
         for x, _sline in zip(items, _item_stats):
             ico = _W_ICONS.get(x["wk"], "")
             tag = ""
-            if x["wk"] in ("W6", "W7", "W8"):
+            if _W_MAP.get(x["wk"], {}).get("moonbag"):
                 r_sc = conns[x["wk"]].execute(
                     "SELECT t1_done FROM positions WHERE id=?", (x["id"],)
                 ).fetchone()
@@ -464,10 +467,10 @@ def _try_moonbag_75(
         )
         chg = ((jup_px / entry_px) - 1.0) * 100.0
         wk_ico = _W_ICONS.get(wcfg["key"], "🌙")
-        mb_mode = "TRAIL -35%@+200% (6h)" if wcfg["key"] in ("W7", "W8") else "libero fino a 6h"
+        mb_mode = "TRAIL -35%@+200% (6h)" if wcfg.get("mb_trail") else "libero fino a 6h"
         log(f"{wcfg['key']} MOONBAG_75 ({trigger_reason}) #{pos_id} {sym} +{got_eur:.2f}e ({chg:+.1f}%) | 25% {mb_mode}")
         pt.send_telegram(NL.join([
-            f"{wk_ico} <b>MOONBAG 75% ({html.escape(trigger_reason)}) [🌊 3.0]</b>",
+            f"{wk_ico} <b>MOONBAG 75% ({html.escape(trigger_reason)}) [🌊 3.2]</b>",
             f"Token: <b>{html.escape(str(sym or token[:8]))}</b> (JUPITER)",
             f"<code>{token}</code>",
             f"{wk_ico} <b>{wcfg['key']}</b> #{pos_id}: incassato 75% = <b>{got_eur:.2f}€</b> ({chg:+.1f}%) | 25% {mb_mode}",
@@ -718,8 +721,11 @@ def _confirm_jup_sl_pct(token: str, rem_raw: int, entry_px: float) -> float | No
 
 
 def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> None:
-    """W1 & W2: SL -25% + BE +5% armato a +50%."""
+    """Breakout (B1/B2/B3): SL -25% + BE parametrizzato da wallets_config."""
     wk = w_cfg["key"]
+    be_arm = float(w_cfg.get("be_arm", BE_ARM_MULT_BREAKOUT))
+    be_floor = float(w_cfg.get("be_floor", BE_FLOOR_MULT_BREAKOUT))
+    be_tag = str(w_cfg.get("be_tag", "BE_50"))
     rows = conn.execute(
         "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
         "FROM positions WHERE status='OPEN'"
@@ -740,10 +746,10 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
         prev_peak = _PEAK_PX.get(pk_key, entry_px)
         chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
         if cur_px > prev_peak:
-            if cur_px >= entry_px * BE_ARM_MULT_BREAKOUT and prev_peak < entry_px * BE_ARM_MULT_BREAKOUT:
+            if cur_px >= entry_px * be_arm and prev_peak < entry_px * be_arm:
                 jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
                 jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
-                if jup_px is None or jup_px < entry_px * BE_ARM_MULT_BREAKOUT:
+                if jup_px is None or jup_px < entry_px * be_arm:
                     peak_px = prev_peak
                 else:
                     peak_px = max(prev_peak, jup_px)
@@ -753,14 +759,14 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
             peak_px = prev_peak
         _PEAK_PX[pk_key] = peak_px
 
-        if peak_px >= entry_px * BE_ARM_MULT_BREAKOUT and cur_px <= entry_px * BE_FLOOR_MULT_BREAKOUT:
+        if peak_px >= entry_px * be_arm and cur_px <= entry_px * be_floor:
             jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px)
             jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
-            if jup_px is None or jup_px > entry_px * BE_FLOOR_MULT_BREAKOUT:
+            if jup_px is None or jup_px > entry_px * be_floor:
                 continue
-            log(f"{wk} BE_50 #{pos_id} {sym} chg={chg_pct:.1f}% jup={jup_chg:.1f}%")
+            log(f"{wk} {be_tag} #{pos_id} {sym} chg={chg_pct:.1f}% jup={jup_chg:.1f}%")
             _PEAK_PX.pop(pk_key, None)
-            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "BE_50")
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, be_tag)
             continue
 
         if chg_pct <= SL_PCT_BREAKOUT:
@@ -1042,7 +1048,16 @@ def _execute_open_group(
         return
 
     imp_10 = _parse_impact(q_buy)
-    entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / 1e6)
+    _tok_dec = 6
+    try:
+        import urllib.request as _ur, json as _js
+        _rpc = getattr(pt, 'RPC_URL', 'https://api.mainnet-beta.solana.com')
+        _req = _ur.Request(_rpc, data=_js.dumps({'jsonrpc': '2.0', 'id': 1, 'method': 'getTokenSupply', 'params': [addr]}).encode(), headers={'Content-Type': 'application/json'})
+        with _ur.urlopen(_req, timeout=5) as _resp:
+            _tok_dec = int(_js.loads(_resp.read().decode())['result']['value']['decimals'])
+    except Exception:
+        pass
+    entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / (10 ** _tok_dec))
     opened_entries = []
     for w in eligible:
         wk = w["key"]
@@ -1087,7 +1102,7 @@ def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> No
         day_start = datetime.strptime(day_label, "%Y-%m-%d").replace(tzinfo=ROME_TZ).timestamp()
     except Exception:
         day_start = datetime.now(ROME_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    lines = [f"📊 <b>RIEPILOGO 🌊 3.0 ({html.escape(day_label)})</b>"]
+    lines = [f"📊 <b>RIEPILOGO 🌊 3.2 ({html.escape(day_label)})</b>"]
     tot_n, tot_pnl, tot_wins_w, tot_rugs = 0, 0.0, 0.0, 0
     for w in WALLETS:
         c = conns.get(w["key"])
@@ -1144,15 +1159,15 @@ def main() -> None:
         except Exception:
             last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
 
-        log("Avvio 🌊 3.0 Engine (W1-W2 Breakout Cap 30m | W3-W6 Frenzy 15m + Moonbag 6h | Latency 3s)")
+        log("Avvio 🌊 3.2 Engine (Breakout B1-B3 age<=8.5m | Frenzy F1-F4 | Archivio F5-F6 | Latency 3s)")
         def _eq_now(wk: str) -> float:
             c = conns[wk]
             op_sz = float(c.execute("SELECT COALESCE(SUM(size_eur), 0.0) FROM positions WHERE status='OPEN'").fetchone()[0])
             return get_cash(c) + op_sz
 
         pt.send_telegram(NL.join([
-            "🚀 <b>Paper Trader [🌊 3.0] avviato</b>",
-            *[f"{w['icon']} <b>{w['label']}</b> · {_eq_now(w['key']):.2f}€" for w in WALLETS],
+            "🚀 <b>Paper Trader [🌊 3.2] avviato</b>",
+            *[f"{w['icon']} <b>{w['label']}</b> · {_eq_now(w['key']):.2f}€" for w in WALLETS if w.get("active", True)],
         ]))
 
         while not _STOP_EVENT.is_set():
@@ -1187,13 +1202,13 @@ def main() -> None:
                         if rstate and now_ts < rstate["next_retry_ts"]:
                             continue
                         row = full_row[:7]
-                        if wk in ("W6", "W7", "W8") and not t1_done:
+                        if w.get("moonbag") and not t1_done:
                             if _try_moonbag_75(w, c, lat_conn, row, now_ts, "TIME_15M"):
                                 continue
                             def_reason = "TIME_15M"
-                        elif wk in ("W6", "W7", "W8") and t1_done:
+                        elif w.get("moonbag") and t1_done:
                             def_reason = "TIME_6H"
-                        elif wk in ("W1", "W2"):
+                        elif w.get("category") == "BREAKOUT":
                             def_reason = "TIME_30M"
                         else:
                             def_reason = "TIME_15M"
@@ -1209,21 +1224,14 @@ def main() -> None:
                     watch_toks = list({t for toks in open_by_w.values() for t in toks})
                     if watch_toks:
                         px_map = fetch_dex_prices(watch_toks)
-                        for wk in ("W1", "W2"):
-                            if open_by_w.get(wk):
-                                maybe_sl_breakout(w_by_key[wk], conns[wk], lat_conn, px_map, now_ts)
-                        if open_by_w.get("W3"):
-                            maybe_sl_frenzy(w_by_key["W3"], conns["W3"], lat_conn, px_map, now_ts, use_trail=True, moonbag=False)
-                        if open_by_w.get("W4"):
-                            maybe_sl_frenzy(w_by_key["W4"], conns["W4"], lat_conn, px_map, now_ts, use_trail=False, moonbag=False)
-                        if open_by_w.get("W5"):
-                            maybe_sl_frenzy(w_by_key["W5"], conns["W5"], lat_conn, px_map, now_ts, use_trail=True, moonbag=False)
-                        if open_by_w.get("W6"):
-                            maybe_sl_frenzy(w_by_key["W6"], conns["W6"], lat_conn, px_map, now_ts, use_trail=True, moonbag=True, mb_trail=False)
-                        if open_by_w.get("W7"):
-                            maybe_sl_frenzy(w_by_key["W7"], conns["W7"], lat_conn, px_map, now_ts, use_trail=True, moonbag=True, mb_trail=True)
-                        if open_by_w.get("W8"):
-                            maybe_sl_frenzy(w_by_key["W8"], conns["W8"], lat_conn, px_map, now_ts, use_trail=True, moonbag=True, mb_trail=True)
+                        for w in WALLETS:
+                            wk = w["key"]
+                            if not open_by_w.get(wk):
+                                continue
+                            if w.get("category") == "BREAKOUT":
+                                maybe_sl_breakout(w, conns[wk], lat_conn, px_map, now_ts)
+                            else:
+                                maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)))
 
                 # 3. Scansione segnali ogni 2s
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:
@@ -1239,61 +1247,61 @@ def main() -> None:
                         tmeta = meta.get(addr, {})
                         sym = tmeta.get("symbol", addr[:6])
 
-                        # A) Motore Breakout: W1 (Core) + W2 (Clean)
+                        # A) Motore BREAKOUT (B1 Core / B2 Clean / B3 Clean BE35) — age <= 8.5m
                         ok_b, sig_b = pt.check_n1_signal(series, start_ts, now_ts)
                         if ok_b and 25000.0 <= sig_b["liq"] <= 60000.0 and sig_b["avg_trade"] <= 300.0:
                             age_b = last.get("age")
                             mint_ok = tmeta.get("mint_revoked") in (1, True, "1", "true", "True")
                             freeze_ok = tmeta.get("freeze_revoked") in (1, True, "1", "true", "True")
-                            if age_b is not None and age_b <= 15.0 and mint_ok and freeze_ok:
+                            if age_b is not None and age_b <= 8.5 and mint_ok and freeze_ok:
+                                vl_b = (last["vol5"] / sig_b["liq"]) if sig_b["liq"] > 0 else 0.0
                                 elig_b = []
-                                for wk in ("W1", "W2"):
-                                    if wk == "W2":
-                                        vl_b = (last["vol5"] / sig_b["liq"]) if sig_b["liq"] > 0 else 0.0
-                                        if vl_b < 1.0 or sig_b["buy_ratio"] > 0.85:
-                                            continue
-                                    c = conns[wk]
+                                for w in WALLETS:
+                                    if w.get("category") != "BREAKOUT" or not w.get("active", True):
+                                        continue
+                                    if w.get("clean") and (vl_b < 1.0 or sig_b["buy_ratio"] > 0.85):
+                                        continue
+                                    c = conns[w["key"]]
                                     if not c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c) >= 10.0:
-                                        elig_b.append(w_by_key[wk])
+                                        elig_b.append(w)
                                 if elig_b:
                                     _execute_open_group(elig_b, conns, lat_conn, addr, sym, sig_b, last, now_ts, HOLD_SECONDS_BREAKOUT, grads_1h, avg_vol5_1h)
 
-                        # B) Motore Frenzy DP<=3m: W3 (Trail25) + W6 (Moonbag)
+                        # B) Motore FRENZY DP<=3m (F1 Trail25 / F3 Moonbag TR35 / F4 Clean TR35)
                         ok_f3, sig_f3 = check_frenzy_signal(
                             series, tmeta, start_ts, now_ts,
                             req_dp=True, dp_max_sec=180.0, br_min=0.55, br_max=0.75, vl_min=0.0, mc_max=100000.0,
                         )
                         if ok_f3:
                             elig_f3 = []
-                            for wk in ("W3", "W6", "W7", "W8"):
-                                if wk not in conns:
+                            for w in WALLETS:
+                                if w.get("category") != "FRENZY" or not w.get("active", True):
                                     continue
-                                if wk == "W8" and sig_f3["avg_trade"] < 30.0:
+                                fm = w.get("frenzy_mode")
+                                if fm not in ("dp3", "dp3_clean"):
                                     continue
-                                if not conns[wk].execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(conns[wk]) >= 10.0:
-                                    elig_f3.append(w_by_key[wk])
+                                if fm == "dp3_clean" and sig_f3["avg_trade"] < 30.0:
+                                    continue
+                                c = conns[w["key"]]
+                                if not c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c) >= 10.0:
+                                    elig_f3.append(w)
                             if elig_f3:
                                 _execute_open_group(elig_f3, conns, lat_conn, addr, sym, sig_f3, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
 
-                        # C) Motore Frenzy Sniper (W4): DP<=5m + BR>=60% + V/L>=2x + MC<=120k + H15
+                        # C) Motore FRENZY Sniper (F2): DP<=5m + BR>=60% + V/L>=2x + MC<=120k + H15
                         ok_f4, sig_f4 = check_frenzy_signal(
                             series, tmeta, start_ts, now_ts,
                             req_dp=True, dp_max_sec=300.0, br_min=0.60, br_max=1.01, vl_min=2.0, mc_max=120000.0,
                         )
                         if ok_f4:
-                            c4 = conns["W4"]
-                            if not c4.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c4) >= 10.0:
-                                _execute_open_group([w_by_key["W4"]], conns, lat_conn, addr, sym, sig_f4, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
-
-                        # D) Motore Frenzy Raw (W5): NO_DP + BR>=60% + V/L>=3x + MC<=120k + TR25
-                        ok_f5, sig_f5 = check_frenzy_signal(
-                            series, tmeta, start_ts, now_ts,
-                            req_dp=False, dp_max_sec=0.0, br_min=0.60, br_max=1.01, vl_min=3.0, mc_max=120000.0,
-                        )
-                        if False and ok_f5:  # W5_PAUSED
-                            c5 = conns["W5"]
-                            if not c5.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c5) >= 10.0:
-                                _execute_open_group([w_by_key["W5"]], conns, lat_conn, addr, sym, sig_f5, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
+                            elig_sn = []
+                            for w in WALLETS:
+                                if w.get("category") == "FRENZY" and w.get("active", True) and w.get("frenzy_mode") == "sniper":
+                                    c = conns[w["key"]]
+                                    if not c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c) >= 10.0:
+                                        elig_sn.append(w)
+                            if elig_sn:
+                                _execute_open_group(elig_sn, conns, lat_conn, addr, sym, sig_f4, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
 
                 _flush_unified_closes(conns, now_ts)
 
