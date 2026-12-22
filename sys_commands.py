@@ -20,6 +20,7 @@ SERVICES = [
     ("ticks", "paper-tick-logger.service"),
     ("market", "market-context.service"),
     ("alpha", "alpha-listener.service"),
+    ("apaper", "alpha-paper.service"),
 ]
 SERVICE_MAP = dict(SERVICES)
 
