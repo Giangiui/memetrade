@@ -1,1 +1,28 @@
 __pycache__/
+*.py[cod]
+*$py.class
+
+# Virtual environments & caches
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+
+# Secrets, sessions, and environment configs
+*.env
+*.session*
+
+# SQLite databases, WAL journals, locks, and logs
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.lock
+*.log
+
+# Runtime state & archives
+tg_last_seen.json
+milestone_state.json
+backups/
+archive_*/
