@@ -240,6 +240,8 @@ def init_wallet_db(path: str) -> sqlite3.Connection:
     for col, col_type in (("jup_rt_spread_pct", "REAL"), ("tok_dec", "INTEGER"), ("peak_px", "REAL")):
         if col not in pcols:
             conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {col_type}")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_token ON positions(token)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_status_exit ON positions(status, exit_ts)")
     if conn.execute("SELECT 1 FROM state WHERE key='cash_eur'").fetchone() is None:
         conn.execute("INSERT INTO state(key, value) VALUES('cash_eur', ?)", (f"{START_CAPITAL:.6f}",))
     conn.commit()
@@ -266,8 +268,8 @@ def _record_near_miss(
     if (now_ts - _NM_DEDUP.get(dkey, 0.0)) < 1800.0:
         return
     if len(_NM_DEDUP) > 1000:
-        _NM_DEDUP.clear()
-    _NM_DEDUP[dkey] = now_ts
+        for k in [k for k, ts in _NM_DEDUP.items() if now_ts - ts >= 1800.0]:
+            _NM_DEDUP.pop(k, None)
     try:
         tconn = sqlite3.connect(TICKS_DB, timeout=2.0)
         tconn.execute("PRAGMA journal_mode=WAL")
@@ -292,6 +294,7 @@ def _record_near_miss(
         )
         tconn.commit()
         tconn.close()
+        _NM_DEDUP[dkey] = now_ts
     except Exception:
         pass
 
@@ -333,7 +336,9 @@ def schedule_latency_check(
     amount_raw: int,
     q0_out_raw: int,
     q0_impact: float,
+    also: list[tuple[str, int]] | tuple = (),
 ) -> None:
+    """Re-quote after ~3s and log the slippage; `also` lists sibling (wallet, pos_id) rows sharing the quote."""
     def _worker() -> None:
         try:
             time.sleep(2.0)
@@ -341,11 +346,15 @@ def schedule_latency_check(
             q3_out = int(q3.get("outAmount", 0)) if q3 else 0
             q3_imp = _parse_impact(q3) if q3 else None
             slip = ((q0_out_raw - q3_out) / q0_out_raw) * 100.0 if (q0_out_raw > 0 and q3_out > 0) else None
+            ts = time.time()
             with LAT_LOCK:
-                lat_conn.execute(
+                lat_conn.executemany(
                     "INSERT INTO latency_logs(ts,wallet,pos_id,token,side,size_eur,q0_out_raw,q0_impact_pct,q3_out_raw,q3_impact_pct,slippage_3s_pct) "
                     "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-                    (time.time(), wallet_key, pos_id, token, side, size_eur, q0_out_raw, q0_impact, q3_out, q3_imp, slip),
+                    [
+                        (ts, wk_, pid_, token, side, size_eur, q0_out_raw, q0_impact, q3_out, q3_imp, slip)
+                        for wk_, pid_ in ((wallet_key, pos_id), *also)
+                    ],
                 )
                 lat_conn.commit()
         except Exception as e:
@@ -769,8 +778,11 @@ def fetch_dex_prices(tokens: list[str]) -> dict[str, float]:
             best: dict[str, tuple[float, float]] = {}
             for p in data.get("pairs") or []:
                 addr = (p.get("baseToken") or {}).get("address")
-                px = float(p.get("priceUsd") or 0.0)
-                liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+                try:
+                    px = float(p.get("priceUsd") or 0.0)
+                    liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+                except (TypeError, ValueError):
+                    continue
                 if addr and px > 0 and (addr not in best or liq > best[addr][0]):
                     best[addr] = (liq, px)
             for addr, (_, px) in best.items():
@@ -872,6 +884,43 @@ def _confirm_jup_sl_pct(token: str, rem_raw: int, entry_px: float, dec: int) -> 
     return ((jup_px / entry_px) - 1.0) * 100.0
 
 
+CONFIRM_FAIL_BACKOFF_BASE_SEC = 5.0
+CONFIRM_FAIL_BACKOFF_MAX_SEC = 60.0
+PEAK_RECONFIRM_GAP_SEC = 10.0
+# Pacing of Jupiter confirmations per (wallet, pos_id, "peak" | "exit")
+_CONFIRM_GATE: dict[tuple[str, int, str], dict] = {}
+
+
+def _gated_confirm(
+    wk: str, pos_id: int, kind: str, now_ts: float, token: str, rem_raw: int, entry_px: float, dec: int
+) -> float | None:
+    """_confirm_jup_sl_pct paced per position: after a failed quote (no route, rug, 429) wait 5s
+    doubling up to 60s; peak (arm/trail) confirmations at most every PEAK_RECONFIRM_GAP_SEC.
+    Exit confirmations that get a quote are never delayed. A skipped call returns None."""
+    key = (wk, pos_id, kind)
+    st = _CONFIRM_GATE.get(key)
+    if st and now_ts < st["next_ts"]:
+        return None
+    chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+    if chg is None:
+        fails = (st["fails"] if st else 0) + 1
+        delay = min(CONFIRM_FAIL_BACKOFF_MAX_SEC, CONFIRM_FAIL_BACKOFF_BASE_SEC * 2 ** (fails - 1))
+    else:
+        fails = 0
+        delay = PEAK_RECONFIRM_GAP_SEC if kind == "peak" else 0.0
+    _CONFIRM_GATE[key] = {"fails": fails, "next_ts": now_ts + delay}
+    return chg
+
+
+def _drop_closed_state(wk: str, open_ids: set) -> None:
+    for k in list(_PEAK_PX.keys()):
+        if k[0] == wk and k[1] not in open_ids:
+            _PEAK_PX.pop(k, None)
+    for k in list(_CONFIRM_GATE.keys()):
+        if k[0] == wk and k[1] not in open_ids:
+            _CONFIRM_GATE.pop(k, None)
+
+
 def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> None:
     """Breakout/Confirm/Boost (B1-B6, C1, K1-K2): SL -25% + BE parametrizzato da wallets_config."""
     wk = w_cfg["key"]
@@ -882,10 +931,7 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
         "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
         "FROM positions WHERE status='OPEN'"
     ).fetchall()
-    open_ids = {r[0] for r in rows}
-    for k in list(_PEAK_PX.keys()):
-        if k[0] == wk and k[1] not in open_ids:
-            _PEAK_PX.pop(k, None)
+    _drop_closed_state(wk, {r[0] for r in rows})
 
     for row in rows:
         pos_id, token, sym, sz, entry_px, rem_raw, realized_eur = row
@@ -900,7 +946,7 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
         chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
         if cur_px > prev_peak:
             if cur_px >= entry_px * be_arm and prev_peak < entry_px * be_arm:
-                jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+                jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec)
                 jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                 if jup_px is None or jup_px < entry_px * be_arm:
                     peak_px = prev_peak
@@ -915,7 +961,7 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
             _persist_peak(conn, pos_id, peak_px)
 
         if peak_px >= entry_px * be_arm and cur_px <= entry_px * be_floor:
-            jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
             jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
             if jup_px is None or jup_px > entry_px * be_floor:
                 continue
@@ -925,7 +971,7 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
             continue
 
         if chg_pct <= SL_PCT_BREAKOUT:
-            jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
             if jup_chg is None or jup_chg > SL_PCT_BREAKOUT:
                 continue
             log(f"{wk} SL_25 #{pos_id} {sym} dex={chg_pct:.1f}% jup={jup_chg:.1f}%")
@@ -949,10 +995,7 @@ def maybe_sl_frenzy(
         "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur, COALESCE(t1_done, 0) "
         "FROM positions WHERE status='OPEN'"
     ).fetchall()
-    open_ids = {r[0] for r in rows}
-    for k in list(_PEAK_PX.keys()):
-        if k[0] == wk and k[1] not in open_ids:
-            _PEAK_PX.pop(k, None)
+    _drop_closed_state(wk, {r[0] for r in rows})
 
     for full_row in rows:
         pos_id, token, sym, sz, entry_px, rem_raw, realized_eur, t1_done = full_row
@@ -970,7 +1013,7 @@ def maybe_sl_frenzy(
             prev_peak = _PEAK_PX.get(pk_key, entry_px)
             if cur_px > prev_peak:
                 if cur_px >= entry_px * MOONBAG_TRAIL_ARM_MULT:
-                    jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+                    jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec)
                     jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                     if jup_px is None or jup_px < entry_px * MOONBAG_TRAIL_ARM_MULT:
                         peak_px = prev_peak
@@ -986,7 +1029,7 @@ def maybe_sl_frenzy(
             if peak_px >= entry_px * MOONBAG_TRAIL_ARM_MULT:
                 dd_peak = ((cur_px / peak_px) - 1.0) * 100.0
                 if dd_peak <= MOONBAG_TRAIL_DD_PCT:
-                    jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+                    jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
                     jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                     jup_dd = ((jup_px / peak_px) - 1.0) * 100.0 if jup_px is not None else None
                     if jup_dd is not None and jup_dd <= MOONBAG_TRAIL_DD_PCT:
@@ -1007,7 +1050,7 @@ def maybe_sl_frenzy(
         if use_trail:
             if cur_px > prev_peak:
                 if cur_px >= entry_px * TRAIL_ARM_MULT_FRENZY:
-                    jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+                    jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec)
                     jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                     if jup_px is None or jup_px < entry_px * TRAIL_ARM_MULT_FRENZY:
                         peak_px = prev_peak
@@ -1022,7 +1065,7 @@ def maybe_sl_frenzy(
                 _persist_peak(conn, pos_id, peak_px)
 
         if chg_pct <= SL_PCT_FRENZY:
-            jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
             if jup_chg is None or jup_chg > SL_PCT_FRENZY:
                 continue
             log(f"{wk} SL_20 #{pos_id} {sym} dex={chg_pct:.1f}% jup={jup_chg:.1f}%")
@@ -1033,7 +1076,7 @@ def maybe_sl_frenzy(
         if use_trail and peak_px >= entry_px * TRAIL_ARM_MULT_FRENZY:
             dd_peak = ((cur_px / peak_px) - 1.0) * 100.0
             if dd_peak <= TRAIL_DD_PCT_FRENZY:
-                jup_chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+                jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
                 jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                 jup_dd = ((jup_px / peak_px) - 1.0) * 100.0 if jup_px is not None else None
                 if jup_dd is None or jup_dd > TRAIL_DD_PCT_FRENZY:
@@ -1243,6 +1286,7 @@ def _execute_open_group(
         10.0: (base_usdc_raw, tok_raw_10, entry_px_jup, imp_10)
     }
     opened_entries = []
+    lat_targets: dict[float, list[tuple[str, int]]] = {}
     for w in eligible:
         wk = w["key"]
         sz = float((size_map or {}).get(wk, 10.0))
@@ -1265,12 +1309,15 @@ def _execute_open_group(
         )
         if pos_id is None:
             continue
-        schedule_latency_check(
-            lat_conn, wk, pos_id, addr, "BUY", sz,
-            pt.USDC_MINT, addr, usdc_raw_w, tok_raw_w, imp_w,
-        )
+        lat_targets.setdefault(sz, []).append((wk, pos_id))
         log(f"{wk} OPEN #{pos_id} {sym} sz={sz:.0f}e px={px_w:.8f} imp={imp_w:.2f}% rt={rt_spread_pct if rt_spread_pct is not None else -1:.2f}% age={last.get('age')}")
         opened_entries.append({"wk": wk, "id": pos_id, "sz": sz})
+    for sz, targets in lat_targets.items():
+        usdc_raw_w, tok_raw_w, _, imp_w = quote_by_sz[sz]
+        schedule_latency_check(
+            lat_conn, targets[0][0], targets[0][1], addr, "BUY", sz,
+            pt.USDC_MINT, addr, usdc_raw_w, tok_raw_w, imp_w, also=targets[1:],
+        )
     _send_unified_open(addr, sym, sig, last, opened_entries)
 
 
@@ -1529,6 +1576,7 @@ def main() -> None:
 
                 # 3. Scansione segnali ogni 2s
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:
+                    now_ts = time.time()  # steps 1-2 may have spent seconds on quotes
                     last_sig_ts = now_ts
                     by_token, meta, grads_1h, avg_vol5_1h = fetch_market_data(now_ts)
                     for w in WALLETS:
@@ -1683,6 +1731,9 @@ def main() -> None:
                         if not c_ser:
                             continue
                         c_last = c_ser[-1]
+                        c_ts = float(c_last.get("ts") or 0.0)
+                        if c_ts <= c_info["t0"] or (now_ts - c_ts) > 120.0:
+                            continue  # no snapshot after the queue time yet, or a stale one
                         c_px = float(c_last.get("px") or 0.0)
                         c_liq = float(c_last.get("liq") or 0.0)
                         c_tx = float(c_last.get("txns5") or 0.0)

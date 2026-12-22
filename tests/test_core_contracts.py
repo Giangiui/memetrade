@@ -185,7 +185,7 @@ class TestWave2TransactionsAndResilience(unittest.TestCase):
         self.wcfg = {"key": "TEST_W", "category": "FRENZY", "moonbag": True}
 
     def tearDown(self) -> None:
-        for state in (self.w2._CLOSE_RETRY_STATE, self.w2._PEAK_PX):
+        for state in (self.w2._CLOSE_RETRY_STATE, self.w2._PEAK_PX, self.w2._CONFIRM_GATE):
             for k in list(state.keys()):
                 if k[0] == "TEST_W":
                     state.pop(k, None)
@@ -321,6 +321,71 @@ class TestWave2TransactionsAndResilience(unittest.TestCase):
             self.w2.maybe_sl_breakout(w_cfg, self.conn, lat_conn, {tok: entry_px * 1.04}, now_ts + 60)
         close_mock.assert_called_once()
         self.assertEqual(close_mock.call_args[0][5], "BE_50")
+
+    def test_failed_sl_confirmations_back_off(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintDec9Rug1111111111111111111111111111111", now_ts, now_ts + 1800)
+        tok, entry_px = row[1], row[4]
+        w_cfg = {"key": "TEST_W", "category": "BREAKOUT"}
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        # Rugged: DexScreener shows -60%, Jupiter has no route; the loop runs every 2s for 20s
+        with mock.patch.object(self.w2, "_confirm_jup_sl_pct", return_value=None) as conf:
+            for i in range(11):
+                self.w2.maybe_sl_breakout(w_cfg, self.conn, lat_conn, {tok: entry_px * 0.4}, now_ts + 2 * i)
+        # t=0 (then wait 5s), t=6 (wait 10s), t=16 (wait 20s): 3 quotes instead of 11
+        self.assertEqual(conf.call_count, 3)
+
+    def test_trail_peak_reconfirmation_is_paced(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintDec9Win1111111111111111111111111111111", now_ts, now_ts + 900)
+        tok, entry_px = row[1], row[4]
+        w_cfg = {"key": "TEST_W", "category": "FRENZY"}
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        # Price keeps rising above +35%; Jupiter (sell impact) always confirms a bit lower than DexScreener
+        with mock.patch.object(self.w2, "_confirm_jup_sl_pct", side_effect=lambda *a: 40.0) as conf:
+            for i in range(10):
+                self.w2.maybe_sl_frenzy(w_cfg, self.conn, lat_conn, {tok: entry_px * (1.5 + 0.01 * i)}, now_ts + 2 * i)
+        self.assertEqual(conf.call_count, 2)  # t=0 and t=10 (PEAK_RECONFIRM_GAP_SEC), not every 2s
+        self.assertAlmostEqual(self.w2._PEAK_PX[("TEST_W", row[0])], entry_px * 1.4)
+
+    def test_open_group_shares_latency_quote_between_siblings(self) -> None:
+        now_ts = time.time()
+        tok = "MintSiblings11111111111111111111111111111"
+        conn2 = self.w2.init_wallet_db(os.path.join(self._tmpdir.name, "wallet2.db"))
+        self.addCleanup(conn2.close)
+        eligible = [{"key": "TEST_W", "category": "FRENZY"}, {"key": "TEST_W2", "category": "FRENZY"}]
+        sig = {"liq": 20000.0, "avg_trade": 80.0, "buy_ratio": 0.65}
+        last = {"px": 1.08, "vol5": 20000.0, "age": 12.0}
+        with mock.patch.object(self.w2.pt, "jupiter_quote", side_effect=[{"outAmount": "10000000000"}, {"outAmount": "10500000"}]), \
+             mock.patch.object(self.w2, "_fetch_token_decimals", return_value=9), \
+             mock.patch.object(self.w2, "_send_unified_open"), \
+             mock.patch.object(self.w2, "schedule_latency_check") as lat:
+            self.w2._execute_open_group(eligible, {"TEST_W": self.conn, "TEST_W2": conn2}, mock.MagicMock(), tok, "S", sig, last, now_ts, 900, 10, 0.0)
+        lat.assert_called_once()
+        self.assertEqual(lat.call_args.args[1:3], ("TEST_W", 1))
+        self.assertEqual(lat.call_args.kwargs["also"], [("TEST_W2", 1)])
+
+    def test_near_miss_dedup_only_after_stored_row(self) -> None:
+        key = ("BREAKOUT", "TEST_NM", "MintNm")
+        self.w2._NM_DEDUP.pop(key, None)
+        with mock.patch.object(self.w2, "TICKS_DB", os.path.join(self._tmpdir.name, "missing_dir", "t.db")):
+            self.w2._record_near_miss("BREAKOUT", "TEST_NM", "MintNm", "S", time.time())
+        self.assertNotIn(key, self.w2._NM_DEDUP)
+        with mock.patch.object(self.w2, "TICKS_DB", os.path.join(self._tmpdir.name, "ticks.db")):
+            self.w2._record_near_miss("BREAKOUT", "TEST_NM", "MintNm", "S", time.time())
+        self.assertIn(key, self.w2._NM_DEDUP)
+        self.w2._NM_DEDUP.pop(key, None)
+
+    def test_dex_prices_skip_malformed_pair(self) -> None:
+        import io
+        import json
+
+        body = json.dumps({"pairs": [
+            {"baseToken": {"address": "Bad"}, "priceUsd": "n/a", "liquidity": {"usd": 1}},
+            {"baseToken": {"address": "Good"}, "priceUsd": "0.5", "liquidity": {"usd": 1000}},
+        ]}).encode()
+        with mock.patch.object(self.w2.urllib.request, "urlopen", return_value=io.BytesIO(body)):
+            self.assertEqual(self.w2.fetch_dex_prices(["Bad", "Good"]), {"Good": 0.5})
 
     def test_open_group_stores_decimals_and_skips_when_unknown(self) -> None:
         now_ts = time.time()
