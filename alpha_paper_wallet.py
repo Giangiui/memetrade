@@ -110,7 +110,8 @@ def get_grads_1h(ts_sec: float):
         ).fetchone()[0]
         mc.close()
         return int(cnt)
-    except Exception:
+    except Exception as exc:
+        log(f"ERR get_grads_1h: {exc}")
         return None
 
 
@@ -150,8 +151,8 @@ def _record_alpha_near_miss(engine: str, reason: str, r, grads_1h=None, rt_sprea
         )
         tconn.commit()
         tconn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"ERR near_miss {engine}/{reason}: {exc}")
 
 
 def _dex_pairs(mint: str) -> list[dict] | None:

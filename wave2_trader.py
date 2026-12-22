@@ -206,6 +206,17 @@ def log(msg: str) -> None:
     print(f"[WAVE3 {ts}] {msg}", flush=True)
 
 
+_LOG_THROTTLE: dict[str, float] = {}
+
+
+def log_throttled(key: str, msg: str, every_sec: float = 60.0) -> None:
+    """log() at most once per every_sec for the same key (for errors repeating every cycle)."""
+    now = time.time()
+    if now - _LOG_THROTTLE.get(key, 0.0) >= every_sec:
+        _LOG_THROTTLE[key] = now
+        log(msg)
+
+
 def init_wallet_db(path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(path, timeout=15)
     conn.execute("PRAGMA journal_mode=WAL")
@@ -296,8 +307,8 @@ def _record_near_miss(
         )
         tconn.commit()
         tconn.close()
-    except Exception:
-        pass
+    except Exception as exc:
+        log_throttled("near_miss_db", f"near_miss non salvato ({engine} {block_reason} {token}): {exc}")
 
 
 def init_latency_db(path: str) -> sqlite3.Connection:
@@ -797,7 +808,8 @@ def fetch_dex_prices(tokens: list[str]) -> dict[str, float]:
                     best[addr] = (liq, px)
             for addr, (_, px) in best.items():
                 out[addr] = px
-        except Exception:
+        except Exception as exc:
+            log_throttled("dex_prices", f"DexScreener prezzi live KO ({len(tokens[i:i + 25])} token, SL/BE/trail saltati): {exc}")
             continue
     return out
 

@@ -1,13 +1,17 @@
 import argparse
 import json
+import os
 import sqlite3
 import time
 import urllib.request
 from collections import defaultdict
 from datetime import datetime, timezone
 
-from observe_smart_and_devs import get_helius_key
+from observe_smart_and_devs import get_helius_keys
 
+BASE_DIR = "/home/azureuser/memecoin_bot"
+MEMECOINS_DB = os.path.join(BASE_DIR, "memecoins.db")
+ALPHA_CALLS_DB = os.path.join(BASE_DIR, "alpha_calls.db")
 HELIUS_BASE = "https://api.helius.xyz/v0/addresses"
 
 
@@ -28,7 +32,7 @@ def get_top_runners(limit: int = 25) -> list[tuple[str, str, float]]:
     runners: dict[str, tuple[str, float]] = {}
 
     # 1. Top runner da memecoins.db
-    c = sqlite3.connect("file:memecoins.db?mode=ro", uri=True)
+    c = sqlite3.connect(f"file:{MEMECOINS_DB}?mode=ro", uri=True)
     rows = c.execute("""
         WITH agg AS (
             SELECT token_address,
@@ -56,7 +60,7 @@ def get_top_runners(limit: int = 25) -> list[tuple[str, str, float]]:
 
     # 2. Integra con top runner da alpha_calls.db (se presente)
     try:
-        ac = sqlite3.connect("file:alpha_calls.db?mode=ro", uri=True)
+        ac = sqlite3.connect(f"file:{ALPHA_CALLS_DB}?mode=ro", uri=True)
         arows = ac.execute("""
             SELECT mint, COALESCE(symbol, '?'), MAX(peak_mult) AS m
             FROM calls
@@ -84,11 +88,12 @@ def main():
     ap.add_argument("--add", type=int, default=0, help="Inserisce i top N candidati puliti in smart_wallets")
     args = ap.parse_args()
 
-    api_key = get_helius_key()
+    keys = get_helius_keys()
+    api_key = keys[0] if keys else ""
     if not api_key:
         raise SystemExit("Errore: chiave Helius non trovata.")
 
-    c = sqlite3.connect("file:memecoins.db?mode=ro", uri=True)
+    c = sqlite3.connect(f"file:{MEMECOINS_DB}?mode=ro", uri=True)
     known_wallets = {r[0] for r in c.execute("SELECT wallet FROM smart_wallets").fetchall()}
     known_devs = {r[0] for r in c.execute("SELECT deployer_wallet FROM dev_profiles").fetchall()}
     c.close()
@@ -145,7 +150,7 @@ def main():
     if args.add > 0 and clean_list:
         to_add = clean_list[:args.add]
         now_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        cw = sqlite3.connect("memecoins.db")
+        cw = sqlite3.connect(MEMECOINS_DB)
         for w, txh, spct, n_hits in to_add:
             cw.execute(
                 "INSERT OR IGNORE INTO smart_wallets (wallet, tx_per_hour, swap_pct, runner_hits, status, added_at_utc) "

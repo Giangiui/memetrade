@@ -85,13 +85,15 @@ def _load_traded_mints() -> set:
             continue
         try:
             con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3)
-            rows = con.execute("SELECT DISTINCT token FROM positions").fetchall()
-            con.close()
+            try:
+                rows = con.execute("SELECT DISTINCT token FROM positions").fetchall()
+            finally:
+                con.close()
             for (tok,) in rows:
                 if tok:
                     traded.add(tok)
-        except Exception:
-            pass
+        except Exception as exc:
+            print(f"[DAILY] {w['key']} non letto ({db_path}): {exc}", flush=True)
     return traded
 
 
@@ -145,8 +147,10 @@ def build_daily_view(arg: str = ""):
     now_it = datetime.now(TZ_IT)
     start_it = datetime(target_date.year, target_date.month, target_date.day, 0, 0, 0, tzinfo=TZ_IT)
     end_it = start_it + timedelta(days=1)
-    start_utc = start_it.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    end_utc = end_it.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    # first_seen_utc is ISO-8601 UTC (isoformat(): "YYYY-MM-DDTHH:MM:SS[.ffffff]+00:00"):
+    # a plain range on the column compares correctly and uses idx_tokens_first_seen.
+    start_utc = start_it.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    end_utc = end_it.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
 
     if not os.path.exists(MEME_DB):
         return "Database <code>memecoins.db</code> non trovato.", None
@@ -157,8 +161,7 @@ def build_daily_view(arg: str = ""):
     tok_rows = cur.execute(
         "SELECT token_address, symbol, source "
         "FROM tokens "
-        "WHERE substr(replace(first_seen_utc, 'T', ' '), 1, 19) >= ? "
-        "  AND substr(replace(first_seen_utc, 'T', ' '), 1, 19) < ?",
+        "WHERE first_seen_utc >= ? AND first_seen_utc < ?",
         (start_utc, end_utc),
     ).fetchall()
 
