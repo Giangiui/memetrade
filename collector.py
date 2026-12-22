@@ -4,6 +4,7 @@ import time
 import queue
 import sqlite3
 import logging
+import subprocess
 import threading
 from datetime import datetime, timezone
 import requests
@@ -22,7 +23,7 @@ MAX_HORIZON_SEC = 168 * 3600        # 7 giorni (168h) di osservazione
 RUGCHECK_MAX_PER_CYCLE = 10         # limite per ciclo su RugCheck
 HELIUS_MAX_PER_CYCLE = 1            # max 1 token ogni 20s (anti-429)
 HELIUS_MAX_PAGES = 1                # max 1.000 holder per token (10 crediti/call)
-HOLDER_CHECKPOINTS = [0, 3600]      # T0, 1h
+HOLDER_CHECKPOINTS = [0, 180, 3600] # T0, +3m, +1h (filtrato su pool sane)
 
 HELIUS_API_KEY = (os.environ.get("HELIUS_API_KEY_2") or os.environ.get("HELIUS_API_KEY") or "").strip()
 HELIUS_RPC_URL = f"https://mainnet.helius-rpc.com/?api-key={HELIUS_API_KEY}" if HELIUS_API_KEY else ""
@@ -203,6 +204,14 @@ def init_db():
         "first_boost_utc TEXT",
         "next_holder_cp_idx INTEGER NOT NULL DEFAULT 0",
         "latest_holder_count INTEGER",
+        "rc_checked_at_utc TEXT",
+        "rc_delay_sec REAL",
+        "rc_score_t0 REAL",
+        "top10_clean_t0 REAL",
+        "insider_pct_t0 REAL",
+        "risks_t0 TEXT",
+        "token_detected_at_utc TEXT",
+        "curve_duration_sec REAL",
     ]:
         add_column_if_missing(conn, "tokens", col_def)
 
@@ -331,9 +340,15 @@ def drain_migration_queue(conn, now_utc):
     return added
 
 
-def get_next_interval_sec(age_sec):
+def get_next_interval_sec(age_sec, liq=None, txns_m5=0):
     if age_sec < 15 * 60:
         return 60
+    if age_sec < 40 * 60:
+        if liq is not None and liq >= 15000 and txns_m5 >= 20:
+            return 60
+        if liq is not None and liq < 2000 and txns_m5 == 0:
+            return 600
+        return 300
     if age_sec < 2 * 3600:
         return 300
     if age_sec < 12 * 3600:
@@ -344,7 +359,7 @@ def get_next_interval_sec(age_sec):
 
 
 def parse_utc_ts(iso_str):
-    return int(datetime.fromisoformat(iso_str).timestamp())
+    return int(datetime.fromisoformat(str(iso_str).replace("Z", "+00:00")).timestamp())
 
 
 def fetch_latest_solana_tokens():
@@ -489,7 +504,7 @@ def fetch_helius_holder_count(mint_addr):
 def run_rugcheck_t0(conn):
     pending = conn.execute(
         """
-        SELECT token_address FROM tokens
+        SELECT token_address, first_seen_utc FROM tokens
         WHERE status = 'active' AND rugcheck_checked = 0 AND rugcheck_attempts < 3
         ORDER BY first_seen_utc DESC
         LIMIT ?
@@ -502,7 +517,7 @@ def run_rugcheck_t0(conn):
 
     ok_updates = []
     fail_addrs = []
-    for (addr,) in pending:
+    for addr, fs_utc in pending:
         try:
             resp = session.get(RUGCHECK_URL.format(addr), timeout=15)
             if resp.status_code == 200:
@@ -575,9 +590,37 @@ def run_rugcheck_t0(conn):
                 risks_summary = "; ".join(
                     r.get("name", "") for r in risks[:6] if r.get("name")
                 )
-                ok_updates.append(
-                    (score, mint_revoked, freeze_revoked, top10_pct, top10_clean_pct, insiders_detected, insider_pct, lp_locked_pct, risks_summary, addr)
-                )
+                rc_now_dt = datetime.now(timezone.utc)
+                rc_now_utc = rc_now_dt.isoformat()
+                fs_ts = None
+                try:
+                    fs_ts = parse_utc_ts(fs_utc)
+                except Exception:
+                    fs_ts = None
+                rc_delay = round(max(0.0, rc_now_dt.timestamp() - fs_ts), 1) if fs_ts is not None else None
+                is_t0 = (rc_delay is not None and rc_delay <= 180.0)
+                det_at = data.get("detectedAt")
+                curve_dur = None
+                if det_at and fs_ts is not None:
+                    try:
+                        det_ts = parse_utc_ts(det_at)
+                        d_sec = float(fs_ts - det_ts)
+                        if 0.0 <= d_sec <= 30 * 86400:
+                            curve_dur = round(d_sec, 1)
+                    except Exception:
+                        curve_dur = None
+                ok_updates.append((
+                    score, mint_revoked, freeze_revoked, top10_pct, top10_clean_pct,
+                    insiders_detected, insider_pct, lp_locked_pct, risks_summary,
+                    rc_now_utc, rc_delay,
+                    score if is_t0 else None,
+                    top10_clean_pct if is_t0 else None,
+                    insider_pct if is_t0 else None,
+                    risks_summary if is_t0 else None,
+                    str(det_at) if det_at else None,
+                    curve_dur,
+                    addr,
+                ))
             else:
                 fail_addrs.append((addr,))
         except Exception as exc:
@@ -599,7 +642,15 @@ def run_rugcheck_t0(conn):
                 insiders_detected = ?,
                 insider_pct = ?,
                 lp_locked_pct = ?,
-                risks_summary = ?
+                risks_summary = ?,
+                rc_checked_at_utc = COALESCE(rc_checked_at_utc, ?),
+                rc_delay_sec = COALESCE(rc_delay_sec, ?),
+                rc_score_t0 = COALESCE(rc_score_t0, ?),
+                top10_clean_t0 = COALESCE(top10_clean_t0, ?),
+                insider_pct_t0 = COALESCE(insider_pct_t0, ?),
+                risks_t0 = COALESCE(risks_t0, ?),
+                token_detected_at_utc = COALESCE(token_detected_at_utc, ?),
+                curve_duration_sec = COALESCE(curve_duration_sec, ?)
             WHERE token_address = ?
             """,
             ok_updates,
@@ -731,15 +782,38 @@ def collect_cycle(conn):
                     missing_resched.append((next_ts, addr))
                 continue
 
-            # Controllo Helius holder_count solo nei checkpoint (T0, 1h, 6h, 24h, 72h)
+            base = p.get("baseToken") or {}
+            vol = p.get("volume") or {}
+            txns = p.get("txns") or {}
+            m5 = txns.get("m5") or {}
+            h1 = txns.get("h1") or {}
+            liq = (p.get("liquidity") or {}).get("usd")
+            vol_h1 = vol.get("h1") or 0
+            buys_h1 = h1.get("buys") or 0
+            liq_f = float(liq or 0.0)
+            vol_m5_cur = float(vol.get("m5") or 0.0)
+            buys_m5_i = int(m5.get("buys") or 0)
+            sells_m5_i = int(m5.get("sells") or 0)
+            txns_m5_cur = buys_m5_i + sells_m5_i
+            avg_tx_cur = (vol_m5_cur / txns_m5_cur) if txns_m5_cur > 0 else 0.0
+            br_cur = (100.0 * buys_m5_i / txns_m5_cur) if txns_m5_cur > 0 else 0.0
+
+            # Controllo Helius holder_count mirato (T0, +3m, +1h) solo su pool sane
             holder_count = None
             real_holder_count = None
             new_cp_idx = cp_idx
+            if new_cp_idx == 0 and age_sec > 300:
+                new_cp_idx = 1
+            if new_cp_idx == 1 and age_sec > 600:
+                new_cp_idx = 2
+            helius_sane = (liq_f >= 15000.0 and 35.0 <= avg_tx_cur <= 250.0 and 45.0 <= br_cur <= 80.0)
+            helius_elig = (helius_sane if new_cp_idx < 2 else (liq_f >= 15000.0))
             if (
                 HELIUS_RPC_URL
                 and helius_calls < HELIUS_MAX_PER_CYCLE
-                and cp_idx < len(HOLDER_CHECKPOINTS)
-                and age_sec >= HOLDER_CHECKPOINTS[cp_idx]
+                and new_cp_idx < len(HOLDER_CHECKPOINTS)
+                and age_sec >= HOLDER_CHECKPOINTS[new_cp_idx]
+                and helius_elig
             ):
                 try:
                     holder_count, real_holder_count = fetch_helius_holder_count(addr)
@@ -749,15 +823,6 @@ def collect_cycle(conn):
                             new_cp_idx += 1
                 except Exception as exc:
                     logging.warning("Helius errore su %s: %s", addr[:8], exc)
-
-            base = p.get("baseToken") or {}
-            vol = p.get("volume") or {}
-            txns = p.get("txns") or {}
-            m5 = txns.get("m5") or {}
-            h1 = txns.get("h1") or {}
-            liq = (p.get("liquidity") or {}).get("usd")
-            vol_h1 = vol.get("h1") or 0
-            buys_h1 = h1.get("buys") or 0
 
             snap_rows.append((
                 snap_utc,
@@ -783,11 +848,7 @@ def collect_cycle(conn):
             ))
 
             new_status = "active"
-            next_ts = snap_ts + get_next_interval_sec(age_sec)
-
-            vol_m5_cur = float((p.get("volume") or {}).get("m5") or 0)
-            m5_tx = (p.get("txns") or {}).get("m5") or {}
-            txns_m5_cur = int(m5_tx.get("buys") or 0) + int(m5_tx.get("sells") or 0)
+            next_ts = snap_ts + get_next_interval_sec(age_sec, liq=liq, txns_m5=txns_m5_cur)
 
             if age_sec >= MAX_HORIZON_SEC:
                 new_status = "completed"
@@ -814,7 +875,7 @@ def collect_cycle(conn):
                 )
             else:
                 token_updates_basic.append(
-                    (base.get("symbol"), base.get("name"), new_status, next_ts, addr)
+                    (base.get("symbol"), base.get("name"), new_status, next_ts, new_cp_idx, addr)
                 )
 
         # Scrittura batch rapida su SQLite senza I/O di rete
@@ -850,7 +911,7 @@ def collect_cycle(conn):
             conn.executemany(
                 """
                 UPDATE tokens
-                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?
+                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?, next_holder_cp_idx = ?
                 WHERE token_address = ?
                 """,
                 token_updates_basic,

@@ -345,7 +345,8 @@ async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sende
 
     jup_ok = 1 if jup_q else 0
     tok_raw = int(jup_q["outAmount"]) if jup_q else 0
-    price_impact = float(jup_q.get("priceImpactPct") or 0) * 100.0 if jup_q else None
+    raw_imp = jup_q.get("priceImpactPct") if jup_q else None
+    price_impact = float(raw_imp) * 100.0 if (raw_imp is not None and str(raw_imp).strip() != "") else None
     rc_score, rc_risks = rc
     is_top = 1 if sender_id in TOP_CALLERS else 0
     label_user = TOP_CALLERS.get(sender_id) or sender_user or str(sender_id)

@@ -37,6 +37,11 @@ DB_MAP = {
     "b1": os.path.join(BASE_DIR, "wave2_w1.db"),
     "b2": os.path.join(BASE_DIR, "wave2_w2.db"),
     "b3": os.path.join(BASE_DIR, "wave2_b3.db"),
+    "c1": os.path.join(BASE_DIR, "wave2_c1.db"),
+    "k1": os.path.join(BASE_DIR, "wave2_k1.db"),
+    "b4": os.path.join(BASE_DIR, "wave2_b4.db"),
+    "b5": os.path.join(BASE_DIR, "wave2_b5.db"),
+    "k2": os.path.join(BASE_DIR, "wave2_k2.db"),
     "f1": os.path.join(BASE_DIR, "wave2_w3.db"),
     "f2": os.path.join(BASE_DIR, "wave2_w4.db"),
     "f3": os.path.join(BASE_DIR, "wave2_w7.db"),
@@ -670,7 +675,7 @@ def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp
 def build_alpha_snow_message() -> str:
     db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
     if not os.path.exists(db_path):
-        return "❄️ <b>SN0WIPER — A/B TEST v2</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+        return "❄️ <b>SN0WIPER — A/B TEST v3</b>" + NL + "<i>Database non ancora inizializzato.</i>"
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
     conn.row_factory = sqlite3.Row
@@ -684,35 +689,56 @@ def build_alpha_snow_message() -> str:
     finally:
         conn.close()
 
-    snow_tags = {"W_SNOW_T18": "T18", "W_SNOW_T18_SW": "T18_SW"}
-    t18_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18"]
-    t18_sw_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18_SW"]
-    active_rows = sorted(t18_rows + t18_sw_rows, key=lambda r: int(r["id"]), reverse=True)
+    snow_tags = {
+        "W_SNOW_S70_20": "S70_20",
+        "W_SNOW_S70_25": "S70_25",
+        "W_SNOW_S70_GH25": "S70_GH25",
+        "W_SNOW_T18_GH25": "T18_GH25",
+        "W_SNOW_T18_CONF": "T18_CONF",
+        "W_SNOW_T18": "T18",
+        "W_SNOW_T18_SW": "T18_SW",
+    }
+    s20_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_20"]
+    s25_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_25"]
+    sgh_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_GH25"]
+    tgh_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18_GH25"]
+    tcf_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18_CONF"]
+    active_rows = sorted(s20_rows + s25_rows + sgh_rows + tgh_rows + tcf_rows, key=lambda r: int(r["id"]), reverse=True)
+    open_rows_all = sorted([r for r in all_rows if (r["wallet"] if has_w else "") in snow_tags and r["status"] == "OPEN"], key=lambda r: int(r["id"]), reverse=True)
 
-    c_t18, map_t18 = _alpha_wallet_card(t18_rows, "🧪 T18", "TP2_TP2_5X", "TP2.5x", show_be=False)
-    c_t18_sw, map_t18_sw = _alpha_wallet_card(t18_sw_rows, "🎯 T18_SW", "TP2_TP2_5X", "TP2.5x", show_be=False)
+    c_s20, map_s20 = _alpha_wallet_card(s20_rows, "🧪 S70_20 (Imp≤2%)", "TP2_TP2_5X", "TP2.5x", show_be=False)
+    c_s25, map_s25 = _alpha_wallet_card(s25_rows, "🎯 S70_25 (Imp≤2.5%)", "TP2_TP2_5X", "TP2.5x", show_be=False)
+    c_sgh, _ = _alpha_wallet_card(sgh_rows, "🌊 S70_GH25 (Imp≤2.5% + GH≥25)", "TP2_TP2_5X", "TP2.5x", show_be=False)
+    c_tgh, _ = _alpha_wallet_card(tgh_rows, "📈 T18_GH25 (Imp≤2.5% + GH≥25)", "TP2_TP2_5X", "TP2.5x", show_be=False)
+    c_tcf, _ = _alpha_wallet_card(tcf_rows, "🔗 T18_CONF (Imp≤2% + VL&lt;2 + GH≥25)", "TP2_TP2_5X", "TP2.5x", show_be=False)
 
     now_ts = time.time()
     delta_lines = _build_since_last_block("snow", active_rows, snow_tags, has_exit_ts, now_ts)
 
     lines = [
-        "❄️ <b>SN0WIPER — A/B TEST v2</b>",
+        "❄️ <b>SN0WIPER — A/B TEST v3</b>",
         *delta_lines,
         "",
-        *c_t18,
+        *c_s20,
         "",
-        *c_t18_sw,
+        *c_s25,
+        "",
+        *c_sgh,
+        "",
+        *c_tgh,
+        "",
+        *c_tcf,
         "",
     ]
-    c_sw_s = set(map_t18) & set(map_t18_sw)
-    if c_sw_s:
-        d_sw = sum(map_t18_sw[c] - map_t18[c] for c in c_sw_s)
-        lines.append(f"⚖️ <b>Δ vs T18:</b> T18_SW {d_sw:+.2f}€ ({len(c_sw_s)}t)")
+    c_25_s = set(map_s20) & set(map_s25)
+    if c_25_s:
+        d_25 = sum(map_s25[c] - map_s20[c] for c in c_25_s)
+        lines.append(f"⚖️ <b>Δ vs S70_20:</b> S70_25 {d_25:+.2f}€ ({len(c_25_s)}t)")
 
-    lines.extend(_render_open_only(active_rows, snow_tags, has_tr, has_tp1, {"W_SNOW_T18", "W_SNOW_T18_SW"}, now_ts))
+    lines.extend(_render_open_only(open_rows_all, snow_tags, has_tr, has_tp1, set(snow_tags.keys()), now_ts))
 
     arch_parts = []
-    for wk, lbl in (("W_SNOW", "BASE"), ("W_SNOW_BE", "BE"), ("W_SNOW_PTP", "PTP"), ("W_SNOW_PRO", "PRO"), ("W_SNOW_PRO25", "PRO25")):
+    for wk, lbl in (("W_SNOW", "BASE"), ("W_SNOW_BE", "BE"), ("W_SNOW_PTP", "PTP"), ("W_SNOW_PRO", "PRO"), ("W_SNOW_PRO25", "PRO25"), ("W_SNOW_T18", "T18"), ("W_SNOW_T18_SW", "T18_SW")):
         w_cl = [r for r in all_rows if (r["wallet"] if has_w else "") == wk and r["status"] == "CLOSED"]
         if w_cl:
             w_pnl = sum(float(r["pnl_eur"] or 0.0) for r in w_cl)

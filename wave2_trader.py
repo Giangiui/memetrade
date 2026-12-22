@@ -62,6 +62,9 @@ _PENDING_CLOSES: list[dict] = []
 _CLOSE_RETRY_STATE: dict[tuple[str, int], dict] = {}
 _DEX_STATUS_CACHE: dict[str, tuple[float, tuple[str, float, float]]] = {}
 _PEAK_PX: dict[tuple[str, int], float] = {}
+_PENDING_CONFIRM: dict[str, dict] = {}
+_NM_DEDUP: dict[tuple[str, str, str], float] = {}
+TICKS_DB = os.path.join(BASE_DIR, "wave2_ticks.db")
 _STOP_EVENT = threading.Event()
 _W_ICONS = {w["key"]: w["icon"] for w in WALLETS}
 _W_MAP = {w["key"]: w for w in WALLETS}
@@ -73,11 +76,12 @@ def _send_unified_open(addr: str, sym: str, sig: dict, last: dict, opened: list[
         return
     tok_lbl = html.escape(str(sym or addr[:8]))
     w_parts = [f"{_W_ICONS.get(x['wk'], '')} {x['wk']} #{x['id']}: {x['sz']:.0f}€" for x in opened]
-    is_brk = all(_W_MAP.get(x["wk"], {}).get("category") == "BREAKOUT" for x in opened)
-    cat_lbl = "BREAKOUT" if is_brk else "FRENZY"
-    hold_m = int((HOLD_SECONDS_BREAKOUT if is_brk else HOLD_SECONDS_FRENZY) // 60)
+    cats = {_W_MAP.get(x["wk"], {}).get("category") for x in opened}
+    is_brk_like = cats.issubset({"BREAKOUT", "CONFIRM", "BOOST"})
+    cat_lbl = "BOOST" if cats == {"BOOST"} else ("CONFIRM" if cats == {"CONFIRM"} else ("BREAKOUT" if is_brk_like else "FRENZY"))
+    hold_m = int((HOLD_SECONDS_BREAKOUT if is_brk_like else HOLD_SECONDS_FRENZY) // 60)
     lines = [
-        f"🚀 <b>INGRESSO [🌊 3.2 · {cat_lbl}]</b>",
+        f"🚀 <b>INGRESSO [🌊 3.4 · {cat_lbl}]</b>",
         f"Token: <b>{tok_lbl}</b> (JUPITER)",
         f"<code>{addr}</code>",
         *w_parts,
@@ -102,7 +106,7 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
         reason = html.escape(str(items[0]["reason"]))
         sym = html.escape(str(items[0]["sym"] or addr[:8]))
         lines = [
-            f"{em_hdr} <b>USCITA {reason} [🌊 3.2]</b>",
+            f"{em_hdr} <b>USCITA {reason} [🌊 3.4]</b>",
             f"Token: <b>{sym}</b> (JUPITER)",
             f"<code>{addr}</code>",
         ]
@@ -125,7 +129,7 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
                         _e_ts, _x_ts, _e_px = float(_pr[0]), float(_pr[1]), float(_pr[2])
                         _tr = _tconn.execute(
                             "SELECT MAX(price_usd), MIN(price_usd), AVG(price_usd) "
-                            "FROM ticks WHERE token=? AND ts_sec>=? AND ts_sec<=? AND price_usd>0",
+                            "FROM ticks WHERE token=? AND ts_sec>=? AND ts_sec<=? AND price_usd>0 AND COALESCE(is_outlier,0)=0",
                             (addr, _e_ts - 2.0, _x_ts + 2.0),
                         ).fetchone()
                         if _tr and _tr[0] is not None:
@@ -133,7 +137,7 @@ def _flush_unified_closes(conns: dict[str, sqlite3.Connection], now_ts: float) -
                             _min_p = (_tr[1] / _e_px - 1.0) * 100.0
                             _avg_p = (_tr[2] / _e_px - 1.0) * 100.0
                             _pk_r = _tconn.execute(
-                                "SELECT ts_sec FROM ticks WHERE token=? AND ts_sec>=? AND ts_sec<=? AND price_usd>0 "
+                                "SELECT ts_sec FROM ticks WHERE token=? AND ts_sec>=? AND ts_sec<=? AND price_usd>0 AND COALESCE(is_outlier,0)=0 "
                                 "ORDER BY price_usd DESC, ts_sec ASC LIMIT 1",
                                 (addr, _e_ts - 2.0, _x_ts + 2.0),
                             ).fetchone()
@@ -225,10 +229,63 @@ def init_wallet_db(path: str) -> sqlite3.Connection:
         "avg_vol5_1h REAL DEFAULT 0.0,"
         "exit_reason TEXT DEFAULT '')"
     )
+    pcols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
+    if "jup_rt_spread_pct" not in pcols:
+        conn.execute("ALTER TABLE positions ADD COLUMN jup_rt_spread_pct REAL")
     if conn.execute("SELECT 1 FROM state WHERE key='cash_eur'").fetchone() is None:
         conn.execute("INSERT INTO state(key, value) VALUES('cash_eur', ?)", (f"{START_CAPITAL:.6f}",))
     conn.commit()
     return conn
+
+
+def _record_near_miss(
+    engine: str,
+    block_reason: str,
+    token: str,
+    symbol: str,
+    now_ts: float,
+    entry_px: float | None = None,
+    liq_usd: float | None = None,
+    vol5_usd: float | None = None,
+    avg_trade: float | None = None,
+    buy_ratio: float | None = None,
+    age_min: float | None = None,
+    grads_1h: int | None = None,
+    jup_impact_pct: float | None = None,
+    jup_rt_spread_pct: float | None = None,
+) -> None:
+    dkey = (engine, block_reason, token)
+    if (now_ts - _NM_DEDUP.get(dkey, 0.0)) < 1800.0:
+        return
+    if len(_NM_DEDUP) > 1000:
+        _NM_DEDUP.clear()
+    _NM_DEDUP[dkey] = now_ts
+    try:
+        tconn = sqlite3.connect(TICKS_DB, timeout=2.0)
+        tconn.execute("PRAGMA journal_mode=WAL")
+        tconn.execute(
+            "CREATE TABLE IF NOT EXISTS near_miss ("
+            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts_sec REAL NOT NULL, ts_utc TEXT NOT NULL, "
+            "source TEXT NOT NULL, engine TEXT NOT NULL, block_reason TEXT NOT NULL, "
+            "token TEXT NOT NULL, symbol TEXT DEFAULT '', entry_px REAL, liq_usd REAL, "
+            "vol5_usd REAL, avg_trade REAL, buy_ratio REAL, age_min REAL, grads_1h INTEGER, "
+            "jup_impact_pct REAL, jup_rt_spread_pct REAL)"
+        )
+        ts_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
+        tconn.execute(
+            "INSERT INTO near_miss(ts_sec,ts_utc,source,engine,block_reason,token,symbol,"
+            "entry_px,liq_usd,vol5_usd,avg_trade,buy_ratio,age_min,grads_1h,jup_impact_pct,jup_rt_spread_pct) "
+            "VALUES(?,?,'WAVE3',?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                now_ts, ts_utc, engine, block_reason, token, str(symbol or "")[:24],
+                entry_px, liq_usd, vol5_usd, avg_trade, buy_ratio, age_min,
+                grads_1h, jup_impact_pct, jup_rt_spread_pct,
+            ),
+        )
+        tconn.commit()
+        tconn.close()
+    except Exception:
+        pass
 
 
 def init_latency_db(path: str) -> sqlite3.Connection:
@@ -382,6 +439,7 @@ def _open_position_atomic(
     imp: float,
     grads_1h: int,
     avg_vol5_1h: float,
+    rt_spread_pct: float | None = None,
 ) -> int | None:
     if sz <= 0 or tok_raw <= 0:
         return None
@@ -396,11 +454,11 @@ def _open_position_atomic(
         cur = conn.execute(
             "INSERT INTO positions(token,symbol,status,entry_ts,exit_due_ts,size_eur,entry_px,"
             "token_amount_raw,rem_token_raw,liq_usd,vol5_usd,avg_trade,buy_ratio,age_min,"
-            "entry_impact_pct,grads_1h,avg_vol5_1h) VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "entry_impact_pct,grads_1h,avg_vol5_1h,jup_rt_spread_pct) VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 addr, sym, now_ts, exit_due_ts, sz, entry_px_jup,
                 tok_raw, tok_raw, liq, vol5, avg_trade,
-                buy_ratio, age, imp, grads_1h, avg_vol5_1h,
+                buy_ratio, age, imp, grads_1h, avg_vol5_1h, rt_spread_pct,
             ),
         )
         if cur.rowcount != 1 or not cur.lastrowid:
@@ -451,10 +509,12 @@ def _try_moonbag_75(
         return False
     q = pt.jupiter_quote(token, pt.USDC_MINT, sell_raw, use_cache=False)
     if not q or int(q.get("outAmount", 0)) <= 0:
+        log(f"{wcfg['key']} MOONBAG_SKIP ({trigger_reason}) #{pos_id} {sym} quote_empty")
         return False
     out_raw = int(q["outAmount"])
     jup_px = (out_raw / 1e6) / (sell_raw / 1e6)
     if jup_px <= entry_px:
+        log(f"{wcfg['key']} MOONBAG_SKIP ({trigger_reason}) #{pos_id} {sym} jup_px<=entry ({jup_px:.8f}<={entry_px:.8f})")
         return False
     got_eur = (out_raw / 1e6) / EUR_USD
     pr = conn.execute("SELECT entry_ts FROM positions WHERE id=?", (pos_id,)).fetchone()
@@ -470,7 +530,7 @@ def _try_moonbag_75(
         mb_mode = "TRAIL -35%@+200% (6h)" if wcfg.get("mb_trail") else "libero fino a 6h"
         log(f"{wcfg['key']} MOONBAG_75 ({trigger_reason}) #{pos_id} {sym} +{got_eur:.2f}e ({chg:+.1f}%) | 25% {mb_mode}")
         pt.send_telegram(NL.join([
-            f"{wk_ico} <b>MOONBAG 75% ({html.escape(trigger_reason)}) [🌊 3.2]</b>",
+            f"{wk_ico} <b>MOONBAG 75% ({html.escape(trigger_reason)}) [🌊 3.4]</b>",
             f"Token: <b>{html.escape(str(sym or token[:8]))}</b> (JUPITER)",
             f"<code>{token}</code>",
             f"{wk_ico} <b>{wcfg['key']}</b> #{pos_id}: incassato 75% = <b>{got_eur:.2f}€</b> ({chg:+.1f}%) | 25% {mb_mode}",
@@ -584,7 +644,7 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
         })
 
     tok_rows = conn.execute(
-        "SELECT token_address, symbol, first_seen_utc, source, rugcheck_score, mint_revoked, freeze_revoked, risks_summary, dex_paid, first_dex_paid_utc "
+        "SELECT token_address, symbol, first_seen_utc, source, rugcheck_score, mint_revoked, freeze_revoked, risks_summary, dex_paid, first_dex_paid_utc, has_boost, first_boost_utc, top10_clean_pct, insider_pct "
         "FROM tokens WHERE last_seen_utc >= ?",
         (cutoff_iso,),
     ).fetchall()
@@ -592,7 +652,7 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
     meta: dict[str, dict] = {}
     one_h_ago = now_ts - 3600.0
     grad_addrs = []
-    for addr, sym, fseen, src, rc, mr, fr, risks, dp, dp_utc in tok_rows:
+    for addr, sym, fseen, src, rc, mr, fr, risks, dp, dp_utc, hb, fb_utc, t10c, ins in tok_rows:
         f_ts = pt.parse_ts(fseen)
         meta[str(addr)] = {
             "symbol": str(sym or addr[:6]),
@@ -603,6 +663,10 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
             "risks": str(risks or "").lower(),
             "dex_paid": bool(dp),
             "first_dex_paid_utc": dp_utc,
+            "has_boost": bool(hb),
+            "first_boost_utc": fb_utc,
+            "top10_clean_pct": t10c,
+            "insider_pct": ins,
         }
         if src == "pumpfun_grad" and f_ts >= one_h_ago:
             grad_addrs.append(str(addr))
@@ -649,6 +713,11 @@ def check_frenzy_signal(
     br_max: float,
     vl_min: float,
     mc_max: float,
+    liq_min: float = 15000.0,
+    avgtx_min: float = 30.0,
+    age_min: float = 0.0,
+    req_veritas: bool = False,
+    strict_rc: bool = True,
 ) -> tuple[bool, dict]:
     if not series:
         return False, {"reason": "empty"}
@@ -668,14 +737,14 @@ def check_frenzy_signal(
         if dp_ts <= 0.0 or ts < dp_ts or (ts - dp_ts) > dp_max_sec:
             return False, {"reason": "dp_stale"}
     age = last.get("age")
-    if age is None or age > 30.0:
+    if age is None or age < age_min or age > 30.0:
         return False, {"reason": "age"}
     liq = float(last.get("liq") or 0.0)
     vol5 = float(last.get("vol5") or 0.0)
     txns = int(last.get("txns5") or 0)
     buys = int(last.get("buys5") or 0)
     mc = float(last.get("mc") or 0.0)
-    if liq < 10000.0:
+    if liq < liq_min:
         return False, {"reason": "liq"}
     if vol5 < 15000.0:
         return False, {"reason": "vol5"}
@@ -685,7 +754,7 @@ def check_frenzy_signal(
         return False, {"reason": "vl_low"}
     avg_trade = vol5 / txns
     buy_ratio = buys / txns
-    if not (20.0 <= avg_trade <= 120.0):
+    if not (avgtx_min <= avg_trade <= 120.0):
         return False, {"reason": "avgtx"}
     if not (br_min <= buy_ratio <= br_max):
         return False, {"reason": "buyr"}
@@ -701,12 +770,17 @@ def check_frenzy_signal(
     if tmeta.get("mint_revoked") == 0 or tmeta.get("freeze_revoked") == 0:
         return False, {"reason": "mf"}
     rc = tmeta.get("rc")
-    if rc is not None and float(rc) > 15.0:
+    if (strict_rc and rc is None) or (rc is not None and float(rc) > 15.0):
         return False, {"reason": "rc_high"}
     rlow = (tmeta.get("risks") or "").lower()
     if any(k in rlow for k in ("low liquidity", "copycat token", "creator history of rugged")):
         return False, {"reason": "toxic_rc"}
-    return True, {"liq": liq, "avg_trade": avg_trade, "buy_ratio": buy_ratio}
+    t10c = tmeta.get("top10_clean_pct")
+    ins = tmeta.get("insider_pct")
+    veritas_ok = (t10c is not None and float(t10c) <= 25.0 and ins is not None and float(ins) <= 5.0)
+    if req_veritas and not veritas_ok:
+        return False, {"reason": "veritas"}
+    return True, {"liq": liq, "avg_trade": avg_trade, "buy_ratio": buy_ratio, "age": float(age), "veritas_ok": veritas_ok}
 
 
 def _confirm_jup_sl_pct(token: str, rem_raw: int, entry_px: float) -> float | None:
@@ -1028,6 +1102,7 @@ def _execute_open_group(
     hold_sec: float,
     grads_1h: int,
     avg_vol5_1h: float,
+    size_map: dict[str, float] | None = None,
 ) -> None:
     if not eligible or _STOP_EVENT.is_set():
         return
@@ -1038,16 +1113,28 @@ def _execute_open_group(
     tok_raw_10 = int(q_buy.get("outAmount", 0))
     if tok_raw_10 <= 0:
         return
+    imp_10 = _parse_impact(q_buy)
     q_rt = pt.jupiter_quote(addr, pt.USDC_MINT, tok_raw_10, use_cache=False)
     if not q_rt:
         log(f"SKIP {sym} round-trip sell failed")
+        _record_near_miss(
+            eligible[0].get("category", "WAVE3"), "JUP_RT_FAIL", addr, sym, now_ts,
+            entry_px=float(last.get("px") or 0.0), liq_usd=sig.get("liq"), vol5_usd=last.get("vol5"),
+            avg_trade=sig.get("avg_trade"), buy_ratio=sig.get("buy_ratio"), age_min=last.get("age"),
+            grads_1h=grads_1h, jup_impact_pct=imp_10, jup_rt_spread_pct=None,
+        )
         return
     back_usdc = int(q_rt.get("outAmount", 0))
+    rt_spread_pct = round((1.0 - (back_usdc / base_usdc_raw)) * 100.0, 3) if base_usdc_raw > 0 else None
     if back_usdc < base_usdc_raw * (1.0 - MAX_ROUNDTRIP_LOSS):
-        log(f"SKIP {sym} round-trip loss={(1 - back_usdc/base_usdc_raw)*100:.1f}%")
+        log(f"SKIP {sym} round-trip loss={rt_spread_pct:.1f}%")
+        _record_near_miss(
+            eligible[0].get("category", "WAVE3"), "JUP_RT_HIGH", addr, sym, now_ts,
+            entry_px=float(last.get("px") or 0.0), liq_usd=sig.get("liq"), vol5_usd=last.get("vol5"),
+            avg_trade=sig.get("avg_trade"), buy_ratio=sig.get("buy_ratio"), age_min=last.get("age"),
+            grads_1h=grads_1h, jup_impact_pct=imp_10, jup_rt_spread_pct=rt_spread_pct,
+        )
         return
-
-    imp_10 = _parse_impact(q_buy)
     _tok_dec = 6
     try:
         import urllib.request as _ur, json as _js
@@ -1058,22 +1145,38 @@ def _execute_open_group(
     except Exception:
         pass
     entry_px_jup = (10.0 * EUR_USD) / (tok_raw_10 / (10 ** _tok_dec))
+    quote_by_sz: dict[float, tuple[int, int, float, float]] = {
+        10.0: (base_usdc_raw, tok_raw_10, entry_px_jup, imp_10)
+    }
     opened_entries = []
     for w in eligible:
         wk = w["key"]
+        sz = float((size_map or {}).get(wk, 10.0))
+        if sz not in quote_by_sz:
+            usdc_raw_w = int(round(sz * EUR_USD * 1e6))
+            q_w = pt.jupiter_quote(pt.USDC_MINT, addr, usdc_raw_w, use_cache=False)
+            if not q_w or int(q_w.get("outAmount", 0)) <= 0:
+                log(f"{wk} SKIP {sym} var-size quote failed (sz={sz:.0f}e)")
+                continue
+            tok_raw_w = int(q_w["outAmount"])
+            imp_w = _parse_impact(q_w)
+            px_w = (sz * EUR_USD) / (tok_raw_w / (10 ** _tok_dec))
+            quote_by_sz[sz] = (usdc_raw_w, tok_raw_w, px_w, imp_w)
+        usdc_raw_w, tok_raw_w, px_w, imp_w = quote_by_sz[sz]
         pos_id = _open_position_atomic(
-            conns[wk], addr, sym, now_ts, now_ts + hold_sec, 10.0, entry_px_jup,
-            tok_raw_10, sig["liq"], last["vol5"], sig["avg_trade"],
-            sig["buy_ratio"], last.get("age"), imp_10, grads_1h, avg_vol5_1h,
+            conns[wk], addr, sym, now_ts, now_ts + hold_sec, sz, px_w,
+            tok_raw_w, sig["liq"], last["vol5"], sig["avg_trade"],
+            sig["buy_ratio"], last.get("age"), imp_w, grads_1h, avg_vol5_1h,
+            rt_spread_pct=rt_spread_pct,
         )
         if pos_id is None:
             continue
         schedule_latency_check(
-            lat_conn, wk, pos_id, addr, "BUY", 10.0,
-            pt.USDC_MINT, addr, base_usdc_raw, tok_raw_10, imp_10,
+            lat_conn, wk, pos_id, addr, "BUY", sz,
+            pt.USDC_MINT, addr, usdc_raw_w, tok_raw_w, imp_w,
         )
-        log(f"{wk} OPEN #{pos_id} {sym} sz=10e px={entry_px_jup:.8f} imp={imp_10:.2f}% age={last.get('age')}")
-        opened_entries.append({"wk": wk, "id": pos_id, "sz": 10.0})
+        log(f"{wk} OPEN #{pos_id} {sym} sz={sz:.0f}e px={px_w:.8f} imp={imp_w:.2f}% rt={rt_spread_pct if rt_spread_pct is not None else -1:.2f}% age={last.get('age')}")
+        opened_entries.append({"wk": wk, "id": pos_id, "sz": sz})
     _send_unified_open(addr, sym, sig, last, opened_entries)
 
 
@@ -1097,33 +1200,109 @@ def check_vm_resources(last_alert_ts: float, now_ts: float) -> float:
     return last_alert_ts
 
 
-def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> None:
+def build_daily_recap_message(conns: dict[str, sqlite3.Connection], day_label: str) -> str:
     try:
-        day_start = datetime.strptime(day_label, "%Y-%m-%d").replace(tzinfo=ROME_TZ).timestamp()
+        dt_day = datetime.strptime(day_label, "%Y-%m-%d").replace(tzinfo=ROME_TZ)
+        day_start = dt_day.timestamp()
+        d_short = dt_day.strftime("%d/%m")
     except Exception:
-        day_start = datetime.now(ROME_TZ).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-    lines = [f"📊 <b>RIEPILOGO 🌊 3.2 ({html.escape(day_label)})</b>"]
-    tot_n, tot_pnl, tot_wins_w, tot_rugs = 0, 0.0, 0.0, 0
+        dt_day = datetime.now(ROME_TZ).replace(hour=0, minute=0, second=0, microsecond=0)
+        day_start = dt_day.timestamp()
+        d_short = dt_day.strftime("%d/%m")
+    day_end = day_start + 86400.0
+
+    families = [
+        ("breakout", "📈 <b>Breakout</b>"),
+        ("boost",    "🚀 <b>Boost &amp; Combo</b>"),
+        ("frenzy",   "🔥 <b>Frenzy</b>"),
+        ("other",    "🧩 <b>Altro</b>"),
+    ]
+    fam_items = {k: [] for k, _ in families}
+    zero_active = []
+    arch_traded = []
+    tot_n = tot_w = tot_rugs = 0
+    tot_pnl = 0.0
+
     for w in WALLETS:
         c = conns.get(w["key"])
         if c is None:
             continue
-        n, pnl, wr, rugs = wallet_closed_summary(c, since_ts=day_start)
-        avg = (pnl / n) if n > 0 else 0.0
-        tot_n += n
-        tot_pnl += pnl
-        tot_wins_w += (wr / 100.0) * n
-        tot_rugs += rugs
+        rows = c.execute(
+            "SELECT pnl_eur, pnl_pct FROM positions WHERE status='CLOSED' AND exit_ts >= ? AND exit_ts < ?",
+            (day_start, day_end),
+        ).fetchall()
+        n = len(rows)
+        is_act = bool(w.get("active", True))
+        if not is_act:
+            if n > 0:
+                ap = sum(float(r[0] or 0.0) for r in rows)
+                arch_traded.append(f"{w['key']} {ap:+.2f}€ ({n}t)")
+            continue
         if n == 0:
-            lines.append(f"{w['icon']} <b>{html.escape(w['label'])}</b>: N=0 · <i>nessun trade</i>")
+            zero_active.append(f"{w['icon']} {w['key']}")
+            continue
+
+        pnl = sum(float(r[0] or 0.0) for r in rows)
+        wins = sum(1 for r in rows if float(r[0] or 0.0) > 0)
+        rugs = sum(1 for r in rows if float(r[1] or 0.0) <= -95.0)
+        wr = (wins / n * 100.0) if n > 0 else 0.0
+        avg = pnl / n
+        tot_n += n
+        tot_w += wins
+        tot_rugs += rugs
+        tot_pnl += pnl
+
+        k = w["key"]
+        if k.startswith(("B", "C")):
+            fk = "breakout"
+        elif k.startswith("K"):
+            fk = "boost"
+        elif k.startswith("F"):
+            fk = "frenzy"
         else:
-            lines.append(f"{w['icon']} <b>{html.escape(w['label'])}</b>: N={n} | PnL {pnl:+.2f}€ ({avg:+.2f}/t) | WR {wr:.1f}% | Rug {rugs}")
+            fk = "other"
+        fam_items[fk].append({
+            "key": k, "icon": w["icon"], "n": n,
+            "pnl": pnl, "avg": avg, "wr": wr, "rugs": rugs,
+        })
+
     tot_avg = (tot_pnl / tot_n) if tot_n > 0 else 0.0
-    tot_wr = (tot_wins_w / tot_n * 100.0) if tot_n > 0 else 0.0
+    tot_wr = (tot_w / tot_n * 100.0) if tot_n > 0 else 0.0
     tot_dot = "🟢" if tot_pnl > 0 else ("🔴" if tot_pnl < 0 else "⚪")
-    lines.append(_SEP)
-    lines.append(f"{tot_dot} <b>TOTALE</b>: N={tot_n} | PnL <b>{tot_pnl:+.2f}€</b> ({tot_avg:+.2f}/t) | WR {tot_wr:.1f}% | Rug {tot_rugs}")
-    pt.send_telegram(NL.join(lines))
+    rug_hdr = f" · 💀{tot_rugs}" if tot_rugs > 0 else ""
+
+    lines = [
+        f"📊 <b>RIEPILOGO {html.escape(d_short)}</b> [🌊 3.4]",
+        f"{tot_dot} <b>{tot_pnl:+.2f}€</b> · {tot_n}t · WR {tot_wr:.0f}% · {tot_avg:+.2f}€/t{rug_hdr}",
+    ]
+
+    for fk, ftitle in families:
+        items = fam_items[fk]
+        if not items:
+            continue
+        items.sort(key=lambda x: x["pnl"], reverse=True)
+        fpnl = sum(x["pnl"] for x in items)
+        fn = sum(x["n"] for x in items)
+        lines.append("")
+        lines.append(f"{ftitle} (<code>{fpnl:+.2f}€</code> · {fn}t)")
+        for it in items:
+            dot = "🟢" if it["pnl"] > 0 else ("🔴" if it["pnl"] < 0 else "⚪")
+            rug_s = f" · 💀{it['rugs']}" if it["rugs"] > 0 else ""
+            lines.append(
+                f"{dot} {it['icon']} <b>{html.escape(it['key'])}</b> · {it['n']}t | "
+                f"<b>{it['pnl']:+.2f}€</b> ({it['avg']:+.2f}/t · WR {it['wr']:.0f}%{rug_s})"
+            )
+
+    if zero_active:
+        lines.append("")
+        lines.append(f"<i>0t: {' · '.join(zero_active)}</i>")
+    if arch_traded:
+        lines.append(f"📦 <i>Archiviati: {' · '.join(arch_traded)}</i>")
+    return NL.join(lines)
+
+
+def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> None:
+    pt.send_telegram(build_daily_recap_message(conns, day_label))
 
 
 def main() -> None:
@@ -1159,16 +1338,35 @@ def main() -> None:
         except Exception:
             last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
 
-        log("Avvio 🌊 3.2 Engine (Breakout B1-B3 age<=8.5m | Frenzy F1-F4 | Archivio F5-F6 | Latency 3s)")
+        log("Avvio 🌊 3.4 Engine (Breakout B1-B6 | Confirm C1 | Boost K1-K2 | Frenzy 3.4 F1-F4 | Latency 3s)")
         def _eq_now(wk: str) -> float:
             c = conns[wk]
             op_sz = float(c.execute("SELECT COALESCE(SUM(size_eur), 0.0) FROM positions WHERE status='OPEN'").fetchone()[0])
             return get_cash(c) + op_sz
 
-        pt.send_telegram(NL.join([
-            "🚀 <b>Paper Trader [🌊 3.2] avviato</b>",
-            *[f"{w['icon']} <b>{w['label']}</b> · {_eq_now(w['key']):.2f}€" for w in WALLETS if w.get("active", True)],
-        ]))
+        def _short_nm(lbl: str) -> str:
+            if "[" in lbl and "]" in lbl:
+                return lbl.split("[", 1)[1].split("]", 1)[0].strip()
+            return lbl
+
+        def _fmt_start_grp(cats: tuple[str, ...]) -> list[str]:
+            out = []
+            for w in WALLETS:
+                if w.get("active", True) and w.get("category") in cats:
+                    pnl = _eq_now(w["key"]) - START_CAPITAL
+                    out.append(f"{w['icon']} <b>{w['key']}</b> {html.escape(_short_nm(w['label']))} · {pnl:+.2f}€")
+            return out
+
+        start_lines = ["🚀 <b>Paper Trader [🌊 3.4] avviato</b>"]
+        for hdr, cats in (
+            ("💎 <b>BREAKOUT (30m)</b>", ("BREAKOUT",)),
+            ("🔎 <b>CONFIRM &amp; BOOST (30m)</b>", ("CONFIRM", "BOOST")),
+            ("🔥 <b>FRENZY 3.4 (15m / MB 6h)</b>", ("FRENZY",)),
+        ):
+            grp_rows = _fmt_start_grp(cats)
+            if grp_rows:
+                start_lines.extend(["", hdr, *grp_rows])
+        pt.send_telegram(NL.join(start_lines))
 
         while not _STOP_EVENT.is_set():
             now_ts = time.time()
@@ -1208,7 +1406,7 @@ def main() -> None:
                             def_reason = "TIME_15M"
                         elif w.get("moonbag") and t1_done:
                             def_reason = "TIME_6H"
-                        elif w.get("category") == "BREAKOUT":
+                        elif w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
                             def_reason = "TIME_30M"
                         else:
                             def_reason = "TIME_15M"
@@ -1228,7 +1426,7 @@ def main() -> None:
                             wk = w["key"]
                             if not open_by_w.get(wk):
                                 continue
-                            if w.get("category") == "BREAKOUT":
+                            if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
                                 maybe_sl_breakout(w, conns[wk], lat_conn, px_map, now_ts)
                             else:
                                 maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)))
@@ -1255,53 +1453,158 @@ def main() -> None:
                             freeze_ok = tmeta.get("freeze_revoked") in (1, True, "1", "true", "True")
                             if age_b is not None and age_b <= 8.5 and mint_ok and freeze_ok:
                                 vl_b = (last["vol5"] / sig_b["liq"]) if sig_b["liq"] > 0 else 0.0
+                                hour_it = datetime.fromtimestamp(now_ts, tz=ROME_TZ).hour
+                                if vl_b >= 1.0 and sig_b["buy_ratio"] <= 0.85:
+                                    if 6 <= hour_it < 12:
+                                        _record_near_miss(
+                                            "BREAKOUT", "NO_AM_06_12", addr, sym, now_ts,
+                                            entry_px=float(last.get("px") or 0.0), liq_usd=sig_b["liq"], vol5_usd=last["vol5"],
+                                            avg_trade=sig_b["avg_trade"], buy_ratio=sig_b["buy_ratio"], age_min=age_b, grads_1h=grads_1h,
+                                        )
+                                    if grads_1h < 25:
+                                        _record_near_miss(
+                                            "BREAKOUT", "GRAD_H_LT_25", addr, sym, now_ts,
+                                            entry_px=float(last.get("px") or 0.0), liq_usd=sig_b["liq"], vol5_usd=last["vol5"],
+                                            avg_trade=sig_b["avg_trade"], buy_ratio=sig_b["buy_ratio"], age_min=age_b, grads_1h=grads_1h,
+                                        )
                                 elig_b = []
+                                size_map_b: dict[str, float] = {}
                                 for w in WALLETS:
                                     if w.get("category") != "BREAKOUT" or not w.get("active", True):
                                         continue
                                     if w.get("clean") and (vl_b < 1.0 or sig_b["buy_ratio"] > 0.85):
                                         continue
+                                    if w.get("no_am") and 6 <= hour_it < 12:
+                                        continue
+                                    if w.get("size_mode") == "am_vl":
+                                        sz_w = 5.0 if (6 <= hour_it < 12) else (15.0 if vl_b >= 2.0 else 10.0)
+                                    else:
+                                        sz_w = 10.0
                                     c = conns[w["key"]]
-                                    if not c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c) >= 10.0:
+                                    if not c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c) >= sz_w:
                                         elig_b.append(w)
+                                        size_map_b[w["key"]] = sz_w
                                 if elig_b:
-                                    _execute_open_group(elig_b, conns, lat_conn, addr, sym, sig_b, last, now_ts, HOLD_SECONDS_BREAKOUT, grads_1h, avg_vol5_1h)
+                                    _execute_open_group(elig_b, conns, lat_conn, addr, sym, sig_b, last, now_ts, HOLD_SECONDS_BREAKOUT, grads_1h, avg_vol5_1h, size_map=size_map_b)
+                                if vl_b >= 1.0 and sig_b["buy_ratio"] <= 0.85 and addr not in _PENDING_CONFIRM:
+                                    has_c = any(
+                                        w.get("category") == "CONFIRM" and w.get("active", True)
+                                        and not conns[w["key"]].execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone()
+                                        and get_cash(conns[w["key"]]) >= 10.0
+                                        for w in WALLETS
+                                    )
+                                    if has_c and float(last.get("px") or 0.0) > 0:
+                                        _PENDING_CONFIRM[addr] = {"t0": now_ts, "px0": float(last["px"]), "sym": sym}
+                                        log(f"CONFIRM_QUEUE {sym} px0={float(last['px']):.8f} liq={sig_b['liq']:.0f}")
 
-                        # B) Motore FRENZY DP<=3m (F1 Trail25 / F3 Moonbag TR35 / F4 Clean TR35)
-                        ok_f3, sig_f3 = check_frenzy_signal(
+                        # B) Motore FRENZY 3.4 (F1/F3 Core Ver+Age>=10m | F2 NoAge | F4 NoVer)
+                        ok_f33, sig_f33 = check_frenzy_signal(
                             series, tmeta, start_ts, now_ts,
-                            req_dp=True, dp_max_sec=180.0, br_min=0.55, br_max=0.75, vl_min=0.0, mc_max=100000.0,
+                            req_dp=False, dp_max_sec=0.0, br_min=0.55, br_max=0.75, vl_min=0.0, mc_max=100000.0,
+                            liq_min=15000.0, avgtx_min=30.0, age_min=0.0, req_veritas=False, strict_rc=True,
                         )
-                        if ok_f3:
-                            elig_f3 = []
+                        if ok_f33:
+                            elig_f33 = []
                             for w in WALLETS:
                                 if w.get("category") != "FRENZY" or not w.get("active", True):
                                     continue
                                 fm = w.get("frenzy_mode")
-                                if fm not in ("dp3", "dp3_clean"):
-                                    continue
-                                if fm == "dp3_clean" and sig_f3["avg_trade"] < 30.0:
+                                if fm == "w33_core":
+                                    if not (sig_f33["veritas_ok"] and sig_f33["age"] >= 10.0):
+                                        continue
+                                elif fm == "w33_noage":
+                                    if not sig_f33["veritas_ok"]:
+                                        continue
+                                elif fm == "w33_nover":
+                                    if sig_f33["age"] < 10.0:
+                                        continue
+                                else:
                                     continue
                                 c = conns[w["key"]]
                                 if not c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c) >= 10.0:
-                                    elig_f3.append(w)
-                            if elig_f3:
-                                _execute_open_group(elig_f3, conns, lat_conn, addr, sym, sig_f3, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
+                                    elig_f33.append(w)
+                            if elig_f33:
+                                _execute_open_group(elig_f33, conns, lat_conn, addr, sym, sig_f33, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
 
-                        # C) Motore FRENZY Sniper (F2): DP<=5m + BR>=60% + V/L>=2x + MC<=120k + H15
-                        ok_f4, sig_f4 = check_frenzy_signal(
-                            series, tmeta, start_ts, now_ts,
-                            req_dp=True, dp_max_sec=300.0, br_min=0.60, br_max=1.01, vl_min=2.0, mc_max=120000.0,
-                        )
-                        if ok_f4:
-                            elig_sn = []
+                        # E) Motore BOOST (K1): has_boost + dt_boost<=120s + M/F OK + Age<=15m + Liq>=20k + BuyR>=55%
+                        if tmeta.get("has_boost") and tmeta.get("first_boost_utc"):
+                            fb_ts = pt.parse_ts(tmeta.get("first_boost_utc"))
+                            ts_last = float(last.get("ts") or 0.0)
+                            if fb_ts >= start_ts and 0.0 <= (now_ts - fb_ts) <= 120.0 and (now_ts - ts_last) <= 120.0:
+                                age_k = last.get("age")
+                                liq_k = float(last.get("liq") or 0.0)
+                                tx_k = float(last.get("txns5") or 0.0)
+                                br_k = (float(last.get("buys5") or 0.0) / tx_k) if tx_k > 0 else 0.0
+                                vol_k = float(last.get("vol5") or 0.0)
+                                mk_ok = tmeta.get("mint_revoked") in (1, True, "1", "true", "True")
+                                fk_ok = tmeta.get("freeze_revoked") in (1, True, "1", "true", "True")
+                                if mk_ok and fk_ok and age_k is not None and age_k <= 15.0 and liq_k >= 20000.0 and br_k >= 0.55:
+                                    elig_k = []
+                                    for w in WALLETS:
+                                        if w.get("category") == "BOOST" and w.get("active", True) and w.get("boost_mode", "young") == "young":
+                                            ck = conns[w["key"]]
+                                            if not ck.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(ck) >= 10.0:
+                                                elig_k.append(w)
+                                    if elig_k:
+                                        sig_k = {"liq": liq_k, "avg_trade": (vol_k / tx_k) if tx_k > 0 else 0.0, "buy_ratio": br_k}
+                                        _execute_open_group(elig_k, conns, lat_conn, addr, sym, sig_k, last, now_ts, HOLD_SECONDS_BREAKOUT, grads_1h, avg_vol5_1h)
+
+                        # E2) Motore BOOST Combo (K2): has_boost + dex_paid + dt<=180s + M/F OK + Liq>=20k + BuyR>=55%
+                        if tmeta.get("has_boost") and tmeta.get("first_boost_utc") and tmeta.get("dex_paid") and tmeta.get("first_dex_paid_utc"):
+                            fb_ts2 = pt.parse_ts(tmeta.get("first_boost_utc"))
+                            dp_ts2 = pt.parse_ts(tmeta.get("first_dex_paid_utc"))
+                            trig_ts2 = max(fb_ts2, dp_ts2)
+                            ts_last2 = float(last.get("ts") or 0.0)
+                            if fb_ts2 > 0.0 and dp_ts2 > 0.0 and trig_ts2 >= start_ts and 0.0 <= (now_ts - trig_ts2) <= 180.0 and (now_ts - ts_last2) <= 120.0:
+                                liq_k2 = float(last.get("liq") or 0.0)
+                                tx_k2 = float(last.get("txns5") or 0.0)
+                                br_k2 = (float(last.get("buys5") or 0.0) / tx_k2) if tx_k2 > 0 else 0.0
+                                vol_k2 = float(last.get("vol5") or 0.0)
+                                mk_ok2 = tmeta.get("mint_revoked") in (1, True, "1", "true", "True")
+                                fk_ok2 = tmeta.get("freeze_revoked") in (1, True, "1", "true", "True")
+                                if mk_ok2 and fk_ok2 and liq_k2 >= 20000.0 and br_k2 >= 0.55:
+                                    elig_k2 = []
+                                    for w in WALLETS:
+                                        if w.get("category") == "BOOST" and w.get("active", True) and w.get("boost_mode") == "combo":
+                                            ck2 = conns[w["key"]]
+                                            if not ck2.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(ck2) >= 10.0:
+                                                elig_k2.append(w)
+                                    if elig_k2:
+                                        sig_k2 = {"liq": liq_k2, "avg_trade": (vol_k2 / tx_k2) if tx_k2 > 0 else 0.0, "buy_ratio": br_k2}
+                                        _execute_open_group(elig_k2, conns, lat_conn, addr, sym, sig_k2, last, now_ts, HOLD_SECONDS_BREAKOUT, grads_1h, avg_vol5_1h)
+
+                    # D) Motore CONFIRM (C1): verifica coda t+3m (180s-240s)
+                    for c_addr, c_info in list(_PENDING_CONFIRM.items()):
+                        if _STOP_EVENT.is_set():
+                            break
+                        c_el = now_ts - c_info["t0"]
+                        if c_el > 240.0:
+                            _PENDING_CONFIRM.pop(c_addr, None)
+                            continue
+                        if c_el < 180.0:
+                            continue
+                        c_ser = by_token.get(c_addr)
+                        if not c_ser:
+                            continue
+                        c_last = c_ser[-1]
+                        c_px = float(c_last.get("px") or 0.0)
+                        c_liq = float(c_last.get("liq") or 0.0)
+                        c_tx = float(c_last.get("txns5") or 0.0)
+                        c_buys = float(c_last.get("buys5") or 0.0)
+                        c_vol = float(c_last.get("vol5") or 0.0)
+                        c_br = (c_buys / c_tx) if c_tx > 0 else 0.0
+                        c_chg = ((c_px / c_info["px0"]) - 1.0) if c_info["px0"] > 0 else -1.0
+                        if c_chg >= 0.05 and c_liq >= 25000.0 and 0.60 <= c_br <= 0.85:
+                            _PENDING_CONFIRM.pop(c_addr, None)
+                            elig_c = []
                             for w in WALLETS:
-                                if w.get("category") == "FRENZY" and w.get("active", True) and w.get("frenzy_mode") == "sniper":
-                                    c = conns[w["key"]]
-                                    if not c.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(c) >= 10.0:
-                                        elig_sn.append(w)
-                            if elig_sn:
-                                _execute_open_group(elig_sn, conns, lat_conn, addr, sym, sig_f4, last, now_ts, HOLD_SECONDS_FRENZY, grads_1h, avg_vol5_1h)
+                                if w.get("category") == "CONFIRM" and w.get("active", True):
+                                    cc = conns[w["key"]]
+                                    if not cc.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (c_addr,)).fetchone() and get_cash(cc) >= 10.0:
+                                        elig_c.append(w)
+                            if elig_c:
+                                sig_c = {"liq": c_liq, "avg_trade": (c_vol / c_tx) if c_tx > 0 else 0.0, "buy_ratio": c_br}
+                                _execute_open_group(elig_c, conns, lat_conn, c_addr, c_info["sym"], sig_c, c_last, now_ts, HOLD_SECONDS_BREAKOUT, grads_1h, avg_vol5_1h)
 
                 _flush_unified_closes(conns, now_ts)
 

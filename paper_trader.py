@@ -1819,8 +1819,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     f"• alpha_listener.py: {_proc_status('alpha_listener.py')}{_proc_uptime('alpha_listener.py')}\n"
                     f"──────────\n"
                     f"🗄️ <b>Database</b>\n"
-                    f"• <b>🌊 3.2</b>: {_wave2_dbs_info()}\n"
-                    f"• <b>Tick 🌊 3.2</b>: {_ticks_db_info()}\n"
+                    f"• <b>🌊 3.4</b>: {_wave2_dbs_info()}\n"
+                    f"• <b>Tick 🌊 3.4</b>: {_ticks_db_info()}\n"
                     f"• <b>Alpha Calls</b>: {alpha_db_str}\n"
                     f"• <b>memecoins.db</b>: {_last_snap_info(SOURCE_DB, schema)}\n"
                     f"• <b>Snapshot totali</b>: {_db_entries_approx(SOURCE_DB, schema)}\n"
@@ -1849,12 +1849,19 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram("📦 Creazione backup di codici e database in corso...")
                 threading.Thread(target=run_backup_task, kwargs={"is_auto": False}, daemon=True).start()
             elif text in ("/help", "help", "/aiuto", "aiuto"):
-                help_msg = chr(10).join(['<b>🌊 3.2 — STRATEGIE IN USO</b>', '──────────', '<b>🛡️ Base comune (10€ · Latenza 3s)</b>', '• Round-trip anti-honeypot Jupiter + conferma Jupiter sugli stop', '• Capitale iniziale: 1000€ per wallet', '', '<b>💎 Breakout (30m · SL -25% · BE +50%→+5%)</b>', '💎 <b>W1 [Breakout Core]</b> — N1 + SecOK · Liq $25k–$60k · AvgTx ≤ $300 · Age ≤ 15m', '🛡️ <b>W2 [Breakout Clean]</b> — Come W1 + Vol5/Liq ≥ 1x · BuyR ≤ 85%', '', '<b>🔥 Frenzy (15m · SL -20% · Liq ≥ $10k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $20–$120 · Px↑ · RC ≤ 15)</b>', '🔥 <b>W3 [Frenzy Trail25]</b> — DP ≤ 3m · BR 55–75% · MC ≤ $100k | Trail -25% (+35%)', '🎯 <b>W4 [Frenzy Sniper]</b> — DP ≤ 5m · BR ≥ 60% · V/L ≥ 2x · MC ≤ $120k | Hold 15m (no Trail)', '⚡ <b>W5 [Frenzy Raw · IN PAUSA]</b> — No DP · BR ≥ 60% · V/L ≥ 3x · MC ≤ $120k | Trail -25% (+35%)', '🌙 <b>W6 [Frenzy Moonbag]</b> — Come W3 | Se in profitto: incassa 75% + 25% libero fino a 6h', '☄️ <b>W7 [Moonbag TR35]</b> — Come W6 | 25% residuo con Trail -35%@+200%', '🧬 <b>W8 [Frenzy Clean TR35]</b> — Come W7 + filtro AvgTx ≥ $30'])
+                help_msg = chr(10).join(['<b>🌊 3.4 — STRATEGIE IN USO</b>', '──────────', '<b>🛡️ Base comune (10€ fissi · Latenza 3s)</b>', '• Round-trip anti-honeypot + conferma Jupiter sugli stop', '• Capitale iniziale: 1000€/wallet (B6 size variabile)', '', '<b>💎 Breakout (30m · Age ≤ 8.5m · M/F OK · Liq $25k–$60k · AvgTx ≤ $300 · SL -25% · BE +50%→+5%)</b>', '💎 <b>B1 [Core]</b> — N1 + filtri base', '🛡️ <b>B2 [Clean]</b> — B1 + VL ≥ 1x · BuyR ≤ 85%', '⚡ <b>B3 [BE35]</b> — B2 · BE +35%→+10%', '🌌 <b>B4 [Core No-AM]</b> — B1 · stop 06–12 IT', '🦉 <b>B5 [Clean No-AM]</b> — B2 · stop 06–12 IT', '⚖️ <b>B6 [VarSize]</b> — B2 · 5€ (06–12 IT) · 10€ (VL&lt;2x) · 15€ (VL≥2x)', '', '<b>🔎 Confirm &amp; 🚀 Boost (30m · SL -25% · BE +50%→+5%)</b>', '🔎 <b>C1 [Conf +3m]</b> — Da B2, entra a +3m se Px ≥ +5% · Liq ≥ $25k · BR 60–85%', '🚀 <b>K1 [Boost Young]</b> — Boost ≤ 2m · M/F · Age ≤ 15m · Liq ≥ $20k · BR ≥ 55%', '💥 <b>K2 [Combo DP+Boost]</b> — DP + Boost ≤ 3m · M/F · Liq ≥ $20k · BR ≥ 55%', '', '<b>🔥 Frenzy 3.4 (15m / MB 6h · SL -20% · Liq ≥ $15k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $30–$120 · BR 55–75% · MC ≤ $100k · Px↑ · RC ≤ 15 strict)</b>', '🔥 <b>F1 [3.4 15m]</b> — Veritas (T10 ≤ 25%, Ins ≤ 5%) + Age 10–30m | TR -25%@+35%', '☄️ <b>F3 [3.4 MB35]</b> — F1 | 75% + 25% MB (TR -35%@+200%, 6h)', '🎯 <b>F2 [3.4 NoAge]</b> — F3 senza pavimento Age (≤ 30m)', '🧬 <b>F4 [3.4 NoVer]</b> — F3 senza filtro Veritas', '', '📦 <i>Archivio (pausa): F5 (Raw) · F6 (Moonbag 6h)</i>'])
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui
                 op_txt, op_mk = wave2_ui.build_w2_open_message()
                 send_telegram(op_txt, reply_markup=op_mk)
+            elif text in ("/target", "/targets", "target", "targets"):
+                try:
+                    import importlib, check_milestones as _cm
+                    importlib.reload(_cm)
+                    send_telegram(_cm.build_target_message())
+                except Exception as _exc:
+                    send_telegram(f"⚠️ Errore /target: {_exc}")
             elif text.startswith("/compare") or text == "compare":
                 import wave2_ui
                 cmp_txt, cmp_mk = wave2_ui.build_w2_compare_message()

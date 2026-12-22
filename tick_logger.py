@@ -10,6 +10,8 @@ from wallets_config import PAPER_DBS
 TICKS_DB = "/home/azureuser/memecoin_bot/wave2_ticks.db"
 INTERVAL_SEC = 30.0
 POST_EXIT_SEC = 900.0
+NEAR_MISS_HOLD_SEC = 2100.0
+_LAST_VALID_PX: dict[str, float] = {}
 
 
 def init_ticks_db() -> sqlite3.Connection:
@@ -34,16 +36,97 @@ def init_ticks_db() -> sqlite3.Connection:
         )
         """
     )
+    existing = {r[1] for r in conn.execute("PRAGMA table_info(ticks)").fetchall()}
+    if "wallet_name" not in existing:
+        conn.execute("ALTER TABLE ticks ADD COLUMN wallet_name TEXT;")
+    if "is_outlier" not in existing:
+        conn.execute("ALTER TABLE ticks ADD COLUMN is_outlier INTEGER NOT NULL DEFAULT 0;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS near_miss (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            ts_sec REAL NOT NULL,
+            ts_utc TEXT NOT NULL,
+            source TEXT NOT NULL,
+            engine TEXT NOT NULL,
+            block_reason TEXT NOT NULL,
+            token TEXT NOT NULL,
+            symbol TEXT DEFAULT '',
+            entry_px REAL,
+            liq_usd REAL,
+            vol5_usd REAL,
+            avg_trade REAL,
+            buy_ratio REAL,
+            age_min REAL,
+            grads_1h INTEGER,
+            jup_impact_pct REAL,
+            jup_rt_spread_pct REAL
+        )
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS near_miss_ticks (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            nm_id INTEGER NOT NULL,
+            token TEXT NOT NULL,
+            ts_sec REAL NOT NULL,
+            ts_utc TEXT NOT NULL,
+            entry_px REAL,
+            price_usd REAL,
+            liq_usd REAL,
+            vol5_usd REAL,
+            buys5 INTEGER,
+            sells5 INTEGER,
+            mc_usd REAL,
+            is_outlier INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ticks_pos_ts ON ticks(pos_id, ts_sec);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_ticks_tok_ts ON ticks(token, ts_sec);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_nm_ts ON near_miss(ts_sec);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_nm_ticks_nm_ts ON near_miss_ticks(nm_id, ts_sec);")
     conn.commit()
     return conn
 
 
-def get_open_positions() -> list[tuple[int, str, float]]:
-    seen_tokens: set[str] = set()
+def _is_price_outlier(tok: str, entry_px: float, px: float, liq: float) -> int:
+    if px <= 0.0:
+        return 1
+    prev = _LAST_VALID_PX.get(tok, 0.0)
+    if prev > 0.0 and (px / prev > 10.0 or px / prev < 0.02):
+        return 1
+    if prev <= 0.0 and entry_px > 0.0 and (px / entry_px > 25.0):
+        return 1
+    if entry_px > 0.0 and (px / entry_px > 50.0) and liq < 2000.0:
+        return 1
+    _LAST_VALID_PX[tok] = px
+    return 0
+
+
+def get_recent_near_misses(tconn: sqlite3.Connection) -> list[tuple[int, str, float]]:
+    cutoff = time.time() - NEAR_MISS_HOLD_SEC
+    rows = tconn.execute(
+        "SELECT id, token, COALESCE(entry_px, 0.0) FROM near_miss WHERE ts_sec >= ? ORDER BY id DESC",
+        (cutoff,),
+    ).fetchall()
+    seen: set[str] = set()
     out: list[tuple[int, str, float]] = []
+    for nm_id, tok, epx in rows:
+        t_s = str(tok)
+        if t_s in seen:
+            continue
+        seen.add(t_s)
+        out.append((int(nm_id), t_s, float(epx or 0.0)))
+    return out
+
+
+def get_open_positions() -> list[tuple[int, str, float, str]]:
+    seen_tokens: set[str] = set()
+    out: list[tuple[int, str, float, str]] = []
     for offset, db_path in PAPER_DBS:
+        wname = os.path.basename(db_path).replace("wave2_", "").replace(".db", "").upper()
         if not os.path.exists(db_path):
             continue
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
@@ -71,7 +154,7 @@ def get_open_positions() -> list[tuple[int, str, float]]:
                 if tok in seen_tokens:
                     continue
                 seen_tokens.add(tok)
-                out.append((offset + int(r[0]), tok, float(r[2] or 0.0)))
+                out.append((offset + int(r[0]), tok, float(r[2] or 0.0), wname))
         finally:
             conn.close()
     return out
@@ -129,37 +212,63 @@ def main() -> None:
         t0 = time.monotonic()
         try:
             open_pos = get_open_positions()
-            if open_pos:
-                quotes = fetch_dexscreener([t for _, t, _ in open_pos])
+            recent_nm = get_recent_near_misses(tconn)
+            all_toks = [t for _, t, _, _ in open_pos] + [t for _, t, _ in recent_nm]
+            if all_toks:
+                quotes = fetch_dexscreener(all_toks)
                 now_dt = datetime.now(timezone.utc)
                 ts_sec = now_dt.timestamp()
                 ts_utc = now_dt.isoformat()
 
                 rows_to_insert = []
-                for pos_id, tok, entry_px in open_pos:
+                for pos_id, tok, entry_px, wname in open_pos:
                     q = quotes.get(tok)
                     if not q:
                         continue
-                    rows_to_insert.append(
-                        (
-                            pos_id, tok, ts_sec, ts_utc, entry_px,
-                            q["price_usd"], q["liq_usd"], q["vol5_usd"],
-                            q["buys5"], q["sells5"], q["mc_usd"], q["pair_addr"],
-                        )
-                    )
+                    out_flag = _is_price_outlier(tok, entry_px, q["price_usd"], q["liq_usd"])
+                    rows_to_insert.append((
+                        pos_id, tok, ts_sec, ts_utc, entry_px,
+                        q["price_usd"], q["liq_usd"], q["vol5_usd"],
+                        q["buys5"], q["sells5"], q["mc_usd"], q["pair_addr"],
+                        wname, out_flag,
+                    ))
+
+                nm_rows = []
+                for nm_id, tok, entry_px in recent_nm:
+                    q = quotes.get(tok)
+                    if not q:
+                        continue
+                    out_flag = _is_price_outlier(tok, entry_px, q["price_usd"], q["liq_usd"])
+                    nm_rows.append((
+                        nm_id, tok, ts_sec, ts_utc, entry_px,
+                        q["price_usd"], q["liq_usd"], q["vol5_usd"],
+                        q["buys5"], q["sells5"], q["mc_usd"], out_flag,
+                    ))
 
                 if rows_to_insert:
                     tconn.executemany(
                         """
                         INSERT INTO ticks (
                             pos_id, token, ts_sec, ts_utc, entry_px,
-                            price_usd, liq_usd, vol5_usd, buys5, sells5, mc_usd, pair_addr
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            price_usd, liq_usd, vol5_usd, buys5, sells5, mc_usd, pair_addr,
+                            wallet_name, is_outlier
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                         """,
                         rows_to_insert,
                     )
+                if nm_rows:
+                    tconn.executemany(
+                        """
+                        INSERT INTO near_miss_ticks (
+                            nm_id, token, ts_sec, ts_utc, entry_px,
+                            price_usd, liq_usd, vol5_usd, buys5, sells5, mc_usd, is_outlier
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        nm_rows,
+                    )
+                if rows_to_insert or nm_rows:
                     tconn.commit()
-                    print(f"[{ts_utc[:19]}] Salvati {len(rows_to_insert)} tick (posizioni aperte: {len(open_pos)}).", flush=True)
+                    print(f"[{ts_utc[:19]}] Salvati {len(rows_to_insert)} tick + {len(nm_rows)} nm_tick (open={len(open_pos)}, nm={len(recent_nm)}).", flush=True)
         except Exception as exc:
             print(f"[ERRORE] {exc}", flush=True)
             import html

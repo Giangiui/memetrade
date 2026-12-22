@@ -14,16 +14,24 @@ NL = chr(10)
 
 # Soglie target per il prossimo ciclo di analisi
 TARGETS = [
-    {"key": "B2", "icon": "🛡️", "name": "Breakout Clean v2 (age<=8.5m)", "db": "wave2_w2.db", "wallet": None, "target": 30},
-    {"key": "B3", "icon": "⚡", "name": "Breakout BE35 (+10%@+35%)",     "db": "wave2_b3.db", "wallet": None, "target": 15},
-    {"key": "F2", "icon": "🎯", "name": "Frenzy Sniper (ex W4)",         "db": "wave2_w4.db", "wallet": None, "target": 15},
-    {"key": "F3", "icon": "☄️", "name": "Moonbag TR35 (ex W7)",          "db": "wave2_w7.db", "wallet": None, "target": 25},
-    {"key": "F4", "icon": "🧬", "name": "Frenzy Clean (ex W8)",          "db": "wave2_w8.db", "wallet": None, "target": 15},
-    {"key": "W_VERITAS_CLEAN", "icon": "🧼", "name": "Veritas v2 (CLEAN/BE/FAST)", "db": "alpha_paper.db", "wallet": "W_VERITAS_CLEAN", "target": 15},
-    {"key": "W_SNOW_T18", "icon": "🧪", "name": "Sn0wiper T18 (t10 18-25%)", "db": "alpha_paper.db", "wallet": "W_SNOW_T18", "target": 25},
-    {"key": "W_SNOW_T18_SW", "icon": "🎯", "name": "Sn0wiper T18+SW (sw>=1, MC<=38k)", "db": "alpha_paper.db", "wallet": "W_SNOW_T18_SW", "target": 15},
+    # --- GATE V4 (Alpha) ---
+    {'key': 'W_VERITAS_CLEAN', 'group': 'gate', 'icon': '🧼', 'name': 'Veritas v2 (CLEAN/BE/FAST)', 'db': 'alpha_paper.db', 'wallet': 'W_VERITAS_CLEAN', 'target': 15},
+    # --- NUOVI MOTORI & A/B ---
+    {'key': 'W_SNOW_S70_20', 'group': 'lab', 'icon': '🧪', 'name': 'Sn0wiper S70 Imp<=2%', 'db': 'alpha_paper.db', 'wallet': 'W_SNOW_S70_20', 'target': 20},
+    {'key': 'W_SNOW_S70_25', 'group': 'lab', 'icon': '🎯', 'name': 'Sn0wiper S70 Imp<=2.5%', 'db': 'alpha_paper.db', 'wallet': 'W_SNOW_S70_25', 'target': 20},
+    {'key': 'W_SNOW_S70_GH25', 'group': 'lab', 'icon': '🌊', 'name': 'Sn0wiper S70 Imp<=2.5% GH>=25', 'db': 'alpha_paper.db', 'wallet': 'W_SNOW_S70_GH25', 'target': 20},
+    {'key': 'W_SNOW_T18_GH25', 'group': 'lab', 'icon': '📈', 'name': 'Sn0wiper T18 Imp<=2.5% GH>=25', 'db': 'alpha_paper.db', 'wallet': 'W_SNOW_T18_GH25', 'target': 20},
+    {'key': 'W_SNOW_T18_CONF', 'group': 'lab', 'icon': '🔗', 'name': 'Sn0wiper T18 CONF (VL<2+GH>=25)', 'db': 'alpha_paper.db', 'wallet': 'W_SNOW_T18_CONF', 'target': 20},
+    {'key': 'F3', 'group': 'lab', 'icon': '☄️', 'name': 'Frenzy 3.4 MB35 (chk 10t)', 'db': 'wave2_w7.db', 'wallet': None, 'target': 10},
+    {'key': 'B2', 'group': 'lab', 'icon': '🛡️', 'name': 'Breakout Clean (age<=8.5m)', 'db': 'wave2_w2.db', 'wallet': None, 'target': 30},
+    {'key': 'B3', 'group': 'lab', 'icon': '⚡', 'name': 'Breakout BE35 (+10%@+35%)', 'db': 'wave2_b3.db', 'wallet': None, 'target': 15},
+    {'key': 'B4', 'group': 'lab', 'icon': '🌌', 'name': 'Breakout Core No-AM', 'db': 'wave2_b4.db', 'wallet': None, 'target': 15},
+    {'key': 'B5', 'group': 'lab', 'icon': '🦉', 'name': 'Breakout Clean No-AM', 'db': 'wave2_b5.db', 'wallet': None, 'target': 15},
+    {'key': 'B6', 'group': 'lab', 'icon': '⚖️', 'name': 'Breakout Clean VarSize', 'db': 'wave2_b6.db', 'wallet': None, 'target': 20},
+    {'key': 'C1', 'group': 'lab', 'icon': '🔎', 'name': 'Breakout Conf +3m (chk 10t)', 'db': 'wave2_c1.db', 'wallet': None, 'target': 10},
+    {'key': 'K1', 'group': 'lab', 'icon': '🚀', 'name': 'Boost Young (chk 10t)', 'db': 'wave2_k1.db', 'wallet': None, 'target': 10},
+    {'key': 'K2', 'group': 'lab', 'icon': '💥', 'name': 'Combo DP+Boost (chk 10t)', 'db': 'wave2_k2.db', 'wallet': None, 'target': 10},
 ]
-
 
 def load_tg_creds():
     try:
@@ -117,21 +125,44 @@ def format_message(statuses, newly_hit, trigger_all, now_s, test_prefix=False):
             lines.append(f"✅ {t['icon']} <b>{k}</b> · <b>{n}/{t['target']}t</b> | {nm}")
         lines.append("")
 
-    lines.append("📋 <b>Stato Target:</b>")
-    ready = 0
-    for t, n, hit in statuses:
-        if hit:
-            ready += 1
-        st_ic = "✅" if hit else "⏳"
-        k = html.escape(t["key"])
-        nm = html.escape(t["name"])
-        lines.append(f"{st_ic} {t['icon']} <b>{k}</b> · {n}/{t['target']}t | {nm}")
+    gate = [x for x in statuses if x[0].get("group") == "gate"]
+    lab = [x for x in statuses if x[0].get("group") != "gate"]
 
-    lines.append("")
+    def _add_section(title, items):
+        if not items:
+            return
+        lines.append(title)
+        for t, n, hit in items:
+            st_ic = "✅" if hit else "⏳"
+            k = html.escape(t["key"])
+            nm = html.escape(t["name"])
+            lines.append(f"{st_ic} {t['icon']} <b>{k}</b> · {n}/{t['target']}t | {nm}")
+        lines.append("")
+
+    _add_section("🚦 <b>Gate v4 (Alpha):</b>", gate)
+    _add_section("🧪 <b>Nuovi motori &amp; A/B:</b>", lab)
+
+    gate_ready = sum(1 for _, _, hit in gate if hit)
+    tot_ready = sum(1 for _, _, hit in statuses if hit)
     if trigger_all:
         lines.append("🚀 <b>Tutti i target raggiunti: pronto per il Master Prompt!</b>")
-    lines.append(f"📌 Pronti: <b>{ready}/{len(statuses)}</b> | 🕒 {now_s}")
+    elif gate and gate_ready == len(gate):
+        lines.append("🚦 <b>Gate v4 completo: pronto per il passaggio a v4!</b>")
+    lines.append(f"🚦 Gate v4: <b>{gate_ready}/{len(gate)}</b> | 📌 Totale: <b>{tot_ready}/{len(statuses)}</b> | 🕒 {now_s}")
     return NL.join(lines)
+
+
+def build_target_message():
+    statuses = []
+    all_hit = True
+    for t in TARGETS:
+        n = count_closed(t["db"], t["wallet"])
+        hit = n >= t["target"]
+        if not hit:
+            all_hit = False
+        statuses.append((t, n, hit))
+    now_s = datetime.datetime.now().strftime("%d/%m %H:%M")
+    return format_message(statuses, [], all_hit, now_s, test_prefix=False)
 
 
 def main():
