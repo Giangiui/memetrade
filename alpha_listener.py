@@ -27,13 +27,21 @@ DEDUP_WINDOW_SEC = 6 * 3600
 # Soglie alert salita: +100% (2x), +200% (3x), +400% (5x), +900% (10x)
 ALERT_MILESTONES = [2.0, 3.0, 5.0, 10.0]
 
-TOP_CALLERS = {
-    154371793: "sabosabo12",
-    636608960: "cappell0",
-    549338525: "cris777722",
-    165490894: "redmario90",
-    2047244644: "manudanco",
-}
+# Telegram user id -> label, from alpha.env: TOP_CALLERS=123456:handle,789012:other (filled in main()).
+TOP_CALLERS: dict[int, str] = {}
+
+
+def parse_top_callers(raw: str) -> dict[int, str]:
+    out: dict[int, str] = {}
+    for part in (raw or "").strip().strip('"').strip("'").split(","):
+        uid, sep, name = part.partition(":")
+        if not sep:
+            continue
+        try:
+            out[int(uid.strip())] = name.strip()
+        except ValueError:
+            continue
+    return out
 
 JUP_URLS = [
     "https://lite-api.jup.ag/swap/v1/quote",
@@ -517,6 +525,10 @@ async def main():
     snow_chat_id = int(env.get("SNOW_CHAT_ID", "0"))
     veritas_chat_id = int(env.get("VERITAS_CHAT_ID", "0"))
     target_chats = [chat_id] + ([snow_chat_id] if snow_chat_id else []) + ([veritas_chat_id] if veritas_chat_id else [])
+
+    TOP_CALLERS.update(parse_top_callers(env.get("TOP_CALLERS", "")))
+    if not TOP_CALLERS:
+        log("ATTENZIONE: TOP_CALLERS assente o vuoto in alpha.env: nessuna call sarà marcata TOP.")
 
     conn = init_db()
     client = TelegramClient(StringSession(session_str), api_id, api_hash)

@@ -1,5 +1,6 @@
 import glob
 import importlib
+import json
 import os
 import py_compile
 import sqlite3
@@ -172,6 +173,69 @@ class TestSignalAndParsers(unittest.TestCase):
 
         msg_bad_db = sys_commands.build_sql_message("unknown_db SELECT 1")
         self.assertIn("Uso:", msg_bad_db)
+
+
+class TestOpsAlerts(unittest.TestCase):
+    def setUp(self) -> None:
+        import tg_alerts
+
+        self.tga = tg_alerts
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state_file = os.path.join(tmp.name, "bot_alert_state.json")
+        for p in (
+            mock.patch.object(tg_alerts, "STATE_FILE", self.state_file),
+            mock.patch.object(tg_alerts, "_load_tg_creds", return_value=("tok", "chat")),
+            mock.patch.object(tg_alerts.time, "sleep"),
+        ):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_cooldown_and_recovery_persist_in_state_file(self) -> None:
+        ok = mock.Mock(ok=True, status_code=200, text="{}")
+        with mock.patch.object(self.tga.requests, "post", return_value=ok) as post:
+            self.assertTrue(self.tga.send_alert("svc_x", "down", cooldown_sec=900))
+            self.assertFalse(self.tga.send_alert("svc_x", "down", cooldown_sec=900))
+            self.assertEqual(post.call_count, 1)
+            with open(self.state_file, encoding="utf-8") as f:
+                self.assertTrue(json.load(f)["svc_x"]["active"])
+            self.tga.clear_alert("svc_x", "up")
+            self.assertEqual(post.call_count, 2)
+            self.assertEqual(post.call_args.kwargs["json"]["text"], "up")
+        with open(self.state_file, encoding="utf-8") as f:
+            self.assertFalse(json.load(f)["svc_x"]["active"])
+        self.assertEqual([n for n in os.listdir(os.path.dirname(self.state_file)) if n.endswith(".tmp")], [])
+
+    def test_alert_with_bad_html_is_sent_as_text(self) -> None:
+        bad = mock.Mock(ok=False, status_code=400, text='{"description":"Bad Request: can\'t parse entities"}')
+        ok = mock.Mock(ok=True, status_code=200, text="{}")
+        with mock.patch.object(self.tga.requests, "post", side_effect=[bad, ok]) as post:
+            self.assertTrue(self.tga.send_alert("db_err", "<b>ERRORE</b> <code>File <stdin> &amp;</code>"))
+        second = post.call_args_list[1].kwargs["json"]
+        self.assertNotIn("parse_mode", second)
+        self.assertEqual(second["text"], "ERRORE File  &")
+
+    def test_top_callers_parsing(self) -> None:
+        if "telethon" not in sys.modules:
+            try:
+                importlib.import_module("telethon")
+            except ModuleNotFoundError:
+                tl = types.ModuleType("telethon")
+                tl.TelegramClient = object
+                tl.events = types.SimpleNamespace(NewMessage=object, MessageEdited=object)
+                ts = types.ModuleType("telethon.sessions")
+                ts.StringSession = object
+                sys.modules.update({"telethon": tl, "telethon.sessions": ts})
+        al = importlib.import_module("alpha_listener")
+        self.assertEqual(al.parse_top_callers('"123:alice, 456:bob,bad,x:y"'), {123: "alice", 456: "bob"})
+        self.assertEqual(al.parse_top_callers(""), {})
+
+    def test_watchdog_import_has_no_side_effects(self) -> None:
+        sys.modules.pop("bot_watchdog", None)
+        with mock.patch("subprocess.run") as run, mock.patch.object(self.tga, "send_alert") as alert:
+            importlib.import_module("bot_watchdog")
+        run.assert_not_called()
+        alert.assert_not_called()
 
 
 class TestWave2TransactionsAndResilience(unittest.TestCase):

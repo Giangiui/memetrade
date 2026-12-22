@@ -24,5 +24,10 @@ venv/
 # Runtime state & archives
 tg_last_seen.json
 milestone_state.json
+bot_alert_state.json
+bot_alert_state.json.*
+.last_recap_day
+.last_backup_day
+*.tmp
 backups/
 archive_*/
