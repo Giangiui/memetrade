@@ -224,13 +224,14 @@ def parse_snowiper_meta(text: str) -> dict:
     m_sc = re.search(r"(\d+)/100", text)
     m_t10 = re.search(r"top10\s+(\d+(?:\.\d+)?)%", text, re.I)
     m_dev = re.search(r"dev\s+(\d+(?:\.\d+)?)%", text, re.I)
-    m_sw = re.search(r"smart wallet\s+(\d+)", text, re.I)
+    # "smart wallet 15 (at call 2)" after Sn0wiper's live edits: the value at call time wins
+    m_sw = re.search(r"smart wallet\s+(\d+)(?:\s*\(at call\s+(\d+)\))?", text, re.I)
     return {
         "snow_score": float(m_sc.group(1)) if m_sc else None,
         "snow_is_bc": 1 if "bonding curve" in text.lower() else 0,
         "snow_top10": float(m_t10.group(1)) if m_t10 else None,
         "snow_dev": float(m_dev.group(1)) if m_dev else None,
-        "snow_sw": int(m_sw.group(1)) if m_sw else None,
+        "snow_sw": int(m_sw.group(2) or m_sw.group(1)) if m_sw else None,
     }
 
 
@@ -305,12 +306,14 @@ def parse_veritas_meta(text: str) -> tuple[str | None, dict]:
         mint = cands[0] if cands else None
     if not mint:
         return None, {}
-    m_t10 = re.search(r"Top10\s+(\d+(?:\.\d+)?)%", text, re.I)
-    m_bnd = re.search(r"Bundler\s+(\d+(?:\.\d+)?)%", text, re.I)
-    m_bot = re.search(r"Bot\s+(\d+(?:\.\d+)?)%", text, re.I)
-    m_frs = re.search(r"Fresh\s+(\d+(?:\.\d+)?)%", text, re.I)
-    m_dvl = re.search(r"Dev-linked wallets\s+(\d+(?:\.\d+)?)%", text, re.I)
-    m_smt = re.search(r"Smart\s+(\d+)", text, re.I)
+    # Veritas' rich_message tables flatten to "Top10 | 19%"; plain text reads "Top10 19%"
+    sep = r"\s*(?:\|\s*)?"
+    m_t10 = re.search(rf"Top10{sep}(\d+(?:\.\d+)?)%", text, re.I)
+    m_bnd = re.search(rf"Bundler{sep}(\d+(?:\.\d+)?)%", text, re.I)
+    m_bot = re.search(rf"\bBot{sep}(\d+(?:\.\d+)?)%", text, re.I)
+    m_frs = re.search(rf"Fresh{sep}(\d+(?:\.\d+)?)%", text, re.I)
+    m_dvl = re.search(rf"Dev-linked wallets{sep}(\d+(?:\.\d+)?)%", text, re.I)
+    m_smt = re.search(rf"\bSmart{sep}(\d+)\b", text, re.I)
     m_img = re.search(r"Image:\s*(Original|(\d+)\s*copies)", text, re.I)
     img_copies = None
     if m_img:
