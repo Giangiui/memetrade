@@ -239,7 +239,7 @@ class TestPnlAndSignalMath(unittest.TestCase):
             rows, {"W_SNOW_S70_20": "S70_20", "W_VERITAS_PTP": "PTP"}, True, True,
             {"W_SNOW_S70_20", "W_VERITAS_PTP"}, now_ts,
         ))
-        self.assertIn("[S70_20] <b>SNW</b> · <b>2.00x</b> (+8.0€)", out)
+        self.assertIn("[S70_20] <b>SNW</b> · <b>2.00x</b> (+8.0€) · TP2✅", out)
         self.assertIn("[PTP] <b>VER</b> · <b>2.00x</b> (+10.0€)", out)
 
 

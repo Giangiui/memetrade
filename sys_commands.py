@@ -672,9 +672,10 @@ def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp
                 tp2 = int(r["tp2_done"] or 0) if "tp2_done" in r.keys() else 0
                 rem_frac = 0.3 if tp2 else 0.6
             else:
+                tp2 = 0
                 rem_frac = 0.5
             pnl_now = real + (lm - 1.0) * (sz * rem_frac)
-            tp1_s = " · TP1✅"
+            tp1_s = " · TP2✅" if tp2 else " · TP1✅"
         else:
             pnl_now = (lm - 1.0) * sz
             tp1_s = ""
