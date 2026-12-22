@@ -1861,6 +1861,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     f"• tick_logger.py: {_proc_status('tick_logger.py')}{_proc_uptime('tick_logger.py')}\n"
                     f"• telegram_bot.py: {_proc_status('telegram_bot.py')} (up {up_h}h {up_m}m)\n"
                     f"• alpha_listener.py: {_proc_status('alpha_listener.py')}{_proc_uptime('alpha_listener.py')}\n"
+                    f"• alpha_paper_wallet.py: {_proc_status('alpha_paper_wallet.py')}{_proc_uptime('alpha_paper_wallet.py')}\n"
                     f"──────────\n"
                     f"🗄️ <b>Database</b>\n"
                     f"• <b>🌊 3.4</b>: {_wave2_dbs_info()}\n"
