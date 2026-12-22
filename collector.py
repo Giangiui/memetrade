@@ -255,6 +255,7 @@ def init_db():
 
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_token_time ON snapshots(token_address, collected_at_utc);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_collected_at ON snapshots(collected_at_utc);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_first_seen ON tokens(first_seen_utc);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_active_due ON tokens(status, next_snapshot_at);")
     conn.commit()
     return conn

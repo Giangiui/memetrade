@@ -127,6 +127,7 @@ def ensure_tables(cur):
             notes TEXT
         )
     """)
+    cur.execute("CREATE INDEX IF NOT EXISTS idx_smart_signals_token ON smart_signals(token_address)")
     cur.execute("""
         CREATE TABLE IF NOT EXISTS dev_profiles (
             deployer_wallet TEXT PRIMARY KEY,

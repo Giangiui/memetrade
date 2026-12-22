@@ -174,6 +174,54 @@ class TestSignalAndParsers(unittest.TestCase):
         self.assertIn("Uso:", msg_bad_db)
 
 
+class TestSecondaryScripts(unittest.TestCase):
+    def test_every_root_module_imports(self) -> None:
+        # py_compile does not catch a broken "from x import y"; importing does.
+        import tg_alerts
+
+        if "telethon" not in sys.modules:
+            try:
+                importlib.import_module("telethon")
+            except ModuleNotFoundError:
+                tl = types.ModuleType("telethon")
+                tl.TelegramClient = object
+                tl.events = types.SimpleNamespace(NewMessage=object, MessageEdited=object)
+                ts = types.ModuleType("telethon.sessions")
+                ts.StringSession = object
+                sys.modules.update({"telethon": tl, "telethon.sessions": ts})
+        names = sorted(os.path.basename(p)[:-3] for p in glob.glob(os.path.join(ROOT_DIR, "*.py")))
+        with mock.patch("subprocess.run", return_value=mock.Mock(stdout="active", returncode=0)), \
+             mock.patch.object(tg_alerts, "send_alert"), mock.patch.object(tg_alerts, "clear_alert"):
+            for name in names:
+                with self.subTest(module=name):
+                    importlib.import_module(name)
+
+    def test_daily_counts_tokens_of_the_rome_day(self) -> None:
+        import daily_report
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = os.path.join(tmp.name, "memecoins.db")
+        conn = sqlite3.connect(db)
+        conn.execute("CREATE TABLE tokens (token_address TEXT, symbol TEXT, source TEXT, first_seen_utc TEXT)")
+        conn.execute("CREATE INDEX idx_tokens_first_seen ON tokens(first_seen_utc)")
+        conn.execute("CREATE TABLE snapshots (token_address TEXT, collected_at_utc TEXT, price_usd REAL, liquidity_usd REAL)")
+        # 22/12 in Europe/Rome (UTC+1) is [2026-12-21T23:00Z, 2026-12-22T23:00Z)
+        for addr, fs in (("Prev", "2026-12-21T22:59:59.999999+00:00"), ("In1", "2026-12-21T23:00:00+00:00"),
+                         ("In2", "2026-12-22T22:59:59.500000+00:00"), ("Next", "2026-12-22T23:00:00+00:00")):
+            conn.execute("INSERT INTO tokens VALUES (?, ?, 'pumpfun_grad', ?)", (addr, addr, fs))
+        conn.commit()
+        plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT token_address FROM tokens WHERE first_seen_utc >= ? AND first_seen_utc < ?",
+            ("a", "b"),
+        ).fetchall()
+        conn.close()
+        self.assertIn("idx_tokens_first_seen", str(plan))
+        with mock.patch.object(daily_report, "MEME_DB", db), mock.patch.object(daily_report, "WALLETS", []):
+            msg, _ = daily_report.build_daily_view("2026-12-22")
+        self.assertIn("Entrate: <b>2</b>", msg)
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
