@@ -147,6 +147,7 @@ class TestSnowiperSamples(unittest.TestCase):
             "snow_is_pack": 1,
             "snow_is_dangerous": 0,
             "snow_note": "✅ bought by the bot",
+            "snow_top_reasons": "🎤 KOL in + 📈 trending + 💯 high score",
         })
         self.assertEqual(self.al.extract_mints(SNOW_GRADUATED), ["FmfvfVzs34gWQgCQ2w4qdP8ZBX9JvS3fPFJawJJJ6Ler"])
 
@@ -185,14 +186,67 @@ class TestSnowiperSamples(unittest.TestCase):
              mock.patch.object(self.al, "fetch_rugcheck", return_value=(10.0, "")):
             conn = self.al.init_db()
             try:
-                asyncio.run(self.al._handle_mint(conn, -1001, 1762, -1001, "sn0wiper", mint, 1700000000.0, snow_meta=sm))
+                asyncio.run(self.al._handle_mint(conn, -1001, 1762, -1001, "sn0wiper", mint, 1700000000.0, snow_meta=sm, raw_text=SNOW_GRADUATED))
                 row = conn.execute(
-                    "SELECT snow_score, snow_call_type, snow_is_top, snow_is_pack, snow_is_dangerous, snow_note FROM calls WHERE mint=?",
+                    "SELECT tg_msg_id, snow_score, snow_call_type, snow_is_top, snow_is_pack, snow_is_dangerous, snow_note, snow_top_ts, snow_top_reasons, raw_text FROM calls WHERE mint=?",
                     (mint,),
                 ).fetchone()
             finally:
                 conn.close()
-        self.assertEqual(row, (74.0, "CALL", 1, 1, 0, "✅ bought by the bot"))
+        self.assertEqual(row[:9], (1762, 74.0, "CALL", 1, 1, 0, "✅ bought by the bot", 1700000000.0, "🎤 KOL in + 📈 trending + 💯 high score"))
+        self.assertIn("SN0WIPER RADAR", row[9])
+
+    def test_snow_replies_update_events_and_call_telemetry_without_new_calls(self) -> None:
+        import asyncio
+        import tempfile
+        from unittest import mock
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_path = os.path.join(tmp.name, "alpha_calls.db")
+        # Call without TOP CALL at open time
+        base_call = SNOW_BONDING.replace("💧 bonding curve · pump.fun", "💧 liquidity $25k · pump.fun")
+        sm = self.al.parse_snowiper_meta(base_call)
+        mint = self.al.extract_mints(base_call)[0]
+        with mock.patch.object(self.al, "DB_PATH", db_path), \
+             mock.patch.object(self.al, "LATENCY_DELAY_SEC", 0), \
+             mock.patch.object(self.al, "jupiter_quote", return_value={"outAmount": "1000000", "priceImpactPct": "0.01"}), \
+             mock.patch.object(self.al, "fetch_dexscreener", return_value={"symbol": "HYG", "dex": "pumpswap", "px": 0.01, "liq": 25000.0, "mc": 25000.0, "vol5": 1000.0}), \
+             mock.patch.object(self.al, "fetch_rugcheck", return_value=(10.0, "")):
+            conn = self.al.init_db()
+            try:
+                asyncio.run(self.al._handle_mint(conn, -1001, 2000, -1001, "sn0wiper", mint, 1700000000.0, snow_meta=sm, raw_text=base_call))
+                # 1) TOP CALL reply
+                cid, info = self.al.record_snowiper_reply(
+                    conn, -1001, 2001, 2000,
+                    "🔥 TOP CALL · $HYG · 🐺 strong pack + 🎤 KOL in",
+                    1700000120.0,
+                )
+                self.assertEqual(info["event_type"], "TOP_CALL")
+                self.assertIsNotNone(cid)
+                # Second TOP CALL reply must NOT overwrite snow_top_ts
+                self.al.record_snowiper_reply(conn, -1001, 2002, 2000, "🔥 TOP CALL · $HYG · extra reason", 1700000300.0)
+                # 2) Milestone 2x in 10m, then 5x in 2h, then out-of-order 3x (ignored for max)
+                self.al.record_snowiper_reply(conn, -1001, 2003, 2000, SNOW_UPDATE, 1700000600.0)
+                self.al.record_snowiper_reply(conn, -1001, 2004, 2000, "🚀 $HYG 5x since the call\nMC $15k → $75k in 2h", 1700007200.0)
+                self.al.record_snowiper_reply(conn, -1001, 2005, 2000, "🚀 $HYG 3x since the call\nMC $15k → $45k in 30m", 1700007300.0)
+                # 3) PACK_CALL reply + OTHER reply on unknown msg_id
+                self.al.record_snowiper_reply(conn, -1001, 2006, 2000, "🐺 PACK CALL · 3 smart bought", 1700007400.0)
+                cid_other, info_other = self.al.record_snowiper_reply(conn, -1001, 2007, 9999, "✅ $X · CALL confirmed · MC $50k", 1700007500.0)
+                self.assertIsNone(cid_other)
+                self.assertEqual(info_other["event_type"], "OTHER")
+
+                n_calls = conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
+                n_events = conn.execute("SELECT COUNT(*) FROM snow_events").fetchone()[0]
+                call_row = conn.execute(
+                    "SELECT snow_is_top, snow_top_ts, snow_top_reasons, snow_max_milestone_x, snow_max_milestone_min FROM calls WHERE id=?",
+                    (cid,),
+                ).fetchone()
+            finally:
+                conn.close()
+        self.assertEqual(n_calls, 1)
+        self.assertEqual(n_events, 7)
+        self.assertEqual(call_row, (1, 1700000120.0, "extra reason", 5.0, 120.0))
 
 
 class TestVeritasSamples(unittest.TestCase):
