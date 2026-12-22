@@ -362,6 +362,29 @@ class TestAlphaVerified(unittest.TestCase):
         row = self.conn.execute("SELECT m5_mult, h2_mult, h4_mult, peak_mult FROM calls").fetchone()
         self.assertEqual(row, (None, None, None, 2.0))
 
+    def test_tracker_rugged_pool_is_zero_not_stale_price(self) -> None:
+        import asyncio
+
+        for msg_id, dex in ((1, "pumpswap"), (2, "")):
+            self.conn.execute(
+                "INSERT INTO calls(call_ts, chat_id, msg_id, sender_username, mint, dex, entry_jup_ok, entry_tok_raw, "
+                "entry_px_dex, last_check_ts) VALUES (?, -5, ?, 'someone', ?, ?, 1, 1000, 1.0, 0)",
+                (time.time() - 600, msg_id, f"{self.MINT[:-1]}{msg_id}", dex),
+            )
+        self.conn.commit()
+
+        class Stop(Exception):
+            pass
+
+        stale = {"symbol": "A", "dex": "pumpswap", "px": 0.8, "liq": 120.0, "mc": 1.0, "vol5": 0.0}
+        with mock.patch.object(self.al, "jupiter_quote", return_value=None), \
+             mock.patch.object(self.al, "fetch_dexscreener", return_value=stale), \
+             mock.patch.object(self.al.asyncio, "sleep", side_effect=Stop()):
+            with self.assertRaises(Stop):
+                asyncio.run(self.al.tracker_loop(self.conn))
+        got = dict(self.conn.execute("SELECT msg_id, last_mult FROM calls").fetchall())
+        self.assertEqual(got, {1: 0.0, 2: 0.8})  # pool call -> 0x; bonding-curve call keeps the DexScreener ratio
+
     def test_dexscreener_uses_pairs_of_the_mint(self) -> None:
         pairs = {"pairs": [
             {"chainId": "solana", "baseToken": {"address": "Other"}, "quoteToken": {"address": self.MINT},

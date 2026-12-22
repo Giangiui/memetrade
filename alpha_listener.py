@@ -432,7 +432,7 @@ async def tracker_loop(conn: sqlite3.Connection):
                 "SELECT id, call_ts, sender_username, is_top_caller, mint, symbol, "
                 "entry_jup_ok, entry_tok_raw, entry_px_dex, entry_mc, "
                 "m5_mult, m15_mult, m30_mult, m60_mult, h2_mult, h4_mult, h12_mult, h24_mult, "
-                "peak_mult, peak_min, last_check_ts, COALESCE(alerted_mult, 1.0) "
+                "peak_mult, peak_min, last_check_ts, COALESCE(alerted_mult, 1.0), COALESCE(dex, '') "
                 "FROM calls WHERE status='TRACKING'"
             ).fetchall()
 
@@ -441,7 +441,7 @@ async def tracker_loop(conn: sqlite3.Connection):
                     cid, call_ts, usr, is_top, mint, sym,
                     jup_ok, tok_raw, entry_px, entry_mc,
                     m5, m15, m30, m60, h2, h4, h12, h24,
-                    peak_m, peak_min, last_chk, alerted_m,
+                    peak_m, peak_min, last_chk, alerted_m, entry_dex,
                 ) = r
                 age_min = (now_ts - call_ts) / 60.0
 
@@ -464,7 +464,10 @@ async def tracker_loop(conn: sqlite3.Connection):
 
                 if mult is None and entry_px and entry_px > 0:
                     dex = await asyncio.to_thread(fetch_dexscreener, mint)
-                    if dex and dex.get("px", 0) > 0:
+                    on_curve = (entry_dex or "").lower() in ("", "bonding", "pumpfun")
+                    if dex and not on_curve and dex.get("liq", 0) < 500:
+                        mult = 0.0  # rugged pool: a price DexScreener still shows is stale
+                    elif dex and dex.get("px", 0) > 0:
                         mult = dex["px"] / entry_px
                     elif dex and dex.get("liq", 0) < 500:
                         mult = 0.0
