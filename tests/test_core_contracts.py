@@ -185,11 +185,131 @@ class TestWave2TransactionsAndResilience(unittest.TestCase):
         self.wcfg = {"key": "TEST_W", "category": "FRENZY", "moonbag": True}
 
     def tearDown(self) -> None:
-        for k in list(self.w2._CLOSE_RETRY_STATE.keys()):
-            if k[0] == "TEST_W":
-                self.w2._CLOSE_RETRY_STATE.pop(k, None)
+        for state in (self.w2._CLOSE_RETRY_STATE, self.w2._PEAK_PX):
+            for k in list(state.keys()):
+                if k[0] == "TEST_W":
+                    state.pop(k, None)
         self.conn.close()
         self._tmpdir.cleanup()
+
+    def _open_9dec(self, tok: str, entry_ts: float, exit_due_ts: float) -> tuple:
+        # 10 EUR -> 10.8 USDC buys 10 tokens of a 9-decimal mint: entry_px = 1.08 USD
+        pos_id = self.w2._open_position_atomic(
+            self.conn, tok, "DEC9", entry_ts, exit_due_ts, 10.0, 1.08, 10_000_000_000,
+            25000.0, 20000.0, 80.0, 0.65, 12.0, 0.5, 10, 15000.0, 2.0, tok_dec=9,
+        )
+        self.assertIsNotNone(pos_id)
+        return self.conn.execute(
+            "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur FROM positions WHERE id=?",
+            (pos_id,),
+        ).fetchone()
+
+    def test_exit_prices_use_position_decimals(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintDec9Jup1111111111111111111111111111111", now_ts - 900, now_ts)
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+
+        # Jupiter exit: 12.96 USDC for 10 tokens -> exit_px 1.296 USD
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=({"outAmount": "12960000"}, "", "")), \
+             mock.patch.object(self.w2, "schedule_latency_check"):
+            self.assertTrue(self.w2.close_full_position(self.wcfg, self.conn, lat_conn, row, now_ts, "TIME_15M"))
+        exit_px, out_eur = self.conn.execute("SELECT exit_px, out_eur FROM positions WHERE id=?", (row[0],)).fetchone()
+        self.assertAlmostEqual(exit_px, 1.296)
+        self.assertAlmostEqual(out_eur, 12.0)
+
+        # SL confirmation: 8.1 USDC for 10 tokens at entry 1.08 -> -25%
+        with mock.patch.object(self.w2.pt, "jupiter_quote", return_value={"outAmount": "8100000"}):
+            self.assertAlmostEqual(self.w2._confirm_jup_sl_pct("x", 10_000_000_000, 1.08, 9), -25.0)
+
+    def test_dexfb_fallback_uses_position_decimals(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintDec9Dexfb111111111111111111111111111111", now_ts - 900, now_ts)
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        self.w2._CLOSE_RETRY_STATE[("TEST_W", row[0])] = {
+            "first_fail_ts": now_ts - 400.0, "attempts": 3, "next_retry_ts": 0.0,
+            "reason": "TIME_15M", "alerted": False,
+        }
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=(None, "transient", "http_429")), \
+             mock.patch.object(self.w2, "_fetch_dex_token_status", return_value=("ok", 1.08, 10000.0)):
+            self.assertTrue(self.w2.close_full_position(self.wcfg, self.conn, lat_conn, row, now_ts, "TIME_15M"))
+        reason, out_eur = self.conn.execute("SELECT exit_reason, out_eur FROM positions WHERE id=?", (row[0],)).fetchone()
+        self.assertEqual(reason, "TIME_15M_DEXFB")
+        # 10 tokens * 1.08 USD / 1.08 EUR_USD * (1 - 6% friction)
+        self.assertAlmostEqual(out_eur, 10.0 * (1.0 - self.w2.pt.FALLBACK_FRICTION))
+        self.assertAlmostEqual(self.w2.get_cash(self.conn), 990.0 + out_eur)
+
+    def test_moonbag_on_close_retry_keeps_the_25pct(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintDec9Moon111111111111111111111111111111", now_ts - 900, now_ts)
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        rkey = ("TEST_W", row[0])
+        self.w2._CLOSE_RETRY_STATE[rkey] = {
+            "first_fail_ts": now_ts - 30.0, "attempts": 2, "next_retry_ts": 0.0,
+            "reason": "TIME_15M", "alerted": False,
+        }
+        # 7.5 tokens sold at 2x entry (2.16 USD) = 16.2 USDC
+        with mock.patch.object(self.w2.pt, "jupiter_quote", return_value={"outAmount": "16200000"}), \
+             mock.patch.object(self.w2.pt, "send_telegram"), \
+             mock.patch.object(self.w2, "schedule_latency_check"):
+            self.assertTrue(self.w2._try_moonbag_75(self.wcfg, self.conn, lat_conn, row, now_ts, "TIME_15M"))
+        self.assertNotIn(rkey, self.w2._CLOSE_RETRY_STATE)
+        status, t1_done, rem_raw, due = self.conn.execute(
+            "SELECT status, t1_done, rem_token_raw, exit_due_ts FROM positions WHERE id=?", (row[0],)
+        ).fetchone()
+        self.assertEqual((status, t1_done, rem_raw), ("OPEN", 1, 2_500_000_000))
+        self.assertGreater(due, now_ts + 3600)
+
+    def test_armed_peak_survives_restart(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintDec9Peak111111111111111111111111111111", now_ts, now_ts + 1800)
+        pos_id, tok, entry_px = row[0], row[1], row[4]
+        w_cfg = {"key": "TEST_W", "category": "BREAKOUT", "be_arm": 1.5, "be_floor": 1.05, "be_tag": "BE_50"}
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+
+        # Price reaches +60% and Jupiter confirms: BE arms and the peak is stored
+        with mock.patch.object(self.w2, "_confirm_jup_sl_pct", return_value=60.0):
+            self.w2.maybe_sl_breakout(w_cfg, self.conn, lat_conn, {tok: entry_px * 1.6}, now_ts)
+        stored = self.conn.execute("SELECT peak_px FROM positions WHERE id=?", (pos_id,)).fetchone()[0]
+        self.assertAlmostEqual(stored, entry_px * 1.6)
+
+        # Restart: in-memory peaks are gone, then reloaded from the wallet DB
+        self.w2._PEAK_PX.pop(("TEST_W", pos_id), None)
+        self.w2._load_peaks({"TEST_W": self.conn})
+        self.assertAlmostEqual(self.w2._PEAK_PX[("TEST_W", pos_id)], entry_px * 1.6)
+
+        # Price falls back to +4%: BE still fires
+        with mock.patch.object(self.w2, "_confirm_jup_sl_pct", return_value=4.0), \
+             mock.patch.object(self.w2, "close_full_position") as close_mock:
+            self.w2.maybe_sl_breakout(w_cfg, self.conn, lat_conn, {tok: entry_px * 1.04}, now_ts + 60)
+        close_mock.assert_called_once()
+        self.assertEqual(close_mock.call_args[0][5], "BE_50")
+
+    def test_open_group_stores_decimals_and_skips_when_unknown(self) -> None:
+        now_ts = time.time()
+        tok = "MintDec9Open111111111111111111111111111111"
+        eligible = [{"key": "TEST_W", "category": "FRENZY"}]
+        sig = {"liq": 20000.0, "avg_trade": 80.0, "buy_ratio": 0.65}
+        last = {"px": 1.08, "vol5": 20000.0, "age": 12.0}
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        # buy: 10.8 USDC -> 10 tokens (9 decimals); round trip back: 10.5 USDC
+        quotes = [{"outAmount": "10000000000"}, {"outAmount": "10500000"}] * 2
+        patches = (
+            mock.patch.object(self.w2.pt, "jupiter_quote", side_effect=quotes),
+            mock.patch.object(self.w2, "_record_near_miss"),
+            mock.patch.object(self.w2, "schedule_latency_check"),
+            mock.patch.object(self.w2, "_send_unified_open"),
+        )
+        with patches[0], patches[1] as nm_mock, patches[2], patches[3]:
+            with mock.patch.object(self.w2, "_fetch_token_decimals", return_value=None):
+                self.w2._execute_open_group(eligible, {"TEST_W": self.conn}, lat_conn, tok, "DEC9", sig, last, now_ts, 900, 10, 0.0)
+            self.assertIsNone(self.conn.execute("SELECT 1 FROM positions WHERE token=?", (tok,)).fetchone())
+            self.assertEqual(nm_mock.call_args[0][1], "DEC_FAIL")
+
+            with mock.patch.object(self.w2, "_fetch_token_decimals", return_value=9):
+                self.w2._execute_open_group(eligible, {"TEST_W": self.conn}, lat_conn, tok, "DEC9", sig, last, now_ts, 900, 10, 0.0)
+        entry_px, tok_dec = self.conn.execute("SELECT entry_px, tok_dec FROM positions WHERE token=?", (tok,)).fetchone()
+        self.assertAlmostEqual(entry_px, 1.08)
+        self.assertEqual(tok_dec, 9)
 
     def test_open_atomic_and_wallet_tx_rollback(self) -> None:
         now_ts = time.time()
