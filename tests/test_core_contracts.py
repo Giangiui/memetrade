@@ -213,7 +213,7 @@ class TestPnlAndSignalMath(unittest.TestCase):
         mb_pos = dict(base, id=2, token="TokMoon", rem_token_raw=2_500_000_000, realized_eur=15.0, t1_done=1)
         empty = {"exists": False, "cash": 1000.0, "closed": [], "open": [], "first_ts": None}
         data = {"exists": True, "cash": 1000.0, "closed": [], "open": [live_pos, mb_pos], "first_ts": now_ts}
-        with mock.patch.object(wave2_ui, "_load_wallet_data", side_effect=lambda db: data if db == f2["db"] else empty), \
+        with mock.patch.object(wave2_ui, "_load_wallet_data", side_effect=lambda db, **_kw: data if db == f2["db"] else empty), \
              mock.patch.object(wave2_ui, "_fetch_dex_live", return_value={"TokLive": {"px": 1.296, "liq": 20000.0}}):
             msg, _ = wave2_ui.build_w2_open_message()
             msg_mb, _ = wave2_ui.build_w2_open_message(only_moonbag=True)
