@@ -839,6 +839,104 @@ class TestUiReporting(unittest.TestCase):
                 self.assertLessEqual(len(b["callback_data"].encode("utf-8")), 64)
 
 
+class TestCollectorData(unittest.TestCase):
+    def setUp(self) -> None:
+        import collector
+
+        self.col = collector
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        p = mock.patch.object(collector, "DB_PATH", os.path.join(tmp.name, "memecoins.db"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.conn = collector.init_db()
+        self.addCleanup(self.conn.close)
+
+    def _token(self, addr: str, **cols) -> None:
+        base = {"first_seen_utc": "2026-12-22T00:00:00+00:00", "last_seen_utc": "2026-12-22T00:00:00+00:00",
+                "source": "dexscreener_profile", "status": "active"}
+        base.update(cols)
+        keys = ", ".join(["token_address", *base])
+        self.conn.execute(f"INSERT INTO tokens({keys}) VALUES ({', '.join('?' * (len(base) + 1))})", (addr, *base.values()))
+        self.conn.commit()
+
+    def _row(self, addr: str, cols: str):
+        return self.conn.execute(f"SELECT {cols} FROM tokens WHERE token_address=?", (addr,)).fetchone()
+
+    def _rugcheck(self, payload) -> None:
+        resp = mock.Mock(status_code=200)
+        resp.json.return_value = payload
+        with mock.patch.object(self.col.session, "get", return_value=resp), mock.patch.object(self.col.time, "sleep"):
+            self.col.run_rugcheck_t0(self.conn)
+
+    def test_rugcheck_partial_report_is_not_revoked(self) -> None:
+        self._token("TokRcEmpty")
+        self._rugcheck({"score": 1})
+        self.assertEqual(self._row("TokRcEmpty", "rugcheck_checked, rugcheck_attempts, mint_revoked"), (0, 1, None))
+
+    def test_rugcheck_full_report_and_all_risks_kept(self) -> None:
+        self._token("TokRcFull")
+        risks = [{"name": f"r{i}"} for i in range(7)] + [{"name": "Creator history of rugged tokens"}]
+        self._rugcheck({"score": 3, "token": {"mintAuthority": None, "freezeAuthority": "Frz111"}, "risks": risks})
+        checked, mint, freeze, rs = self._row("TokRcFull", "rugcheck_checked, mint_revoked, freeze_revoked, risks_summary")
+        self.assertEqual((checked, mint, freeze), (1, 1, 0))
+        self.assertIn("Creator history of rugged tokens", rs)
+
+    def test_graduation_revives_pre_profiled_token(self) -> None:
+        self._token("TokGrad", status="dead", next_snapshot_at=9_999_999_999)
+        self.col.migration_queue.put("TokGrad")
+        self.col.drain_migration_queue(self.conn, "2026-12-22T01:00:00+00:00")
+        self.assertEqual(self._row("TokGrad", "source, status, next_snapshot_at, last_seen_utc"),
+                         ("pumpfun_grad", "active", 0, "2026-12-22T01:00:00+00:00"))
+
+    def test_first_boost_refreshes_last_seen_and_snapshot(self) -> None:
+        self._token("TokBoost", next_snapshot_at=9_999_999_999)
+        resp = mock.Mock(status_code=200)
+        resp.json.return_value = [{"chainId": "solana", "tokenAddress": "TokBoost", "totalAmount": 50}]
+        with mock.patch.object(self.col.session, "get", return_value=resp):
+            self.col.update_boost_flags(self.conn, "2026-12-22T06:00:00+00:00")
+        self.assertEqual(self._row("TokBoost", "has_boost, first_boost_utc, last_seen_utc, next_snapshot_at"),
+                         (1, "2026-12-22T06:00:00+00:00", "2026-12-22T06:00:00+00:00", 0))
+
+    def _snapshot_cycle(self, answer) -> None:
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = answer
+        self.conn.execute("UPDATE tokens SET next_snapshot_at = 0")
+        self.conn.commit()
+        with mock.patch.dict(self.col._ws_state, {"connected": True}), \
+             mock.patch.object(self.col, "fetch_latest_solana_tokens", return_value=[]), \
+             mock.patch.object(self.col, "update_boost_flags", return_value=0), \
+             mock.patch.object(self.col, "run_rugcheck_t0", return_value=0), \
+             mock.patch.object(self.col.session, "get", return_value=resp):
+            self.col.collect_cycle(self.conn)
+
+    def test_token_dies_only_after_three_consecutive_misses(self) -> None:
+        self._token("TokMiss", first_seen_utc="2026-12-21T00:00:00+00:00")
+        self._snapshot_cycle({"error": "rate limited"})  # not a list: no verdict at all
+        self.assertEqual(self._row("TokMiss", "status, dex_miss_count"), ("active", 0))
+        for n in (1, 2):
+            self._snapshot_cycle([])
+            self.assertEqual(self._row("TokMiss", "status, dex_miss_count"), ("active", n))
+        self._snapshot_cycle([])
+        self.assertEqual(self._row("TokMiss", "status, dex_miss_count"), ("dead", 3))
+
+    def test_profiles_outage_does_not_stop_snapshots(self) -> None:
+        self._token("TokLive", first_seen_utc="2026-12-21T00:00:00+00:00")
+        pair = {"baseToken": {"address": "TokLive", "symbol": "L"}, "priceUsd": "1.0", "liquidity": {"usd": 9000},
+                "volume": {"m5": 100, "h1": 1000}, "txns": {"m5": {"buys": 3, "sells": 2}, "h1": {"buys": 9, "sells": 9}}}
+        resp = mock.Mock(status_code=200)
+        resp.raise_for_status.return_value = None
+        resp.json.return_value = [pair]
+        with mock.patch.dict(self.col._ws_state, {"connected": True}), \
+             mock.patch.object(self.col, "fetch_latest_solana_tokens", side_effect=RuntimeError("HTTP 503")), \
+             mock.patch.object(self.col, "update_boost_flags", return_value=0), \
+             mock.patch.object(self.col, "run_rugcheck_t0", return_value=0), \
+             mock.patch.object(self.col.session, "get", return_value=resp):
+            self.col.collect_cycle(self.conn)
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM snapshots WHERE token_address='TokLive'").fetchone()[0], 1)
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
