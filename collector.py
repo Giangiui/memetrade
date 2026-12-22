@@ -1,4 +1,5 @@
 import os
+import html
 import json
 import time
 import queue
@@ -37,6 +38,7 @@ PUMPPORTAL_WS_URL = "wss://pumpportal.fun/api/data"
 GECKO_PUMPSWAP_URL = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1"
 WS_FALLBACK_AFTER_SEC = 60
 WS_STALL_SEC = 600                  # connesso ma 0 migrazioni per 10 minuti -> WS considerato bloccato
+DEX_MISS_DEAD = 3                   # token >= 30m assente da DexScreener per 3 snapshot consecutivi -> dead
 SKIP_MINTS = {
     "So11111111111111111111111111111111111111112",
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
@@ -248,6 +250,7 @@ def init_db():
         "risks_t0 TEXT",
         "token_detected_at_utc TEXT",
         "curve_duration_sec REAL",
+        "dex_miss_count INTEGER NOT NULL DEFAULT 0",
     ]:
         add_column_if_missing(conn, "tokens", col_def)
 
@@ -370,7 +373,12 @@ def drain_migration_queue(conn, now_utc):
             """
             INSERT INTO tokens (token_address, first_seen_utc, last_seen_utc, source, status, next_snapshot_at, dex_paid)
             VALUES (?, ?, ?, 'pumpfun_grad', 'active', 0, 0)
-            ON CONFLICT(token_address) DO UPDATE SET last_seen_utc = excluded.last_seen_utc
+            ON CONFLICT(token_address) DO UPDATE SET
+                last_seen_utc = excluded.last_seen_utc,
+                source = 'pumpfun_grad',
+                status = CASE WHEN tokens.status IN ('dead', 'stagnant') THEN 'active' ELSE tokens.status END,
+                next_snapshot_at = 0,
+                dex_miss_count = 0
             """,
             (mint, now_utc, now_utc),
         )
@@ -442,10 +450,12 @@ def update_boost_flags(conn, now_utc):
             SET has_boost = 1,
                 boost_total_amount = MAX(COALESCE(boost_total_amount, 0), ?),
                 first_boost_amount = COALESCE(first_boost_amount, ?),
-                first_boost_utc = COALESCE(first_boost_utc, ?)
+                next_snapshot_at = CASE WHEN first_boost_utc IS NULL THEN 0 ELSE next_snapshot_at END,
+                first_boost_utc = COALESCE(first_boost_utc, ?),
+                last_seen_utc = ?
             WHERE token_address = ?
             """,
-            (amt, amt, now_utc, addr),
+            (amt, amt, now_utc, now_utc, addr),
         )
         updated += cur.rowcount
     # Commit even when nothing matched: the UPDATEs opened a write transaction either way,
@@ -464,7 +474,7 @@ def _alert_helius_error(reason: str) -> None:
     now_ts = time.time()
     if now_ts - _HELIUS_ALERT_LAST_TS >= _HELIUS_ALERT_COOLDOWN:
         _HELIUS_ALERT_LAST_TS = now_ts
-        _notify_tg(f"⚠️ <b>COLLECTOR — ERRORE HELIUS</b>\n<code>{reason[:250]}</code>\n(Prossimo alert tra max 6h)")
+        _notify_tg(f"⚠️ <b>COLLECTOR — ERRORE HELIUS</b>\n<code>{html.escape(reason[:250])}</code>\n(Prossimo alert tra max 6h)")
 
 
 _B58_ALPHABET = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -568,7 +578,18 @@ def run_rugcheck_t0(conn):
                 break
             if resp.status_code == 200:
                 data = resp.json()
+                if not isinstance(data, dict):
+                    data = {}
                 token_info = data.get("token") or {}
+                if not isinstance(token_info, dict):
+                    token_info = {}
+                has_auth = all(k in token_info or k in data for k in ("mintAuthority", "freezeAuthority"))
+                if not has_auth:
+                    # Empty/partial report (token not indexed yet): retry instead of storing "revoked"
+                    logging.warning("RugCheck %s: report senza mint/freeze authority, ritento", addr[:8])
+                    fail_addrs.append((addr,))
+                    time.sleep(0.4)
+                    continue
 
                 score = data.get("score_normalised")
                 if score is None:
@@ -633,9 +654,7 @@ def run_rugcheck_t0(conn):
                 lp_locked_pct = round(max(lp_locked_vals), 2) if lp_locked_vals else None
 
                 risks = data.get("risks") or []
-                risks_summary = "; ".join(
-                    r.get("name", "") for r in risks[:6] if r.get("name")
-                )
+                risks_summary = "; ".join(r.get("name", "") for r in risks if r.get("name"))
                 rc_now_dt = datetime.now(timezone.utc)
                 rc_now_utc = rc_now_dt.isoformat()
                 fs_ts = None
@@ -733,7 +752,11 @@ def collect_cycle(conn):
     grad_added = drain_migration_queue(conn, now_utc)
 
     # 2. Nuovi profili da DexScreener (aggiorna anche dex_paid se il token era già entrato da Pump.fun)
-    new_addrs = fetch_latest_solana_tokens()
+    try:
+        new_addrs = fetch_latest_solana_tokens()
+    except Exception as exc:
+        logging.warning("DexScreener token-profiles KO: %s (ciclo prosegue)", exc)
+        new_addrs = []
     for addr in new_addrs:
         conn.execute(
             """
@@ -786,11 +809,16 @@ def collect_cycle(conn):
 
     for i in range(0, len(due_addrs), 30):
         batch = due_addrs[i:i + 30]
-        resp = session.get(TOKENS_URL.format(",".join(batch)), timeout=15)
-        resp.raise_for_status()
-        pairs = resp.json()
+        try:
+            resp = session.get(TOKENS_URL.format(",".join(batch)), timeout=15)
+            resp.raise_for_status()
+            pairs = resp.json()
+        except Exception as exc:
+            logging.warning("DexScreener tokens batch %d KO: %s (ritento al prossimo ciclo)", i // 30 + 1, exc)
+            continue
         if not isinstance(pairs, list):
-            pairs = []
+            logging.warning("DexScreener tokens batch %d: risposta non valida (%s), ritento", i // 30 + 1, type(pairs).__name__)
+            continue
 
         snap_dt = datetime.now(timezone.utc)
         snap_utc = snap_dt.isoformat()
@@ -821,11 +849,10 @@ def collect_cycle(conn):
             p = best_pair_by_token.get(addr)
 
             if p is None:
+                next_ts = snap_ts + get_next_interval_sec(age_sec)
                 if age_sec >= 30 * 60:
-                    missing_dead.append((addr,))
-                    closed_dead += 1
+                    missing_dead.append((DEX_MISS_DEAD, next_ts, addr))
                 else:
-                    next_ts = snap_ts + get_next_interval_sec(age_sec)
                     missing_resched.append((next_ts, addr))
                 continue
 
@@ -927,7 +954,16 @@ def collect_cycle(conn):
 
         # Scrittura batch rapida su SQLite senza I/O di rete
         if missing_dead:
-            conn.executemany("UPDATE tokens SET status = 'dead' WHERE token_address = ?", missing_dead)
+            for _, _, addr in missing_dead:
+                closed_dead += 1 if conn.execute(
+                    "SELECT dex_miss_count + 1 >= ? FROM tokens WHERE token_address = ?", (DEX_MISS_DEAD, addr)
+                ).fetchone()[0] else 0
+            conn.executemany(
+                "UPDATE tokens SET dex_miss_count = dex_miss_count + 1, "
+                "status = CASE WHEN dex_miss_count + 1 >= ? THEN 'dead' ELSE status END, "
+                "next_snapshot_at = ? WHERE token_address = ?",
+                missing_dead,
+            )
         if missing_resched:
             conn.executemany("UPDATE tokens SET next_snapshot_at = ? WHERE token_address = ?", missing_resched)
         if snap_rows:
@@ -949,7 +985,7 @@ def collect_cycle(conn):
                 """
                 UPDATE tokens
                 SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?,
-                    next_holder_cp_idx = ?, latest_holder_count = ?
+                    next_holder_cp_idx = ?, latest_holder_count = ?, dex_miss_count = 0
                 WHERE token_address = ?
                 """,
                 token_updates_holders,
@@ -958,7 +994,8 @@ def collect_cycle(conn):
             conn.executemany(
                 """
                 UPDATE tokens
-                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?, next_holder_cp_idx = ?
+                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?, next_holder_cp_idx = ?,
+                    dex_miss_count = 0
                 WHERE token_address = ?
                 """,
                 token_updates_basic,
