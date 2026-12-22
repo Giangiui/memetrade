@@ -4,6 +4,7 @@ import json
 import os
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import time
 from datetime import datetime, timezone
@@ -99,7 +100,10 @@ def build_disk_message() -> str:
     for p in paths:
         if p.endswith("-shm"):
             continue
-        sz = os.path.getsize(p)
+        try:
+            sz = os.path.getsize(p)
+        except OSError:
+            continue
         total_db += sz
         lines.append(f"• <code>{html.escape(os.path.basename(p))}</code>: {_fmt_bytes(sz)}")
     lines.append("")
@@ -155,7 +159,8 @@ def build_health_message() -> str:
     try:
         conn = sqlite3.connect(f"file:{mdb}?mode=ro", uri=True, timeout=3)
         n_tok = conn.execute("SELECT COUNT(*) FROM tokens").fetchone()[0]
-        last_snap, n_snap = conn.execute("SELECT MAX(collected_at_utc), COUNT(*) FROM snapshots").fetchone()
+        last_snap = conn.execute("SELECT MAX(collected_at_utc) FROM snapshots").fetchone()[0]
+        n_snap = conn.execute("SELECT COALESCE(MAX(id), 0) FROM snapshots").fetchone()[0]  # append-only
         conn.close()
         ts = _parse_ts(last_snap)
         lines.append(f"• <b>memecoins.db</b>: {n_tok} token | {n_snap} snapshot | ultimo: <b>{_fmt_age(ts)}</b>")
@@ -165,17 +170,9 @@ def build_health_message() -> str:
     tdb = os.path.join(BASE_DIR, "wave2_ticks.db")
     try:
         conn = sqlite3.connect(f"file:{tdb}?mode=ro", uri=True, timeout=3)
-        tbls = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-        if tbls:
-            tname = tbls[0]
-            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({tname})").fetchall()]
-            ts_col = next((c for c in ("ts", "collected_at_utc", "timestamp", "created_at", "ts_utc") if c in cols), None)
-            n_rows = conn.execute(f"SELECT COUNT(*) FROM {tname}").fetchone()[0]
-            if ts_col:
-                last_t = conn.execute(f"SELECT MAX({ts_col}) FROM {tname}").fetchone()[0]
-                lines.append(f"• <b>wave2_ticks.db</b>: {n_rows} tick | ultimo: <b>{_fmt_age(_parse_ts(last_t))}</b>")
-            else:
-                lines.append(f"• <b>wave2_ticks.db</b>: {n_rows} righe")
+        row = conn.execute("SELECT id, ts_sec FROM ticks ORDER BY id DESC LIMIT 1").fetchone()  # append-only
+        n_rows, last_t = (int(row[0]), row[1]) if row else (0, None)
+        lines.append(f"• <b>wave2_ticks.db</b>: {n_rows} tick | ultimo: <b>{_fmt_age(_parse_ts(last_t)) if last_t else 'n/d'}</b>")
         conn.close()
     except Exception as exc:
         lines.append(f"• <b>wave2_ticks.db</b>: errore ({html.escape(str(exc))})")
@@ -225,6 +222,40 @@ def build_health_message() -> str:
     return NL.join(lines)
 
 
+def _escaped_fit(text: str, limit: int, keep_tail: bool) -> tuple[str, bool]:
+    """html.escape(text) trimmed at line boundaries so the escaped result is at most limit chars.
+
+    Returns (escaped_text, trimmed). Escaping happens before measuring, so entities are never cut."""
+    lines = text.splitlines()
+    seq = list(reversed(lines)) if keep_tail else lines
+    out: list[str] = []
+    size = 0
+    for ln in seq:
+        esc = html.escape(ln)
+        if size + len(esc) + 1 > limit:
+            if not out:  # one huge line: keep what fits of it (raw slice, then escape)
+                part = ln[-(limit // 6):] if keep_tail else ln[: limit // 6]
+                out.append(html.escape(part))
+            break
+        out.append(esc)
+        size += len(esc) + 1
+    trimmed = len(out) < len(lines)
+    if keep_tail:
+        out.reverse()
+    return NL.join(out), trimmed
+
+
+def _read_tail_lines(path: str, max_bytes: int = 512 * 1024) -> list[str]:
+    """Lines of the last max_bytes of a file (log files can be large)."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - max_bytes))
+        data = f.read()
+    lines = data.decode("utf-8", errors="replace").splitlines()
+    return lines[1:] if size > max_bytes and lines else lines
+
+
 LOG_FILE_MAP = {
     "telegram": os.path.join(BASE_DIR, "telegram_bot.log"),
     "alpha": os.path.join(BASE_DIR, "alpha_listener.log"),
@@ -235,8 +266,7 @@ LOG_FILE_MAP = {
 def _tail_wave2_scan(limit: int = 8) -> str:
     lp = "/home/azureuser/memecoin_bot/wave2_trader.log"
     try:
-        with open(lp, "r", encoding="utf-8", errors="replace") as f:
-            lines = [ln.rstrip() for ln in f if "[WAVE2_SCAN" in ln]
+        lines = [ln.rstrip() for ln in _read_tail_lines(lp) if "[WAVE2_SCAN" in ln]
         if not lines:
             return "Nessuna riga [WAVE2_SCAN] trovata in wave2_trader.log"
         return NL.join(lines[-limit:])
@@ -247,7 +277,8 @@ def _tail_wave2_scan(limit: int = 8) -> str:
 def build_logs_message(arg: str = "") -> str:
     key = (arg or "").strip().lower()
     if key == "wave2scan":
-        return f"📜 LOG wave2_trader.log (WAVE2_SCAN){NL}<pre>{_tail_wave2_scan(8)}</pre>"
+        scan, _ = _escaped_fit(_tail_wave2_scan(8), 3400, keep_tail=True)
+        return f"📜 LOG wave2_trader.log (WAVE2_SCAN){NL}<pre>{scan}</pre>"
 
     if key not in SERVICE_MAP and key not in LOG_FILE_MAP:
         allowed = ", ".join(f"<code>{k}</code>" for k, _ in SERVICES) + ", <code>wave2scan</code>"
@@ -256,9 +287,7 @@ def build_logs_message(arg: str = "") -> str:
         fpath = LOG_FILE_MAP[key]
         src_label = os.path.basename(fpath)
         try:
-            with open(fpath, "r", encoding="utf-8", errors="replace") as f:
-                tail = f.readlines()[-25:]
-            out = "".join(tail).strip() or "(file vuoto)"
+            out = NL.join(_read_tail_lines(fpath)[-25:]).strip() or "(file vuoto)"
         except Exception as exc:
             out = f"Errore lettura {src_label}: {exc}"
     else:
@@ -273,9 +302,8 @@ def build_logs_message(arg: str = "") -> str:
         except Exception as exc:
             out = f"Errore lettura log: {exc}"
 
-    if len(out) > 3400:
-        out = out[-3400:]
-    return f"<b>📜 LOG {html.escape(key)}</b> (<code>{html.escape(src_label)}</code>){NL}<pre>{html.escape(out)}</pre>"
+    out_esc, _ = _escaped_fit(out, 3400, keep_tail=True)
+    return f"<b>📜 LOG {html.escape(key)}</b> (<code>{html.escape(src_label)}</code>){NL}<pre>{out_esc}</pre>"
 
 
 def _open_ro_db(db_key: str, timeout_s: float = 5.0):
@@ -302,19 +330,22 @@ def build_schema_message(arg: str = "") -> str:
         if req_tbl:
             if req_tbl not in tbls:
                 conn.close()
-                return f"Tabella <code>{html.escape(req_tbl)}</code> non trovata in <b>{db_key}</b>.{NL}Tabelle: {', '.join(tbls)}"
+                return f"Tabella <code>{html.escape(req_tbl)}</code> non trovata in <b>{db_key}</b>.{NL}Tabelle: {html.escape(', '.join(tbls))}"
             tbls = [req_tbl]
 
         lines = [f"<b>🗂️ SCHEMA {db_key.upper()}</b> (<code>{os.path.basename(DB_MAP[db_key])}</code>)"]
+        size = len(lines[0])
         for t in tbls:
             cols = conn.execute(f"PRAGMA table_info({t})").fetchall()
             col_list = ", ".join(f"{c[1]} ({c[2] or 'ANY'})" for c in cols)
-            lines.append(f"{NL}<b>{html.escape(t)}</b>:{NL}<code>{html.escape(col_list)}</code>")
+            block = f"{NL}<b>{html.escape(t)}</b>:{NL}<code>{html.escape(col_list)}</code>"
+            if size + len(block) > 3800:
+                lines.append(f"{NL}… <i>altre tabelle omesse: usa /schema {html.escape(db_key)} &lt;tabella&gt;</i>")
+                break
+            lines.append(block)
+            size += len(block) + 1
         conn.close()
-        out = NL.join(lines)
-        if len(out) > 3800:
-            out = out[:3800] + "..."
-        return out
+        return NL.join(lines)
     except Exception as exc:
         return f"Errore /schema: <code>{html.escape(str(exc))}</code>"
 
@@ -384,15 +415,15 @@ def build_sql_message(arg: str = "") -> str:
     for r in str_rows:
         table_lines.append(" | ".join(r[i].ljust(widths[i]) for i in range(len(cols))))
 
-    table_txt = NL.join(table_lines)
-    if len(table_txt) > 3300:
-        table_txt = table_txt[:3300] + NL + "... (troncato per limite Telegram)"
+    table_esc, trimmed = _escaped_fit(NL.join(table_lines), 3300, keep_tail=False)
+    if trimmed:
+        table_esc += NL + "... (troncato per limite Telegram)"
     elif truncated:
-        table_txt += NL + "... (mostrate prime 25 righe)"
+        table_esc += NL + "... (mostrate prime 25 righe)"
 
     return (
         f"<b>🔍 SQL {db_key.upper()}</b> ({len(rows)} righe, {elapsed_ms}ms){NL}"
-        f"<pre>{html.escape(table_txt)}</pre>"
+        f"<pre>{table_esc}</pre>"
     )
 
 
@@ -406,7 +437,11 @@ def _alpha_now_hms() -> str:
     return datetime.now(tz).strftime("%H:%M:%S")
 
 
-def _alpha_wallet_card(w_rows: list, label: str, tp_reason: str, tp_label: str, show_be: bool, target: int = 0) -> tuple[list[str], dict[int, float]]:
+SNOW_TP_REASONS = ("TP_2_5X", "TP1_TP2_5X", "TP2_TP2_5X")
+VERITAS_TP_REASONS = ("TP_4X", "TP1_TP4X")
+
+
+def _alpha_wallet_card(w_rows: list, label: str, tp_reason: str | tuple, tp_label: str, show_be: bool, target: int = 0) -> tuple[list[str], dict[int, float]]:
     op = [r for r in w_rows if r["status"] == "OPEN"]
     cl = [r for r in w_rows if r["status"] == "CLOSED"]
     n = len(cl)
@@ -424,7 +459,8 @@ def _alpha_wallet_card(w_rows: list, label: str, tp_reason: str, tp_label: str, 
     wr = (len(wins) / n) * 100.0
     gw, gl = sum(wins), abs(sum(losses))
     pf = f"{gw / gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
-    tp_n = sum(1 for r in cl if r["exit_reason"] == tp_reason)
+    tp_set = {tp_reason} if isinstance(tp_reason, str) else set(tp_reason)
+    tp_n = sum(1 for r in cl if r["exit_reason"] in tp_set)
     be_n = sum(1 for r in cl if r["exit_reason"] == "BE_2X")
     avg_w = (gw / len(wins)) if wins else 0.0
     avg_l = (sum(losses) / len(losses)) if losses else 0.0
@@ -446,10 +482,10 @@ def build_alpha_top_message() -> str:
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
-        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper'").fetchone()[0]
+        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')").fetchone()[0]
         if tot == 0:
             return "🏆 <b>ALPHA ROOM — CLASSIFICA CALLER</b>" + NL + "Nessuna call registrata finora."
-        top_c = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper' AND is_top_caller=1").fetchone()[0]
+        top_c = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND is_top_caller=1").fetchone()[0]
         rows = conn.execute("""
             SELECT sender_username AS usr,
                    MAX(is_top_caller) AS is_top,
@@ -457,7 +493,7 @@ def build_alpha_top_message() -> str:
                    SUM(CASE WHEN peak_mult >= 2.0 THEN 1 ELSE 0 END) AS ge2,
                    AVG(peak_mult) AS avg_peak,
                    AVG(m30_mult) AS avg_30
-            FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper'
+            FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')
             GROUP BY sender_username
             ORDER BY n DESC, avg_peak DESC
             LIMIT 15
@@ -472,14 +508,14 @@ def build_alpha_top_message() -> str:
         "🏆 <b>ALPHA ROOM — CLASSIFICA CALLER</b>",
         f"📊 Totale: <b>{tot}</b> call | 👑 Top: <b>{top_c}</b> | 👤 Altri: <b>{tot - top_c}</b>",
         "",
-        "<pre>Caller       N  >=2x  Peak   30m",
+        "<pre>Caller       N  &gt;=2x  Peak   30m",
     ]
     for r in rows:
         star = "*" if r["is_top"] else " "
         name = (r["usr"] or "?")[:11]
         n = int(r["n"] or 0)
         pct = int(round(100.0 * (r["ge2"] or 0) / n)) if n else 0
-        lines.append(f"{star}{name:<11} {n:>2}  {pct:>3}% {fmt_x(r['avg_peak']):>5} {fmt_x(r['avg_30']):>5}")
+        lines.append(f"{star}{html.escape(f'{name:<11}')} {n:>2}  {pct:>3}% {fmt_x(r['avg_peak']):>5} {fmt_x(r['avg_30']):>5}")
     lines.append("</pre>")
     lines.append("<i>* = Top Caller (W_ALPHA / W_ALPHA_BE in pausa)</i>")
     lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
@@ -500,13 +536,13 @@ def build_alpha_message(arg: str = "") -> str:
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(calls)").fetchall()}
         has_h2 = "h2_mult" in cols
-        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper'").fetchone()[0]
+        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')").fetchone()[0]
         if tot == 0:
             return "📡 <b>ALPHA ROOM — FEED CALL</b>" + NL + "Nessuna call registrata finora (listener attivo)."
 
-        tracking = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper' AND status='TRACKING'").fetchone()[0]
-        ge2 = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper' AND peak_mult >= 2.0").fetchone()[0]
-        ge5 = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper' AND peak_mult >= 5.0").fetchone()[0]
+        tracking = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND status='TRACKING'").fetchone()[0]
+        ge2 = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND peak_mult >= 2.0").fetchone()[0]
+        ge5 = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND peak_mult >= 5.0").fetchone()[0]
 
         limit = 6
         if arg_clean.isdigit():
@@ -516,7 +552,7 @@ def build_alpha_message(arg: str = "") -> str:
         recent = conn.execute(f"""
             SELECT call_ts, sender_username, is_top_caller, mint, symbol, dex,
                    entry_jup_ok, entry_liq, m30_mult, {h2_sel}, peak_mult, last_mult
-            FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper'
+            FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')
             ORDER BY id DESC
             LIMIT ?
         """, (limit,)).fetchall()
@@ -525,7 +561,7 @@ def build_alpha_message(arg: str = "") -> str:
             SELECT sender_username AS usr,
                    COUNT(*) AS n,
                    AVG(peak_mult) AS avg_peak
-            FROM calls WHERE COALESCE(sender_username,'') != 'sn0wiper' AND is_top_caller = 1
+            FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND is_top_caller = 1
             GROUP BY sender_username
             ORDER BY n DESC, avg_peak DESC
             LIMIT 4
@@ -706,11 +742,11 @@ def build_alpha_snow_message() -> str:
     active_rows = sorted(s20_rows + s25_rows + sgh_rows + tgh_rows + tcf_rows, key=lambda r: int(r["id"]), reverse=True)
     open_rows_all = sorted([r for r in all_rows if (r["wallet"] if has_w else "") in snow_tags and r["status"] == "OPEN"], key=lambda r: int(r["id"]), reverse=True)
 
-    c_s20, map_s20 = _alpha_wallet_card(s20_rows, "🧪 S70_20 (Imp≤2%)", "TP2_TP2_5X", "TP2.5x", show_be=False)
-    c_s25, map_s25 = _alpha_wallet_card(s25_rows, "🎯 S70_25 (Imp≤2.5%)", "TP2_TP2_5X", "TP2.5x", show_be=False)
-    c_sgh, _ = _alpha_wallet_card(sgh_rows, "🌊 S70_GH25 (Imp≤2.5% + GH≥25)", "TP2_TP2_5X", "TP2.5x", show_be=False)
-    c_tgh, _ = _alpha_wallet_card(tgh_rows, "📈 T18_GH25 (Imp≤2.5% + GH≥25)", "TP2_TP2_5X", "TP2.5x", show_be=False)
-    c_tcf, _ = _alpha_wallet_card(tcf_rows, "🔗 T18_CONF (Imp≤2% + VL&lt;2 + GH≥25)", "TP2_TP2_5X", "TP2.5x", show_be=False)
+    c_s20, map_s20 = _alpha_wallet_card(s20_rows, "🧪 S70_20 (Imp≤2%)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
+    c_s25, map_s25 = _alpha_wallet_card(s25_rows, "🎯 S70_25 (Imp≤2.5%)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
+    c_sgh, _ = _alpha_wallet_card(sgh_rows, "🌊 S70_GH25 (Imp≤2.5% + GH≥25)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
+    c_tgh, _ = _alpha_wallet_card(tgh_rows, "📈 T18_GH25 (Imp≤2.5% + GH≥25)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
+    c_tcf, _ = _alpha_wallet_card(tcf_rows, "🔗 T18_CONF (Imp≤2% + VL&lt;2 + GH≥25)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
 
     now_ts = time.time()
     delta_lines = _build_since_last_block("snow", active_rows, snow_tags, has_exit_ts, now_ts)
@@ -775,10 +811,10 @@ def build_alpha_veritas_message() -> str:
     fast_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_VERITAS_FAST"]
     active_rows = sorted(ptp_rows + clean_rows + be_rows + fast_rows, key=lambda r: int(r["id"]), reverse=True)
 
-    c_ptp, map_ptp = _alpha_wallet_card(ptp_rows, "🟢 PTP", "TP1_TP4X", "TP4x", show_be=False)
-    c_clean, map_clean = _alpha_wallet_card(clean_rows, "🧼 CLEAN", "TP1_TP4X", "TP4x", show_be=False)
-    c_be, map_be = _alpha_wallet_card(be_rows, "🛡️ BE", "TP1_TP4X", "TP4x", show_be=False)
-    c_fast, map_fast = _alpha_wallet_card(fast_rows, "⚡ FAST", "TP1_TP4X", "TP4x", show_be=False)
+    c_ptp, map_ptp = _alpha_wallet_card(ptp_rows, "🟢 PTP", VERITAS_TP_REASONS, "TP4x", show_be=False)
+    c_clean, map_clean = _alpha_wallet_card(clean_rows, "🧼 CLEAN", VERITAS_TP_REASONS, "TP4x", show_be=False)
+    c_be, map_be = _alpha_wallet_card(be_rows, "🛡️ BE", VERITAS_TP_REASONS, "TP4x", show_be=False)
+    c_fast, map_fast = _alpha_wallet_card(fast_rows, "⚡ FAST", VERITAS_TP_REASONS, "TP4x", show_be=False)
 
     now_ts = time.time()
     delta_lines = _build_since_last_block("veritas", active_rows, ver_tags, has_exit_ts, now_ts)
@@ -909,7 +945,7 @@ def build_alpha_view(mode: str = "group", arg: str = ""):
         m = "top"
     elif m == "group" and al in ("veritas", "ver"):
         m = "veritas"
-    safe_arg = (arg or "")[:20]
+    safe_arg = (arg or "").encode("utf-8")[:40].decode("utf-8", errors="ignore")  # callback_data <= 64 bytes
     if m == "trades":
         txt = build_alpha_trades_message()
         active = "trades"
@@ -998,7 +1034,7 @@ def build_latency_message() -> str:
         imps = [r[1] for r in subset if r[1] is not None]
         n = len(slips)
         avg_s = sum(slips) / n
-        med_s = slips[n // 2]
+        med_s = statistics.median(slips)
         avg_i = (sum(imps) / len(imps)) if imps else 0.0
         out = [
             f"• <b>{side_name}</b> (N={n}): slip 3s medio <code>{avg_s:+.2f}%</code> | med <code>{med_s:+.2f}%</code> | impact <code>{avg_i:.2f}%</code>"
@@ -1013,7 +1049,7 @@ def build_latency_message() -> str:
         return out
 
     buys = [r for r in rows if r[0] == "BUY"]
-    sells = [r for r in rows if r[0] in ("SELL", "SCALE1", "SCALE2")]
+    sells = [r for r in rows if r[0] in ("SELL", "MB75", "SCALE1", "SCALE2")]
     lines = ["⏱ <b>Latenza Jupiter ~3s (Wave 2)</b>"]
     lines.extend(_fmt_side("BUY", buys))
     lines.extend(_fmt_side("SELL", sells))

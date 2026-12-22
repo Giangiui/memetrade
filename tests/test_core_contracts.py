@@ -174,6 +174,94 @@ class TestSignalAndParsers(unittest.TestCase):
         self.assertIn("Uso:", msg_bad_db)
 
 
+class TestUiReporting(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+
+    def test_escaped_fit_never_cuts_entities(self) -> None:
+        import html as _html
+
+        import sys_commands
+
+        text = "\n".join(f"line {i} a&b <x>" for i in range(1000))
+        out, trimmed = sys_commands._escaped_fit(text, 3400, keep_tail=True)
+        self.assertTrue(trimmed)
+        self.assertLessEqual(len(out), 3400)
+        self.assertTrue(out.endswith("line 999 a&amp;b &lt;x&gt;"))
+        self.assertEqual(_html.unescape(out), "\n".join(f"line {i} a&b <x>" for i in range(1000 - len(out.splitlines()), 1000)))
+
+    def test_alpha_room_excludes_snow_and_veritas(self) -> None:
+        import sys_commands
+
+        db = os.path.join(self.tmp, "alpha_calls.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE calls (id INTEGER PRIMARY KEY, sender_username TEXT, is_top_caller INTEGER, "
+                  "peak_mult REAL, m30_mult REAL)")
+        c.executemany("INSERT INTO calls(sender_username, is_top_caller, peak_mult, m30_mult) VALUES (?,?,?,?)",
+                      [("alice", 1, 2.5, 1.1), ("veritas", 0, 9.0, 1.0), ("sn0wiper", 0, 9.0, 1.0), ("bob", 0, 1.0, 1.0)])
+        c.commit()
+        c.close()
+        real_connect = sqlite3.connect
+        with mock.patch.object(sys_commands.os.path, "exists", return_value=True), \
+             mock.patch.object(sys_commands.sqlite3, "connect", side_effect=lambda *a, **k: real_connect(db)):
+            msg = sys_commands.build_alpha_top_message()
+        self.assertIn("Totale: <b>2</b> call", msg)
+        self.assertNotIn("veritas", msg)
+        self.assertIn("&gt;=2x", msg)
+
+    def test_tp_hit_rate_counts_every_target_exit(self) -> None:
+        import sys_commands
+
+        rows = [{"status": "CLOSED", "pnl_eur": 15.0, "exit_reason": r, "call_id": i}
+                for i, r in enumerate(("TP_2_5X", "TP1_TP2_5X", "TP2_TP2_5X", "SL_25"))]
+        card, _ = sys_commands._alpha_wallet_card(rows, "S", sys_commands.SNOW_TP_REASONS, "TP2.5x", show_be=False)
+        self.assertIn("TP2.5x <b>3/4</b>", "\n".join(card))
+
+    def test_latency_counts_moonbag_sells_and_true_median(self) -> None:
+        import sys_commands
+
+        c = sqlite3.connect(os.path.join(self.tmp, "wave2_latency.db"))
+        c.execute("CREATE TABLE latency_logs (side TEXT, q0_impact_pct REAL, slippage_3s_pct REAL)")
+        c.executemany("INSERT INTO latency_logs VALUES (?,?,?)", [("SELL", 1.0, 1.0), ("MB75", 1.0, 2.0)])
+        c.commit()
+        c.close()
+        with mock.patch.object(sys_commands, "BASE_DIR", self.tmp):
+            msg = sys_commands.build_latency_message()
+        self.assertIn("<b>SELL</b> (N=2)", msg)
+        self.assertIn("med <code>+1.50%</code>", msg)
+
+    def test_rome_day_follows_dst(self) -> None:
+        import wave2_ui
+        from datetime import datetime, timezone
+
+        july_noon_utc = datetime(2026, 7, 15, 10, 0, tzinfo=timezone.utc).timestamp()
+        start, end, _ = wave2_ui._today_bounds(july_noon_utc)
+        self.assertEqual(start, datetime(2026, 7, 14, 22, 0, tzinfo=timezone.utc).timestamp())  # 00:00 CEST
+        self.assertEqual(end - start, 86400)
+
+    def test_unreadable_wallet_db_does_not_break_views(self) -> None:
+        import wave2_ui
+
+        bad = os.path.join(self.tmp, "bad.db")
+        with open(bad, "wb") as f:
+            f.write(b"not a database" * 100)
+        self.assertFalse(wave2_ui._load_wallet_data(bad)["exists"])
+
+    def test_disk_skips_vanished_files_and_callbacks_fit(self) -> None:
+        import sys_commands
+
+        keep = os.path.join(self.tmp, "a.db")
+        open(keep, "wb").close()
+        with mock.patch.object(sys_commands.glob, "glob", return_value=[keep, os.path.join(self.tmp, "gone.db-wal")]):
+            self.assertIn("a.db", sys_commands.build_disk_message())
+        _, mk = sys_commands.build_alpha_view("group", "é" * 30)
+        for row in mk["inline_keyboard"]:
+            for b in row:
+                self.assertLessEqual(len(b["callback_data"].encode("utf-8")), 64)
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
