@@ -56,7 +56,7 @@ The system consists of Python daemons/scripts managed by `systemd` (`BASE_DIR = 
 
 ### 2.2 Strategy Wave 3.4 (`wave2_trader.py` & `wallets_config.py`)
 
-All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`use_cache=False`) with an anti-honeypot round-trip check (`MAX_ROUNDTRIP_LOSS = 0.18`), compute `entry_px_jup` using actual token decimals fetched via RPC `getTokenSupply` (no entry, near-miss `DEC_FAIL`, when the lookup fails; the decimals are stored in `positions.tok_dec` and used by every exit price, Jupiter confirmation, and `*_DEXFB` fallback), and schedule async +3s latency checks into `wave2_latency.db`.
+All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`use_cache=False`) with an anti-honeypot round-trip check (`MAX_ROUNDTRIP_LOSS = 0.18`), compute `entry_px_jup` using actual token decimals fetched via RPC `getTokenSupply` (`SOLANA_RPC_URL` if set, then `api.mainnet-beta.solana.com`, then `solana-rpc.publicnode.com`; no entry, near-miss `DEC_FAIL`, when the lookup fails; the decimals are stored in `positions.tok_dec` and used by every exit price, Jupiter confirmation, and `*_DEXFB` fallback), and schedule async +3s latency checks into `wave2_latency.db`.
 
 #### Wave 3.4 Wallet Summary
 
@@ -81,7 +81,7 @@ All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`us
 #### Frenzy 3.4 Details (`check_frenzy_signal`), Exits, and Protections
 * **Shared Frenzy 3.4 base:** `source` in `('pumpfun_grad', 'pumpswap')`, freshness `<= 120s`, `age <= 30m`, `liq >= $15,000`, `vol5 >= $15,000`, `txns5 >= 150`, `avg_trade` in `$30–$120`, `buy_ratio` in `0.55–0.75`, `mc <= $100,000`, `liq/mc <= 1.0`, `cur_px > prev_px`, M/F OK, `rugcheck_score <= 15.0` (non-null), no toxic RugCheck flags.
 * **Veritas filter (`veritas_ok`):** `top10_clean_pct <= 25.0` and `insider_pct <= 5.0` (both non-null).
-* **Live exits & Moonbag:** triggered on DexScreener `px_map` (2s) with **mandatory Jupiter confirmation** (`_confirm_jup_sl_pct`). On `F2`/`F3`/`F4`, if in profit at `TRAIL_25` or `TIME_15M`, `_try_moonbag_75` sells 75%, extends `exit_due_ts` to `entry_ts + 6h`, and manages the remaining 25% with `mb_trail` (arm `+200%`, trailing `-35%`).
+* **Live exits & Moonbag:** triggered on DexScreener `px_map` (2s) with **mandatory Jupiter confirmation** (`_confirm_jup_sl_pct`). On `F2`/`F3`/`F4`, if in profit at `TRAIL_25` or `TIME_15M`, `_try_moonbag_75` sells 75%, extends `exit_due_ts` to `entry_ts + 6h`, and manages the remaining 25% with `mb_trail` (arm `+200%`, trailing `-35%`). A transient Jupiter error on the moonbag quote defers it (same trigger, close backoff) for up to `CLOSE_TRANSIENT_MAX_SEC`, then the normal close path takes over.
 * **Active protections in `wave2_trader.py`:**
   * **Single-instance lock:** `fcntl.flock(LOCK_EX | LOCK_NB)` on `wave2_trader.lock` (stores PID, never unlinked on exit).
   * **Atomic transactions:** `_wallet_tx` (`BEGIN IMMEDIATE` + rollback on `BaseException`) commits `positions` and `cash_eur` together in `_open_position_atomic`, `_apply_moonbag_75`, and `_commit_position_close` (guarded by `WHERE id=? AND status='OPEN'`).
@@ -130,7 +130,7 @@ All persistent DBs use `PRAGMA journal_mode=WAL;`. Network I/O (HTTP/WS) and SQL
 * **Credential and chat variable names (keys only):**
   `TG_BOT_TOKEN`, `TG_CHAT_ID`, `JUP_API_KEY`, `HELIUS_API_KEY`, `HELIUS_API_KEY_2`, `TG_API_ID`, `TG_API_HASH`, `TG_STRING_SESSION`, `ALPHA_CHAT_ID`, `SNOW_CHAT_ID`, `VERITAS_CHAT_ID`.
 * **Operational and strategy parameters:**
-  `SOURCE_DB`, `PAPER_DB`, `WAVE2_LOCK_PATH`, `EUR_USD`, `INITIAL_BUDGET_EUR`, `TRADE_SIZE_EUR`, `FIXED_FEE_EUR`, `FALLBACK_FRICTION`, `HOLD_SECONDS`, `POLL_SECONDS`, `COLLECTOR_STALE_SECONDS`.
+  `SOURCE_DB`, `PAPER_DB`, `WAVE2_LOCK_PATH`, `EUR_USD`, `INITIAL_BUDGET_EUR`, `TRADE_SIZE_EUR`, `FIXED_FEE_EUR`, `FALLBACK_FRICTION`, `HOLD_SECONDS`, `POLL_SECONDS`, `COLLECTOR_STALE_SECONDS`, `SOLANA_RPC_URL`.
 
 ---
 

@@ -65,7 +65,12 @@ _PEAK_PX: dict[tuple[str, int], float] = {}
 _PENDING_CONFIRM: dict[str, dict] = {}
 _NM_DEDUP: dict[tuple[str, str, str], float] = {}
 _TOK_DEC_CACHE: dict[str, int] = {}
-RPC_URL = "https://api.mainnet-beta.solana.com"
+# getTokenSupply endpoints, tried in order (SOLANA_RPC_URL, if set, first)
+RPC_URLS = list(dict.fromkeys(u for u in (
+    os.environ.get("SOLANA_RPC_URL", "").strip(),
+    "https://api.mainnet-beta.solana.com",
+    "https://solana-rpc.publicnode.com",
+) if u))
 TICKS_DB = os.path.join(BASE_DIR, "wave2_ticks.db")
 _STOP_EVENT = threading.Event()
 _W_ICONS = {w["key"]: w["icon"] for w in WALLETS}
@@ -390,12 +395,16 @@ def _fetch_token_decimals(mint: str) -> int | None:
     if dec is not None:
         return dec
     body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "getTokenSupply", "params": [mint]}).encode()
-    req = urllib.request.Request(RPC_URL, data=body, headers={"Content-Type": "application/json"})
-    try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            dec = int(json.loads(resp.read().decode("utf-8"))["result"]["value"]["decimals"])
-    except Exception as e:
-        log(f"getTokenSupply err {mint}: {e}")
+    dec = None
+    for idx, url in enumerate(RPC_URLS, 1):
+        req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                dec = int(json.loads(resp.read().decode("utf-8"))["result"]["value"]["decimals"])
+            break
+        except Exception as e:
+            log(f"getTokenSupply err {mint} (RPC {idx}/{len(RPC_URLS)}): {e}")
+    if dec is None:
         return None
     if len(_TOK_DEC_CACHE) > 5000:
         _TOK_DEC_CACHE.clear()
@@ -558,9 +567,22 @@ def _try_moonbag_75(
     sell_raw = int(rem_int * 0.75)
     if sell_raw <= 0 or entry_px <= 0:
         return False
-    q = pt.jupiter_quote(token, pt.USDC_MINT, sell_raw, use_cache=False)
+    rkey = (wcfg["key"], pos_id)
+    q, err_kind, err_detail = pt.jupiter_quote_ex(token, pt.USDC_MINT, sell_raw, use_cache=False)
     if not q or int(q.get("outAmount", 0)) <= 0:
-        log(f"{wcfg['key']} MOONBAG_SKIP ({trigger_reason}) #{pos_id} {sym} quote_empty")
+        rstate = _CLOSE_RETRY_STATE.get(rkey)
+        if err_kind == "transient" and (rstate is None or now_ts - rstate["first_fail_ts"] < CLOSE_TRANSIENT_MAX_SEC):
+            # Jupiter hiccup: retry the moonbag (same trigger) instead of selling 100% right after.
+            # Past CLOSE_TRANSIENT_MAX_SEC the caller's close_full_position takes over (DEXFB/RUG fallbacks).
+            if rstate is None:
+                rstate = {"first_fail_ts": now_ts, "attempts": 0, "next_retry_ts": 0.0, "reason": trigger_reason, "alerted": False}
+                _CLOSE_RETRY_STATE[rkey] = rstate
+            rstate["attempts"] += 1
+            delay = _close_retry_delay(rstate["attempts"])
+            rstate["next_retry_ts"] = now_ts + delay
+            log(f"{wcfg['key']} MOONBAG_DEFER ({trigger_reason}) #{pos_id} {sym} err={err_kind}({err_detail}) att={rstate['attempts']} retry={delay:.1f}s")
+            return True
+        log(f"{wcfg['key']} MOONBAG_SKIP ({trigger_reason}) #{pos_id} {sym} quote_empty err={err_kind}")
         return False
     out_raw = int(q["outAmount"])
     dec = _position_decimals(conn, pos_id, token)
@@ -573,8 +595,10 @@ def _try_moonbag_75(
     entry_ts = float(pr[0]) if pr else now_ts
     new_due = entry_ts + HOLD_SECONDS_MOONBAG
     if _apply_moonbag_75(conn, pos_id, sell_raw, got_eur, new_due):
-        # A close that was deferring must not liquidate the 25% left in the moonbag.
-        _CLOSE_RETRY_STATE.pop((wcfg["key"], pos_id), None)
+        # A close that was deferring must not liquidate the 25% left in the moonbag;
+        # mb_trail starts from a fresh peak (peak_px is cleared in the DB too).
+        _CLOSE_RETRY_STATE.pop(rkey, None)
+        _PEAK_PX.pop(rkey, None)
         schedule_latency_check(
             lat_conn, wcfg["key"], pos_id, token, "MB75", size_eur * 0.75,
             token, pt.USDC_MINT, sell_raw, out_raw, _parse_impact(q),
@@ -1091,6 +1115,11 @@ def _commit_position_close(
     return True
 
 
+def _close_retry_delay(attempts: int) -> float:
+    """Backoff before retrying a deferred close: 5s doubling up to 30s, plus jitter."""
+    return min(CLOSE_RETRY_MAX_BACKOFF_SEC, CLOSE_RETRY_BASE_SEC * (2 ** min(attempts - 1, 3))) + random.uniform(0.5, 2.0)
+
+
 def close_full_position(
     wcfg: dict,
     conn: sqlite3.Connection,
@@ -1148,8 +1177,7 @@ def close_full_position(
             final_eur = max(0.0, (rem_tok * dex_px / EUR_USD) * (1.0 - pt.FALLBACK_FRICTION))
             return _commit_position_close(wcfg, conn, pos_id, token, sym, size_eur, realized_eur, final_eur, dex_px, now_ts, f"{base_reason}_DEXFB")
 
-    backoff = min(CLOSE_RETRY_MAX_BACKOFF_SEC, CLOSE_RETRY_BASE_SEC * (2 ** min(rstate["attempts"] - 1, 3)))
-    delay = backoff + random.uniform(0.5, 2.0)
+    delay = _close_retry_delay(rstate["attempts"])
     rstate["next_retry_ts"] = now_ts + delay
     log(f"{wk} CLOSE_DEFER #{pos_id} {sym} ({base_reason}) err={err_kind}({err_detail}) att={rstate['attempts']} retry={delay:.1f}s")
     return False

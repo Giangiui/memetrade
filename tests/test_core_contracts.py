@@ -247,17 +247,55 @@ class TestWave2TransactionsAndResilience(unittest.TestCase):
             "first_fail_ts": now_ts - 30.0, "attempts": 2, "next_retry_ts": 0.0,
             "reason": "TIME_15M", "alerted": False,
         }
+        self.w2._PEAK_PX[rkey] = row[4] * 1.5
         # 7.5 tokens sold at 2x entry (2.16 USD) = 16.2 USDC
-        with mock.patch.object(self.w2.pt, "jupiter_quote", return_value={"outAmount": "16200000"}), \
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=({"outAmount": "16200000"}, "", "")), \
              mock.patch.object(self.w2.pt, "send_telegram"), \
              mock.patch.object(self.w2, "schedule_latency_check"):
             self.assertTrue(self.w2._try_moonbag_75(self.wcfg, self.conn, lat_conn, row, now_ts, "TIME_15M"))
         self.assertNotIn(rkey, self.w2._CLOSE_RETRY_STATE)
+        self.assertNotIn(rkey, self.w2._PEAK_PX)
         status, t1_done, rem_raw, due = self.conn.execute(
             "SELECT status, t1_done, rem_token_raw, exit_due_ts FROM positions WHERE id=?", (row[0],)
         ).fetchone()
         self.assertEqual((status, t1_done, rem_raw), ("OPEN", 1, 2_500_000_000))
         self.assertGreater(due, now_ts + 3600)
+
+    def test_moonbag_defers_on_transient_quote_then_hands_over(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintDec9MbDefer11111111111111111111111111", now_ts - 900, now_ts)
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        rkey = ("TEST_W", row[0])
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=(None, "transient", "HTTP 429")):
+            # first failure: deferred with the original trigger, nothing sold
+            self.assertTrue(self.w2._try_moonbag_75(self.wcfg, self.conn, lat_conn, row, now_ts, "TRAIL_25"))
+            self.assertEqual(self.w2._CLOSE_RETRY_STATE[rkey]["reason"], "TRAIL_25")
+            self.assertEqual(self.conn.execute("SELECT t1_done FROM positions WHERE id=?", (row[0],)).fetchone()[0], 0)
+            # still failing after CLOSE_TRANSIENT_MAX_SEC: hand over to close_full_position
+            later = now_ts + self.w2.CLOSE_TRANSIENT_MAX_SEC + 1
+            self.assertFalse(self.w2._try_moonbag_75(self.wcfg, self.conn, lat_conn, row, later, "TRAIL_25"))
+        # no route is not deferred either
+        self.w2._CLOSE_RETRY_STATE.pop(rkey, None)
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=(None, "no_route", "NO_ROUTE")):
+            self.assertFalse(self.w2._try_moonbag_75(self.wcfg, self.conn, lat_conn, row, now_ts, "TIME_15M"))
+
+    def test_token_decimals_fall_back_to_the_next_rpc(self) -> None:
+        import io
+
+        calls = []
+
+        def fake(req, timeout=0):
+            calls.append(req.full_url)
+            if len(calls) == 1:
+                raise OSError("429 Too Many Requests")
+            return io.BytesIO(b'{"result": {"value": {"decimals": 9}}}')
+
+        self.w2._TOK_DEC_CACHE.pop("MintRpcFallback", None)
+        with mock.patch.object(self.w2, "RPC_URLS", ["https://a.example", "https://b.example"]), \
+             mock.patch.object(self.w2.urllib.request, "urlopen", side_effect=fake):
+            self.assertEqual(self.w2._fetch_token_decimals("MintRpcFallback"), 9)
+        self.assertEqual(calls, ["https://a.example", "https://b.example"])
+        self.w2._TOK_DEC_CACHE.pop("MintRpcFallback", None)
 
     def test_armed_peak_survives_restart(self) -> None:
         now_ts = time.time()
