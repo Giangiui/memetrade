@@ -136,6 +136,11 @@ def init_db() -> sqlite3.Connection:
         ("snow_top10", "REAL"),
         ("snow_dev", "REAL"),
         ("snow_sw", "INTEGER"),
+        ("snow_call_type", "TEXT"),
+        ("snow_is_top", "INTEGER"),
+        ("snow_is_pack", "INTEGER"),
+        ("snow_is_dangerous", "INTEGER"),
+        ("snow_note", "TEXT"),
         ("ver_top10", "REAL"),
         ("ver_bundler", "REAL"),
         ("ver_bot", "REAL"),
@@ -233,17 +238,38 @@ def fmt_elapsed(age_min: float) -> str:
 def parse_snowiper_meta(text: str) -> dict:
     if not text or "SN0WIPER RADAR" not in text:
         return {}
+    low = text.lower()
+    if any(k in low for k in ("ultime 24h", "last 24h", "storico live", "track record", "is live")):
+        return {}
     m_sc = re.search(r"(\d+(?:\.\d+)?)\s*/\s*100", text)
     m_t10 = re.search(r"top10\s+(\d+(?:\.\d+)?)%", text, re.I)
     m_dev = re.search(r"dev\s+(\d+(?:\.\d+)?)%", text, re.I)
     # "smart wallet 15 (at call 2)" after Sn0wiper's live edits: the value at call time wins
     m_sw = re.search(r"smart wallet\s+(\d+)(?:\s*\(at call\s+(\d+)\))?", text, re.I)
+    is_dangerous = 1 if "dangerous call" in low else 0
+    is_top = 1 if "top call" in low else 0
+    is_pack = 1 if "pack call" in low else 0
+    if is_dangerous:
+        call_type = "DANGEROUS"
+    elif re.search(r"(?:^|\n)\s*✅?\s*CALL\b", text):
+        call_type = "CALL"
+    elif "radar · high risk" in low:
+        call_type = "RADAR"
+    else:
+        call_type = None
+    m_note = re.search(r"📝\s*(.+)", text)
+    note = re.sub(r"\s+", " ", m_note.group(1)).strip()[:200] if m_note else None
     return {
         "snow_score": float(m_sc.group(1)) if m_sc else None,
-        "snow_is_bc": 1 if "bonding curve" in text.lower() else 0,
+        "snow_is_bc": 1 if "bonding curve" in low else 0,
         "snow_top10": float(m_t10.group(1)) if m_t10 else None,
         "snow_dev": float(m_dev.group(1)) if m_dev else None,
         "snow_sw": int(m_sw.group(2) or m_sw.group(1)) if m_sw else None,
+        "snow_call_type": call_type,
+        "snow_is_top": is_top,
+        "snow_is_pack": is_pack,
+        "snow_is_dangerous": is_dangerous,
+        "snow_note": note,
     }
 
 
@@ -399,21 +425,29 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
             entry_px_dex, entry_liq, entry_mc, entry_vol5, rc_score, rc_risks,
             last_check_ts, alerted_mult,
             snow_score, snow_is_bc, snow_top10, snow_dev, snow_sw,
+            snow_call_type, snow_is_top, snow_is_pack, snow_is_dangerous, snow_note,
             ver_top10, ver_bundler, ver_bot, ver_fresh, ver_dev_linked, ver_smart, ver_tax, ver_img_copies
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         call_ts, chat_id, msg_id, sender_id, label_user, is_top,
         mint, dex.get("symbol", ""), dex.get("dex", ""), jup_ok, tok_raw, price_impact,
         dex.get("px", 0.0), dex.get("liq", 0.0), dex.get("mc", 0.0), dex.get("vol5", 0.0),
         rc_score, rc_risks, time.time(),
         sm.get("snow_score"), sm.get("snow_is_bc"), sm.get("snow_top10"), sm.get("snow_dev"), sm.get("snow_sw"),
+        sm.get("snow_call_type"), sm.get("snow_is_top"), sm.get("snow_is_pack"), sm.get("snow_is_dangerous"), sm.get("snow_note"),
         vm.get("ver_top10"), vm.get("ver_bundler"), vm.get("ver_bot"), vm.get("ver_fresh"),
         vm.get("ver_dev_linked"), vm.get("ver_smart"), vm.get("ver_tax"), vm.get("ver_img_copies"),
     ))
     conn.commit()
 
     tag = "TOP" if is_top else "USR"
-    log(f"CALL [{tag}] {label_user} | {sym} ({dex_name}) | JUP={jup_ok} | Liq=${dex.get('liq',0):.0f} | MC=${dex.get('mc',0):.0f}")
+    snow_extra = ""
+    if sm:
+        snow_extra = (
+            f" | SNOW sc={sm.get('snow_score')} type={sm.get('snow_call_type')} "
+            f"top={sm.get('snow_is_top')} pack={sm.get('snow_is_pack')} dng={sm.get('snow_is_dangerous')}"
+        )
+    log(f"CALL [{tag}] {label_user} | {sym} ({dex_name}) | JUP={jup_ok} | Liq=${dex.get('liq',0):.0f} | MC=${dex.get('mc',0):.0f}{snow_extra}")
 
     # Alert Telegram immediato alla nuova call
     hdr = "👑 <b>ALPHA TOP CALL</b>" if is_top else "📡 <b>ALPHA CALL</b>"
@@ -579,6 +613,8 @@ async def main():
                 if not mints:
                     return
                 sm = parse_snowiper_meta(raw_txt)
+                if not sm:
+                    return
                 _spawn(handle_mint(
                     conn, event.chat_id, event.id,
                     snow_chat_id, "sn0wiper",

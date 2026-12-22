@@ -85,6 +85,14 @@ x media al picco: 2.1x
 1. $SHIBU 29.6x ($9.8k → $288.5k)
 """
 
+SNOW_ANNOUNCE = """❄️ SN0WIPER PRO S 2.0 IS LIVE
+
+We rebuilt the radar. Fewer calls, better filtered, and a clear reason behind each one.
+🆕 WHAT'S NEW
+🐺 PACK CALL
+🔥 TOP CALL
+"""
+
 def _cell(t):
     return {"text": {"_": "TextPlain", "text": t}}
 
@@ -129,21 +137,62 @@ class TestSnowiperSamples(unittest.TestCase):
 
     def test_graduated_call(self) -> None:
         self.assertEqual(self.al.parse_snowiper_meta(SNOW_GRADUATED), {
-            "snow_score": 74.0, "snow_is_bc": 0, "snow_top10": 29.0, "snow_dev": 1.1, "snow_sw": 2,
+            "snow_score": 74.0,
+            "snow_is_bc": 0,
+            "snow_top10": 29.0,
+            "snow_dev": 1.1,
+            "snow_sw": 2,
+            "snow_call_type": "CALL",
+            "snow_is_top": 1,
+            "snow_is_pack": 1,
+            "snow_is_dangerous": 0,
+            "snow_note": "✅ bought by the bot",
         })
         self.assertEqual(self.al.extract_mints(SNOW_GRADUATED), ["FmfvfVzs34gWQgCQ2w4qdP8ZBX9JvS3fPFJawJJJ6Ler"])
 
     def test_bonding_curve_call(self) -> None:
         sm = self.al.parse_snowiper_meta(SNOW_BONDING)
-        self.assertEqual((sm["snow_score"], sm["snow_is_bc"], sm["snow_sw"]), (61.0, 1, 0))
+        self.assertEqual(
+            (sm["snow_score"], sm["snow_is_bc"], sm["snow_sw"], sm["snow_call_type"], sm["snow_is_dangerous"], sm["snow_is_top"], sm["snow_is_pack"]),
+            (61.0, 1, 0, "DANGEROUS", 1, 0, 0),
+        )
+        self.assertEqual(sm["snow_note"], "🚀 vertical pump: not chasing it, waiting for it to cool down")
 
     def test_old_call_without_dev(self) -> None:
         sm = self.al.parse_snowiper_meta(SNOW_GRADUATED.replace("👥 top10 29% · dev 1.1%", "👥 top10 23%"))
         self.assertEqual((sm["snow_top10"], sm["snow_dev"]), (23.0, None))
 
-    def test_non_calls_have_no_mint(self) -> None:
+    def test_non_calls_are_ignored(self) -> None:
         self.assertEqual(self.al.parse_snowiper_meta(SNOW_UPDATE), {})
+        self.assertEqual(self.al.parse_snowiper_meta(SNOW_DAILY), {})
+        self.assertEqual(self.al.parse_snowiper_meta(SNOW_ANNOUNCE), {})
         self.assertEqual(self.al.extract_mints(SNOW_DAILY), [])
+
+    def test_snow_v2_metadata_persisted_in_calls_db(self) -> None:
+        import asyncio
+        import tempfile
+        from unittest import mock
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db_path = os.path.join(tmp.name, "alpha_calls.db")
+        sm = self.al.parse_snowiper_meta(SNOW_GRADUATED)
+        mint = self.al.extract_mints(SNOW_GRADUATED)[0]
+        with mock.patch.object(self.al, "DB_PATH", db_path), \
+             mock.patch.object(self.al, "LATENCY_DELAY_SEC", 0), \
+             mock.patch.object(self.al, "jupiter_quote", return_value={"outAmount": "1000000", "priceImpactPct": "0.01"}), \
+             mock.patch.object(self.al, "fetch_dexscreener", return_value={"symbol": "Grinch", "dex": "pumpswap", "px": 0.01, "liq": 100000.0, "mc": 100000.0, "vol5": 1000.0}), \
+             mock.patch.object(self.al, "fetch_rugcheck", return_value=(10.0, "")):
+            conn = self.al.init_db()
+            try:
+                asyncio.run(self.al._handle_mint(conn, -1001, 1762, -1001, "sn0wiper", mint, 1700000000.0, snow_meta=sm))
+                row = conn.execute(
+                    "SELECT snow_score, snow_call_type, snow_is_top, snow_is_pack, snow_is_dangerous, snow_note FROM calls WHERE mint=?",
+                    (mint,),
+                ).fetchone()
+            finally:
+                conn.close()
+        self.assertEqual(row, (74.0, "CALL", 1, 1, 0, "✅ bought by the bot"))
 
 
 class TestVeritasSamples(unittest.TestCase):
