@@ -1978,6 +1978,37 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
 
 
 
+ALPHA_PAPER_DB = "/home/azureuser/memecoin_bot/alpha_paper.db"
+
+
+def _alpha_position_lines(tok_addr: str | None) -> list[str]:
+    """/coin lines for the Sn0wiper/Veritas/Alpha paper positions on a mint (alpha_paper.db)."""
+    if not tok_addr or not os.path.exists(ALPHA_PAPER_DB):
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{ALPHA_PAPER_DB}?mode=ro", uri=True, timeout=3)
+        try:
+            rows = conn.execute(
+                "SELECT wallet, id, status, last_mult, peak_mult, exit_mult, exit_reason, pnl_eur "
+                "FROM positions WHERE mint = ? ORDER BY id",
+                (tok_addr,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log(f"[COIN] alpha_paper.db non leggibile: {exc}")
+        return []
+    out = []
+    for wallet, pid, status, last_m, peak_m, exit_m, reason, pnl in rows:
+        tag = html.escape(str(wallet).removeprefix("W_"))
+        if status == "CLOSED" and pnl is not None:
+            rsn = f" [{html.escape(str(reason))}]" if reason else ""
+            out.append(f"❄️ <b>{tag} #{pid}</b>: <b>{float(pnl):+.2f}€</b> @ {float(exit_m or 0):.2f}x{rsn}")
+        else:
+            out.append(f"❄️ <b>{tag} #{pid}</b>: <b>OPEN</b> {float(last_m or 1):.2f}x (pk {float(peak_m or 1):.2f}x)")
+    return out
+
+
 def coin_refresh_markup(msg: str) -> dict | None:
     import re
     m = re.search(r"Mint:</b> <code>([A-Za-z0-9]+)</code>", msg)
@@ -2446,6 +2477,8 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
             _ex_s = f" | {' | '.join(_extra_w)}" if _extra_w else ""
             lines.append(f"{_w_icons.get(_wk, '')} <b>{_wk} #{_pid}</b>{_e_part}: {_res}{_ex_s}")
             _first_w = False
+
+    lines.extend(_alpha_position_lines(tok_addr))
 
     if not pos_w2 or not any(pos_w2.values()):
         _skip_diag = _diagnose_wave2_skip(tok_addr, SOURCE_DB)

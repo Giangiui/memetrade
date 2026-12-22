@@ -328,6 +328,26 @@ class TestPaperTraderOps(unittest.TestCase):
             pt.maybe_run_daily_backup()
             self.assertEqual(th.call_count, 1)
 
+    def test_coin_lists_alpha_positions(self) -> None:
+        import paper_trader as pt
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        db = os.path.join(tmp.name, "alpha_paper.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE positions (id INTEGER PRIMARY KEY, wallet TEXT, mint TEXT, status TEXT, last_mult REAL, "
+                  "peak_mult REAL, exit_mult REAL, exit_reason TEXT, pnl_eur REAL)")
+        c.execute("INSERT INTO positions VALUES (1, 'W_SNOW_S70_20', 'M', 'CLOSED', 2.5, 2.6, 2.5, 'TP_2_5X', 15.0)")
+        c.execute("INSERT INTO positions VALUES (2, 'W_VERITAS_PTP', 'M', 'OPEN', 1.3, 1.5, NULL, NULL, NULL)")
+        c.commit()
+        c.close()
+        with mock.patch.object(pt, "ALPHA_PAPER_DB", db):
+            lines = pt._alpha_position_lines("M")
+        self.assertEqual(lines, [
+            "❄️ <b>SNOW_S70_20 #1</b>: <b>+15.00€</b> @ 2.50x [TP_2_5X]",
+            "❄️ <b>VERITAS_PTP #2</b>: <b>OPEN</b> 1.30x (pk 1.50x)",
+        ])
+
     def test_status_db_block_lists_every_wallet(self) -> None:
         import paper_trader as pt
         import wallets_config
