@@ -42,6 +42,10 @@ JUP_URLS = [
 
 MINT_RE = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{32,44}\b")
 
+# Veritas edits received before handle_mint has inserted the call: (chat_id, msg_id) -> (ts, ver_meta)
+_PENDING_VER_EDITS: dict[tuple[int, int], tuple[float, dict]] = {}
+PENDING_VER_EDIT_TTL_SEC = 3600.0
+
 
 def log(msg: str):
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
@@ -221,7 +225,7 @@ def fmt_elapsed(age_min: float) -> str:
 def parse_snowiper_meta(text: str) -> dict:
     if not text or "SN0WIPER RADAR" not in text:
         return {}
-    m_sc = re.search(r"(\d+)/100", text)
+    m_sc = re.search(r"(\d+(?:\.\d+)?)\s*/\s*100", text)
     m_t10 = re.search(r"top10\s+(\d+(?:\.\d+)?)%", text, re.I)
     m_dev = re.search(r"dev\s+(\d+(?:\.\d+)?)%", text, re.I)
     m_sw = re.search(r"smart wallet\s+(\d+)", text, re.I)
@@ -354,7 +358,12 @@ async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sende
     dex_name = dex.get("dex") or "bonding"
 
     sm = snow_meta or {}
-    vm = ver_meta or {}
+    vm = dict(ver_meta or {})
+    # No await between here and the INSERT: an edit handled before this point is merged now,
+    # one handled after it finds the row and UPDATEs it.
+    pending = _PENDING_VER_EDITS.pop((chat_id, msg_id), None)
+    if pending:
+        vm.update({k: v for k, v in pending[1].items() if v is not None})
     conn.execute("""
         INSERT INTO calls (
             call_ts, chat_id, msg_id, sender_id, sender_username, is_top_caller,
@@ -583,34 +592,41 @@ async def main():
                     return
                 if all(v is None for k, v in vm.items() if k != "ver_tax"):
                     return
-                for _ in range(6):
-                    cur = conn.execute(
-                        "UPDATE calls SET "
-                        "ver_top10 = COALESCE(?, ver_top10), "
-                        "ver_bundler = COALESCE(?, ver_bundler), "
-                        "ver_bot = COALESCE(?, ver_bot), "
-                        "ver_fresh = COALESCE(?, ver_fresh), "
-                        "ver_dev_linked = COALESCE(?, ver_dev_linked), "
-                        "ver_smart = COALESCE(?, ver_smart), "
-                        "ver_tax = COALESCE(?, ver_tax), "
-                        "ver_img_copies = COALESCE(?, ver_img_copies) "
-                        "WHERE chat_id=? AND msg_id=?",
-                        (
-                            vm.get("ver_top10"), vm.get("ver_bundler"), vm.get("ver_bot"),
-                            vm.get("ver_fresh"), vm.get("ver_dev_linked"), vm.get("ver_smart"),
-                            vm.get("ver_tax"), vm.get("ver_img_copies"),
-                            event.chat_id, event.id,
-                        ),
+                cur = conn.execute(
+                    "UPDATE calls SET "
+                    "ver_top10 = COALESCE(?, ver_top10), "
+                    "ver_bundler = COALESCE(?, ver_bundler), "
+                    "ver_bot = COALESCE(?, ver_bot), "
+                    "ver_fresh = COALESCE(?, ver_fresh), "
+                    "ver_dev_linked = COALESCE(?, ver_dev_linked), "
+                    "ver_smart = COALESCE(?, ver_smart), "
+                    "ver_tax = COALESCE(?, ver_tax), "
+                    "ver_img_copies = COALESCE(?, ver_img_copies) "
+                    "WHERE chat_id=? AND msg_id=?",
+                    (
+                        vm.get("ver_top10"), vm.get("ver_bundler"), vm.get("ver_bot"),
+                        vm.get("ver_fresh"), vm.get("ver_dev_linked"), vm.get("ver_smart"),
+                        vm.get("ver_tax"), vm.get("ver_img_copies"),
+                        event.chat_id, event.id,
+                    ),
+                )
+                conn.commit()
+                if cur.rowcount > 0:
+                    log(
+                        f"EDIT VERITAS | msg={event.id} | {v_mint[:8]} | "
+                        f"T10={vm.get('ver_top10')} Bnd={vm.get('ver_bundler')} "
+                        f"Dvl={vm.get('ver_dev_linked')} Smt={vm.get('ver_smart')}"
                     )
-                    conn.commit()
-                    if cur.rowcount > 0:
-                        log(
-                            f"EDIT VERITAS | msg={event.id} | {v_mint[:8]} | "
-                            f"T10={vm.get('ver_top10')} Bnd={vm.get('ver_bundler')} "
-                            f"Dvl={vm.get('ver_dev_linked')} Smt={vm.get('ver_smart')}"
-                        )
-                        break
-                    await asyncio.sleep(1.5)
+                else:
+                    # handle_mint is still waiting on its quotes: it merges this when it inserts the call
+                    now_ts = time.time()
+                    for k in [k for k, (ts, _) in _PENDING_VER_EDITS.items() if now_ts - ts > PENDING_VER_EDIT_TTL_SEC]:
+                        _PENDING_VER_EDITS.pop(k, None)
+                    key = (event.chat_id, event.id)
+                    merged = dict(_PENDING_VER_EDITS.get(key, (now_ts, {}))[1])
+                    merged.update({k: v for k, v in vm.items() if v is not None})
+                    _PENDING_VER_EDITS[key] = (now_ts, merged)
+                    log(f"EDIT VERITAS | msg={event.id} | {v_mint[:8]} | call non ancora salvata: metadati in attesa")
             except Exception as exc:
                 log(f"ERR on_edit_veritas: {exc}")
 

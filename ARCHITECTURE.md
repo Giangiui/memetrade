@@ -101,9 +101,11 @@ All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`us
   * `W_SNOW_S70_GH25`: `snow_score >= 70`, `imp <= 2.5%`, `grads_1h >= 25`
   * `W_SNOW_T18_GH25`: `grads_1h >= 25`, `imp <= 2.5%`
   * `W_SNOW_T18_CONF`: `grads_1h >= 25`, `imp <= 2.0%`, `entry_vl < 2.0`
-  * *Sn0wiper v3 exits:* `SL -25%`, TP1 50% at `2.5x`, TP2 at `2.5x` (or `TIME_2H` at 2h).
+  * *Sn0wiper v3 exits:* `SL -25%`; TP1 sells 40% at `1.5x`, TP2 another 30% at `2.0x`, the remaining 30% exits at `2.5x` (a jump straight to `2.0x` sells 70% at once, straight to `2.5x` sells everything); otherwise `TIME_2H` at 2h.
 * **Veritas v2** (`sender_username == "veritas"`, no tax, `liq >= $10k`, `mc $20k–$100k`, `0 < imp <= 3.0%`, `ver_top10 <= 25%`, `ver_dev_linked <= 5%`):
   * `W_VERITAS_PTP`: all valid calls; `W_VERITAS_CLEAN`, `W_VERITAS_BE`, `W_VERITAS_FAST`: only when `dex == pumpswap`, `liq < $25k`, `ver_bundler <= 20%`, `ver_dev_linked == 0`.
+  * A Veritas call is evaluated once its edit with `ver_top10`/`ver_dev_linked` is stored (at most `VER_META_WAIT_SEC = 60s` after the call); an edit received before `alpha_listener` has saved the call is kept in memory and merged at insert.
+* **Time exits without a Jupiter quote** (`TIME_2H`/`TIME_4H`/`TIME_24H`): `0x` on a confirmed dead pool (`no_route` + no DexScreener pair or liq `< $500`), otherwise the quote is retried for up to `TIME_EXIT_GRACE_SEC = 600s`, then the position closes at `last_mult`.
 
 ---
 

@@ -414,6 +414,125 @@ class TestHttpResilience(unittest.TestCase):
         self.assertEqual((attempts, checked), (0, 0))
 
 
+def _import_alpha_listener():
+    if "telethon" not in sys.modules:
+        try:
+            importlib.import_module("telethon")
+        except ModuleNotFoundError:
+            telethon_mod = types.ModuleType("telethon")
+            telethon_mod.TelegramClient = object
+            telethon_mod.events = types.SimpleNamespace(NewMessage=object, MessageEdited=object)
+            sessions_mod = types.ModuleType("telethon.sessions")
+            sessions_mod.StringSession = object
+            sys.modules.update({"telethon": telethon_mod, "telethon.sessions": sessions_mod})
+    return importlib.import_module("alpha_listener")
+
+
+class TestAlphaRacesAndExits(unittest.TestCase):
+    def setUp(self) -> None:
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmpdir.cleanup)
+
+    def test_snowiper_decimal_score(self) -> None:
+        al = _import_alpha_listener()
+        sm = al.parse_snowiper_meta("SN0WIPER RADAR\nScore 78.5/100\nTop10 21.5% | Dev 1.2% | Smart Wallet 3")
+        self.assertEqual(sm["snow_score"], 78.5)
+
+    def test_veritas_edit_before_insert_is_merged(self) -> None:
+        import asyncio
+
+        al = _import_alpha_listener()
+        with mock.patch.object(al, "DB_PATH", os.path.join(self._tmpdir.name, "alpha_calls.db")):
+            conn = al.init_db()
+        self.addCleanup(conn.close)
+        al._PENDING_VER_EDITS[(-100, 42)] = (time.time(), {"ver_top10": 12.0, "ver_dev_linked": 0.0, "ver_tax": 0})
+        with mock.patch.object(al, "LATENCY_DELAY_SEC", 0.0), \
+             mock.patch.object(al, "jupiter_quote", return_value={"outAmount": "1000", "priceImpactPct": "0.01"}), \
+             mock.patch.object(al, "fetch_dexscreener", return_value={"symbol": "V", "dex": "pumpswap", "px": 1.0, "liq": 15000.0, "mc": 30000.0, "vol5": 1.0}), \
+             mock.patch.object(al, "fetch_rugcheck", return_value=(5.0, "")):
+            asyncio.run(al.handle_mint(conn, -100, 42, 7, "veritas", "MintVer1111111111111111111111111111111111", time.time(),
+                                       ver_meta={"ver_top10": None, "ver_dev_linked": None, "ver_bundler": 9.0, "ver_tax": 0}))
+        row = conn.execute("SELECT ver_top10, ver_dev_linked, ver_bundler FROM calls WHERE msg_id=42").fetchone()
+        self.assertEqual(row, (12.0, 0.0, 9.0))
+        self.assertNotIn((-100, 42), al._PENDING_VER_EDITS)
+
+    def _paper(self):
+        import alpha_paper_wallet as apw
+
+        for name, val in (("PAPER_DB", "alpha_paper.db"), ("CALLS_DB", "alpha_calls.db")):
+            p = mock.patch.object(apw, name, os.path.join(self._tmpdir.name, val))
+            p.start()
+            self.addCleanup(p.stop)
+        for name, val in (("notify", None), ("get_grads_1h", 30), ("calc_jup_rt_spread_pct", 1.0), ("_record_alpha_near_miss", None)):
+            p = mock.patch.object(apw, name, return_value=val)
+            p.start()
+            self.addCleanup(p.stop)
+        pconn = apw.init_paper_db()
+        self.addCleanup(pconn.close)
+        return apw, pconn
+
+    def test_veritas_call_waits_for_metadata(self) -> None:
+        apw, pconn = self._paper()
+        cconn = sqlite3.connect(apw.CALLS_DB)
+        cconn.execute(
+            "CREATE TABLE calls (id INTEGER PRIMARY KEY, call_ts REAL, sender_id INTEGER, sender_username TEXT, "
+            "is_top_caller INTEGER, mint TEXT, symbol TEXT, dex TEXT, entry_jup_ok INTEGER, entry_tok_raw INTEGER, "
+            "entry_price_impact REAL, entry_liq REAL, entry_mc REAL, rc_score REAL, ver_top10 REAL, ver_bundler REAL, "
+            "ver_dev_linked REAL, ver_tax INTEGER)"
+        )
+        cconn.execute(
+            "INSERT INTO calls VALUES (1, ?, 7, 'veritas', 0, 'MintV', 'V', 'pumpswap', 1, 1000, 1.0, 15000, 30000, 5, "
+            "NULL, NULL, NULL, 0)", (time.time(),)
+        )
+        cconn.commit()
+        apw.set_meta(pconn, "last_call_id", "0")
+
+        apw.poll_new_calls(pconn)
+        self.assertEqual(apw.get_meta(pconn, "last_call_id"), "0")
+        self.assertEqual(pconn.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 0)
+
+        # Veritas' edit lands: the call qualifies for PTP and the clean wallets
+        cconn.execute("UPDATE calls SET ver_top10=10, ver_bundler=5, ver_dev_linked=0 WHERE id=1")
+        cconn.commit()
+        cconn.close()
+        apw.poll_new_calls(pconn)
+        self.assertEqual(apw.get_meta(pconn, "last_call_id"), "1")
+        wallets = {r[0] for r in pconn.execute("SELECT wallet FROM positions")}
+        self.assertEqual(wallets, {"W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"})
+
+    def _open_snow(self, pconn, age_sec: float, last_mult: float) -> int:
+        cur = pconn.execute(
+            "INSERT INTO positions (wallet, call_id, entry_ts, caller, mint, symbol, entry_tok_raw, size_eur, "
+            "last_mult, last_check_ts) VALUES ('W_SNOW_S70_20', "
+            "(SELECT COALESCE(MAX(call_id), 0) + 1 FROM positions), ?, 'sn0wiper', 'MintS', 'S', 1000, 10.0, ?, 0)",
+            (time.time() - age_sec, last_mult),
+        )
+        pconn.commit()
+        return cur.lastrowid
+
+    def test_time_exit_without_quote(self) -> None:
+        apw, pconn = self._paper()
+        rug = self._open_snow(pconn, 7300, 1.2)
+        with mock.patch.object(apw.pt, "jupiter_quote_ex", return_value=(None, "no_route", "NO_ROUTE")), \
+             mock.patch.object(apw, "_dex_pairs", return_value=[]):
+            apw.check_open_positions(pconn)
+        self.assertEqual(
+            pconn.execute("SELECT status, exit_reason, exit_mult, pnl_eur FROM positions WHERE id=?", (rug,)).fetchone(),
+            ("CLOSED", "TIME_2H", 0.0, -10.0),
+        )
+
+        # Transient failure: retried within the grace window, then closed at last_mult
+        pending = self._open_snow(pconn, 7300, 1.2)
+        late = self._open_snow(pconn, 7200 + apw.TIME_EXIT_GRACE_SEC + 60, 1.2)
+        with mock.patch.object(apw.pt, "jupiter_quote_ex", return_value=(None, "transient", "HTTP 429")):
+            apw.check_open_positions(pconn)
+        self.assertEqual(pconn.execute("SELECT status FROM positions WHERE id=?", (pending,)).fetchone()[0], "OPEN")
+        self.assertEqual(
+            pconn.execute("SELECT status, exit_mult, pnl_eur FROM positions WHERE id=?", (late,)).fetchone(),
+            ("CLOSED", 1.2, 2.0),
+        )
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

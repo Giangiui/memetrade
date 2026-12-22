@@ -24,6 +24,8 @@ MAX_HOLD_SEC = 24 * 3600
 MAX_IMPACT_PCT = 2.0
 MAX_RC_SCORE = 50.0
 MIN_LIQ_USD = 10000.0
+VER_META_WAIT_SEC = 60.0  # wait this long after the call for Veritas' edit with top10/dev-linked
+TIME_EXIT_GRACE_SEC = 600.0  # time exits retry a failed quote this long before using last_mult
 
 WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF", "W_VERITAS", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST")
 
@@ -51,86 +53,33 @@ def init_paper_db() -> sqlite3.Connection:
         )
     """)
 
-    tbl = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='positions'"
-    ).fetchone()
-
-    if tbl is None:
-        conn.execute("""
-            CREATE TABLE positions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                wallet TEXT NOT NULL DEFAULT 'W_ALPHA',
-                call_id INTEGER NOT NULL,
-                entry_ts REAL NOT NULL,
-                caller TEXT,
-                mint TEXT NOT NULL,
-                symbol TEXT,
-                dex TEXT,
-                entry_tok_raw INTEGER NOT NULL,
-                entry_impact REAL,
-                rc_score REAL,
-                entry_liq REAL,
-                size_eur REAL NOT NULL,
-                peak_mult REAL DEFAULT 1.0,
-                trough_mult REAL DEFAULT 1.0,
-                last_mult REAL DEFAULT 1.0,
-                last_check_ts REAL DEFAULT 0,
-                status TEXT DEFAULT 'OPEN',
-                exit_ts REAL,
-                exit_mult REAL,
-                exit_reason TEXT,
-                pnl_eur REAL,
-                UNIQUE(wallet, call_id)
-            )
-        """)
-    else:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-        if "wallet" not in cols or "trough_mult" not in cols:
-            log("Migrazione tabella positions -> aggiunta wallet, trough_mult e UNIQUE(wallet, call_id)")
-            conn.execute("ALTER TABLE positions RENAME TO positions_old;")
-            conn.execute("""
-                CREATE TABLE positions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    wallet TEXT NOT NULL DEFAULT 'W_ALPHA',
-                    call_id INTEGER NOT NULL,
-                    entry_ts REAL NOT NULL,
-                    caller TEXT,
-                    mint TEXT NOT NULL,
-                    symbol TEXT,
-                    dex TEXT,
-                    entry_tok_raw INTEGER NOT NULL,
-                    entry_impact REAL,
-                    rc_score REAL,
-                    entry_liq REAL,
-                    size_eur REAL NOT NULL,
-                    peak_mult REAL DEFAULT 1.0,
-                    trough_mult REAL DEFAULT 1.0,
-                    last_mult REAL DEFAULT 1.0,
-                    last_check_ts REAL DEFAULT 0,
-                    status TEXT DEFAULT 'OPEN',
-                    exit_ts REAL,
-                    exit_mult REAL,
-                    exit_reason TEXT,
-                    pnl_eur REAL,
-                    UNIQUE(wallet, call_id)
-                )
-            """)
-            liq_expr = "entry_liq" if "entry_liq" in cols else "NULL"
-            conn.execute(f"""
-                INSERT INTO positions (
-                    wallet, call_id, entry_ts, caller, mint, symbol, dex,
-                    entry_tok_raw, entry_impact, rc_score, entry_liq, size_eur,
-                    peak_mult, trough_mult, last_mult, last_check_ts,
-                    status, exit_ts, exit_mult, exit_reason, pnl_eur
-                )
-                SELECT
-                    'W_ALPHA', call_id, entry_ts, caller, mint, symbol, dex,
-                    entry_tok_raw, entry_impact, rc_score, {liq_expr}, size_eur,
-                    peak_mult, MIN(1.0, COALESCE(last_mult, 1.0)), last_mult, last_check_ts,
-                    status, exit_ts, exit_mult, exit_reason, pnl_eur
-                FROM positions_old
-            """)
-            conn.execute("DROP TABLE positions_old;")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            wallet TEXT NOT NULL DEFAULT 'W_ALPHA',
+            call_id INTEGER NOT NULL,
+            entry_ts REAL NOT NULL,
+            caller TEXT,
+            mint TEXT NOT NULL,
+            symbol TEXT,
+            dex TEXT,
+            entry_tok_raw INTEGER NOT NULL,
+            entry_impact REAL,
+            rc_score REAL,
+            entry_liq REAL,
+            size_eur REAL NOT NULL,
+            peak_mult REAL DEFAULT 1.0,
+            trough_mult REAL DEFAULT 1.0,
+            last_mult REAL DEFAULT 1.0,
+            last_check_ts REAL DEFAULT 0,
+            status TEXT DEFAULT 'OPEN',
+            exit_ts REAL,
+            exit_mult REAL,
+            exit_reason TEXT,
+            pnl_eur REAL,
+            UNIQUE(wallet, call_id)
+        )
+    """)
 
     pcols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
     for col, col_def in [
@@ -205,30 +154,64 @@ def _record_alpha_near_miss(engine: str, reason: str, r, grads_1h=None, rt_sprea
         pass
 
 
+def _dex_pairs(mint: str) -> list[dict] | None:
+    """Solana DexScreener pairs whose base token is mint; None if DexScreener failed twice."""
+    import json as _js
+    import urllib.request as _ur
+    url = f"https://api.dexscreener.com/latest/dex/tokens/{mint}"
+    req = _ur.Request(url, headers={"User-Agent": "alpha-paper/1.0"})
+    for attempt in range(2):
+        try:
+            with _ur.urlopen(req, timeout=6) as resp:
+                data = _js.loads(resp.read().decode("utf-8"))
+            return [
+                p for p in (data.get("pairs") or [])
+                if p.get("chainId") in (None, "solana") and (p.get("baseToken") or {}).get("address") == mint
+            ]
+        except Exception as exc:
+            if attempt == 1:
+                log(f"ERR DexScreener {mint[:8]}: {exc}")
+                return None
+            time.sleep(1.0)
+    return None
+
+
 def fetch_live_vl(mint: str):
+    pairs = _dex_pairs(mint)
+    if pairs is None:
+        return None
     try:
-        import json as _js
-        import urllib.request as _ur
-        url = f"https://api.dexscreener.com/latest/dex/tokens/{mint}"
-        req = _ur.Request(url, headers={"User-Agent": "alpha-paper/1.0"})
-        with _ur.urlopen(req, timeout=6) as resp:
-            data = _js.loads(resp.read().decode("utf-8"))
         best_liq = -1.0
         best_vol5 = None
-        for p in data.get("pairs") or []:
-            if p.get("chainId") not in (None, "solana"):
-                continue
-            if (p.get("baseToken") or {}).get("address") != mint:
-                continue
+        for p in pairs:
             liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
             if liq > best_liq:
                 best_liq = liq
                 best_vol5 = float(((p.get("volume") or {}).get("m5")) or 0.0)
         if best_liq > 0.0 and best_vol5 is not None:
             return round(best_vol5 / best_liq, 4)
-    except Exception:
-        pass
+    except Exception as exc:
+        log(f"ERR fetch_live_vl {mint[:8]}: {exc}")
     return None
+
+
+def _time_exit_mult(mint: str, mult, q_err: str, last_m, overdue_sec: float):
+    """Exit multiple for a time exit; None means retry at the next check.
+
+    Without a quote: a confirmed dead pool (no route + no pair or liq < $500) exits at 0x;
+    otherwise wait up to TIME_EXIT_GRACE_SEC for a quote, then fall back to last_mult.
+    """
+    if mult is not None:
+        return mult
+    if q_err == "no_route":
+        pairs = _dex_pairs(mint)
+        if pairs is not None:
+            best_liq = max((float((p.get("liquidity") or {}).get("usd") or 0.0) for p in pairs), default=0.0)
+            if best_liq < 500.0:
+                return 0.0
+    if overdue_sec < TIME_EXIT_GRACE_SEC:
+        return None
+    return last_m if last_m is not None else 0.0
 
 
 def get_meta(conn: sqlite3.Connection, key: str):
@@ -295,6 +278,15 @@ def poll_new_calls(pconn: sqlite3.Connection):
 
     for r in rows:
         cid = r["id"]
+        if (
+            r["sender_username"] == "veritas"
+            and ((r["ver_top10"] if "ver_top10" in r.keys() else None) is None
+                 or (r["ver_dev_linked"] if "ver_dev_linked" in r.keys() else None) is None)
+            and (time.time() - float(r["call_ts"])) < VER_META_WAIT_SEC
+        ):
+            # Veritas edits its message with top10/dev-linked after posting: judge the call once
+            # they arrive (or after VER_META_WAIT_SEC). Later calls wait with it: last_call_id stays here.
+            break
         set_meta(pconn, "last_call_id", str(cid))
 
         is_snow = (r["sender_username"] == "sn0wiper")
@@ -434,7 +426,7 @@ def check_open_positions(pconn: sqlite3.Connection):
         FROM positions WHERE status='OPEN'
     """).fetchall()
 
-    quote_cache: dict[tuple[str, int], float | None] = {}
+    quote_cache: dict[tuple[str, int], tuple[float | None, str]] = {}
     due_keys: set[tuple[str, int]] = set()
     for _r in rows:
         _w, _ets, _mint, _traw, _pk, _lm, _lchk, _tp1d, _tp2d = _r[1], _r[2], _r[4], _r[6], _r[7], _r[9], _r[10], _r[11], _r[14]
@@ -492,15 +484,16 @@ def check_open_positions(pconn: sqlite3.Connection):
         q_key = (mint, int(tok_raw))
         if q_key not in quote_cache:
             mult_val = None
+            err_kind = "transient"
             try:
-                q = pt.jupiter_quote(mint, USDC_MINT, int(tok_raw), use_cache=False)
+                q, err_kind, _ = pt.jupiter_quote_ex(mint, USDC_MINT, int(tok_raw), use_cache=False)
                 if q and q.get("outAmount"):
                     mult_val = (int(q["outAmount"]) / 1_000_000.0) / ENTRY_USDC
             except Exception as exc:
                 log(f"ERR jup quote {sym}: {exc}")
-            quote_cache[q_key] = mult_val
+            quote_cache[q_key] = (mult_val, err_kind)
 
-        mult = quote_cache[q_key]
+        mult, q_err = quote_cache[q_key]
         peak_m = peak_m if peak_m is not None else 1.0
         trough_m = trough_m if trough_m is not None else 1.0
         if mult is not None:
@@ -522,7 +515,7 @@ def check_open_positions(pconn: sqlite3.Connection):
                 exit_mult = mult
             elif age_sec >= 7200:
                 exit_reason = "TIME_2H"
-                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+                exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - hold_limit)
         elif wallet == "W_SNOW_PTP":
             if not tp1_done and mult is not None and mult >= 3.5:
                 exit_reason = "TP_3_5X"
@@ -546,7 +539,7 @@ def check_open_positions(pconn: sqlite3.Connection):
                 exit_mult = mult
             elif age_sec >= 7200:
                 exit_reason = "TP1_TIME2H" if tp1_done else "TIME_2H"
-                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+                exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - hold_limit)
         elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
             _ftp = 2.5 if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else 3.5
             _ftag = "TP2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else "TP3_5X"
@@ -599,7 +592,7 @@ def check_open_positions(pconn: sqlite3.Connection):
                 exit_mult = mult
             elif age_sec >= 7200:
                 exit_reason = "TP2_TIME2H" if tp2_done else ("TP1_TIME2H" if tp1_done else "TIME_2H")
-                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+                exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - hold_limit)
         elif wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"):
             has_be = wallet in ("W_VERITAS_BE", "W_VERITAS_FAST")
             is_fast = (wallet == "W_VERITAS_FAST")
@@ -636,7 +629,7 @@ def check_open_positions(pconn: sqlite3.Connection):
                 exit_mult = mult
             elif age_sec >= 14400:
                 exit_reason = "TP1_TIME4H" if tp1_done else "TIME_4H"
-                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+                exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - hold_limit)
         else:
             if mult is not None and mult >= TP_MULT:
                 exit_reason = "TP_5X"
@@ -646,7 +639,10 @@ def check_open_positions(pconn: sqlite3.Connection):
                 exit_mult = mult
             elif age_sec >= MAX_HOLD_SEC:
                 exit_reason = "TIME_24H"
-                exit_mult = mult if mult is not None else (last_m if last_m is not None else 0.0)
+                exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - hold_limit)
+
+        if exit_reason and exit_mult is None:
+            exit_reason = None  # time exit without a usable quote yet: retry at the next check
 
         if exit_reason:
             if wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_SNOW_PTP") and tp1_done:
