@@ -174,6 +174,75 @@ class TestSignalAndParsers(unittest.TestCase):
         self.assertIn("Uso:", msg_bad_db)
 
 
+class TestPnlAndSignalMath(unittest.TestCase):
+    def _frenzy_series(self, now_ts: float) -> list[dict]:
+        snap = {"px": 1.0, "liq": 20000.0, "mc": 60000.0, "vol5": 20000.0, "txns5": 250, "buys5": 160, "age": 12.0}
+        return [dict(snap, ts=now_ts - 40.0), dict(snap, ts=now_ts - 10.0, px=1.05)]
+
+    def test_frenzy_signal_rejects_missing_mc_and_single_snapshot(self) -> None:
+        import wave2_trader as w2
+
+        now_ts = time.time()
+        tmeta = {"source": "pumpfun_grad", "rc": 5.0, "mint_revoked": 1, "freeze_revoked": 1, "risks": ""}
+        kw = dict(req_dp=False, dp_max_sec=0.0, br_min=0.55, br_max=0.75, vl_min=0.0, mc_max=100000.0)
+        series = self._frenzy_series(now_ts)
+        ok, _ = w2.check_frenzy_signal(series, tmeta, now_ts - 3600, now_ts, **kw)
+        self.assertTrue(ok)
+
+        no_mc = [dict(s, mc=0.0) for s in series]
+        ok_mc, sig_mc = w2.check_frenzy_signal(no_mc, tmeta, now_ts - 3600, now_ts, **kw)
+        self.assertFalse(ok_mc)
+        self.assertEqual(sig_mc["reason"], "mc_na")
+
+        ok_one, sig_one = w2.check_frenzy_signal(series[-1:], tmeta, now_ts - 3600, now_ts, **kw)
+        self.assertFalse(ok_one)
+        self.assertEqual(sig_one["reason"], "not_up")
+
+    def test_wave2_open_live_pnl_uses_decimals_and_cost_basis(self) -> None:
+        import wallets_config
+        import wave2_ui
+
+        f2 = next(w for w in wallets_config.WALLETS if w["key"] == "F2")
+        now_ts = time.time()
+        base = {"symbol": "T", "entry_ts": now_ts - 600, "exit_due_ts": now_ts + 300, "size_eur": 10.0,
+                "token_amount_raw": 10_000_000_000, "tok_dec": 9, "liq_usd": 20000.0}
+        # 9-decimal token, untouched: 10 tokens at 1.296 USD = 12 EUR -> +2.00
+        live_pos = dict(base, id=1, token="TokLive", rem_token_raw=10_000_000_000, realized_eur=0.0, t1_done=0)
+        # Moonbag after MB75 (15 EUR cashed), no live price: 25% held at cost basis -> +7.50
+        mb_pos = dict(base, id=2, token="TokMoon", rem_token_raw=2_500_000_000, realized_eur=15.0, t1_done=1)
+        empty = {"exists": False, "cash": 1000.0, "closed": [], "open": [], "first_ts": None}
+        data = {"exists": True, "cash": 1000.0, "closed": [], "open": [live_pos, mb_pos], "first_ts": now_ts}
+        with mock.patch.object(wave2_ui, "_load_wallet_data", side_effect=lambda db: data if db == f2["db"] else empty), \
+             mock.patch.object(wave2_ui, "_fetch_dex_live", return_value={"TokLive": {"px": 1.296, "liq": 20000.0}}):
+            msg, _ = wave2_ui.build_w2_open_message()
+            msg_mb, _ = wave2_ui.build_w2_open_message(only_moonbag=True)
+        self.assertIn("#1 (10€): <b>+2.00€</b>", msg)
+        self.assertIn("#2 (10€): <b>+7.50€</b>", msg_mb)
+
+    def test_alpha_open_pnl_uses_wallet_remaining_fraction(self) -> None:
+        import sys_commands
+
+        conn = sqlite3.connect(":memory:")
+        conn.row_factory = sqlite3.Row
+        conn.execute(
+            "CREATE TABLE positions (id INTEGER, wallet TEXT, symbol TEXT, mint TEXT, status TEXT, last_mult REAL, "
+            "peak_mult REAL, trough_mult REAL, size_eur REAL, tp1_done INTEGER, tp2_done INTEGER, "
+            "realized_eur REAL, entry_ts REAL)"
+        )
+        now_ts = time.time()
+        # S70_20 after TP1 (40% @ 1.5x = +2.00) and TP2 (30% @ 2.0x = +3.00): 30% left, now at 2.0x -> +8.00
+        conn.execute("INSERT INTO positions VALUES (1,'W_SNOW_S70_20','SNW','m1','OPEN',2.0,2.1,1.0,10.0,1,1,5.0,?)", (now_ts,))
+        # Veritas after TP1 (50% @ 2.0x = +5.00): 50% left, now at 2.0x -> +10.00
+        conn.execute("INSERT INTO positions VALUES (2,'W_VERITAS_PTP','VER','m2','OPEN',2.0,2.1,1.0,10.0,1,0,5.0,?)", (now_ts,))
+        rows = conn.execute("SELECT * FROM positions ORDER BY id").fetchall()
+        out = "\n".join(sys_commands._render_open_only(
+            rows, {"W_SNOW_S70_20": "S70_20", "W_VERITAS_PTP": "PTP"}, True, True,
+            {"W_SNOW_S70_20", "W_VERITAS_PTP"}, now_ts,
+        ))
+        self.assertIn("[S70_20] <b>SNW</b> · <b>2.00x</b> (+8.0€)", out)
+        self.assertIn("[PTP] <b>VER</b> · <b>2.00x</b> (+10.0€)", out)
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

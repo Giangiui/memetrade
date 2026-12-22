@@ -758,15 +758,18 @@ def check_frenzy_signal(
         return False, {"reason": "avgtx"}
     if not (br_min <= buy_ratio <= br_max):
         return False, {"reason": "buyr"}
+    if mc <= 0:
+        return False, {"reason": "mc_na"}
     if mc > mc_max:
         return False, {"reason": "mc_high"}
-    if mc > 0 and (liq / mc) > 1.0:
+    if (liq / mc) > 1.0:
         return False, {"reason": "liq_mc"}
-    if len(series) >= 2:
-        cur_px = float(last.get("px") or 0.0)
-        prev_px = float(series[-2].get("px") or 0.0)
-        if cur_px > 0 and prev_px > 0 and cur_px <= prev_px:
-            return False, {"reason": "not_up"}
+    if len(series) < 2:
+        return False, {"reason": "not_up"}
+    cur_px = float(last.get("px") or 0.0)
+    prev_px = float(series[-2].get("px") or 0.0)
+    if cur_px > 0 and prev_px > 0 and cur_px <= prev_px:
+        return False, {"reason": "not_up"}
     if tmeta.get("mint_revoked") == 0 or tmeta.get("freeze_revoked") == 0:
         return False, {"reason": "mf"}
     rc = tmeta.get("rc")
@@ -1341,7 +1344,12 @@ def main() -> None:
         log("Avvio 🌊 3.4 Engine (Breakout B1-B6 | Confirm C1 | Boost K1-K2 | Frenzy 3.4 F1-F4 | Latency 3s)")
         def _eq_now(wk: str) -> float:
             c = conns[wk]
-            op_sz = float(c.execute("SELECT COALESCE(SUM(size_eur), 0.0) FROM positions WHERE status='OPEN'").fetchone()[0])
+            # Cost basis still held: a moonbag that sold 75% keeps 25% of size_eur (the 75% is already in cash).
+            op_sz = float(c.execute(
+                "SELECT COALESCE(SUM(CASE WHEN token_amount_raw > 0 "
+                "THEN size_eur * rem_token_raw * 1.0 / token_amount_raw ELSE size_eur END), 0.0) "
+                "FROM positions WHERE status='OPEN'"
+            ).fetchone()[0])
             return get_cash(c) + op_sz
 
         def _short_nm(lbl: str) -> str:

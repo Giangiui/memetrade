@@ -79,7 +79,7 @@ All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`us
 | **🌙 F6** | `Moonbag 6h · Arch` | `wave2_w6.db` | — | — | `active=False` (archived; closes remaining open positions only) |
 
 #### Frenzy 3.4 Details (`check_frenzy_signal`), Exits, and Protections
-* **Shared Frenzy 3.4 base:** `source` in `('pumpfun_grad', 'pumpswap')`, freshness `<= 120s`, `age <= 30m`, `liq >= $15,000`, `vol5 >= $15,000`, `txns5 >= 150`, `avg_trade` in `$30–$120`, `buy_ratio` in `0.55–0.75`, `mc <= $100,000`, `liq/mc <= 1.0`, `cur_px > prev_px`, M/F OK, `rugcheck_score <= 15.0` (non-null), no toxic RugCheck flags.
+* **Shared Frenzy 3.4 base:** `source` in `('pumpfun_grad', 'pumpswap')`, freshness `<= 120s`, `age <= 30m`, `liq >= $15,000`, `vol5 >= $15,000`, `txns5 >= 150`, `avg_trade` in `$30–$120`, `buy_ratio` in `0.55–0.75`, `0 < mc <= $100,000` (missing `mc` rejected), `liq/mc <= 1.0`, `cur_px > prev_px` (at least 2 snapshots), M/F OK, `rugcheck_score <= 15.0` (non-null), no toxic RugCheck flags.
 * **Veritas filter (`veritas_ok`):** `top10_clean_pct <= 25.0` and `insider_pct <= 5.0` (both non-null).
 * **Live exits & Moonbag:** triggered on DexScreener `px_map` (2s) with **mandatory Jupiter confirmation** (`_confirm_jup_sl_pct`). On `F2`/`F3`/`F4`, if in profit at `TRAIL_25` or `TIME_15M`, `_try_moonbag_75` sells 75%, extends `exit_due_ts` to `entry_ts + 6h`, and manages the remaining 25% with `mb_trail` (arm `+200%`, trailing `-35%`).
 * **Active protections in `wave2_trader.py`:**
