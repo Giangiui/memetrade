@@ -174,7 +174,7 @@ def fetch_geckoterminal_pumpswap_fallback() -> int:
         logging.warning("GeckoTerminal fallback err: %s", exc)
         import html
         from tg_alerts import send_alert
-        send_alert("gecko_fb_err", f"🚨 <b>FALLBACK GECKOTERMINAL KO</b>\n<code>{html.escape(str(exc))[:300]}</code>", cooldown_sec=900)
+        send_alert("gecko_fb_err", f"🚨 <b>FALLBACK GECKOTERMINAL KO</b>\n<code>{html.escape(str(exc)[:300])}</code>", cooldown_sec=900)
     return added
 
 from requests.adapters import HTTPAdapter
@@ -985,7 +985,7 @@ def main():
             logging.error("Errore durante il ciclo: %s", exc)
             import html
             from tg_alerts import send_alert
-            send_alert("collector_loop_err", f"🚨 <b>ERRORE CICLO COLLECTOR</b>\n<code>{html.escape(str(exc))[:300]}</code>", cooldown_sec=900)
+            send_alert("collector_loop_err", f"🚨 <b>ERRORE CICLO COLLECTOR</b>\n<code>{html.escape(str(exc)[:300])}</code>", cooldown_sec=900)
         elapsed = time.time() - start
         time.sleep(max(1, LOOP_INTERVAL - elapsed))
 

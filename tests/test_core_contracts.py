@@ -258,6 +258,63 @@ class TestHttpResilience(unittest.TestCase):
         self.assertEqual((attempts, checked), (0, 0))
 
 
+class TestTicksAndMilestones(unittest.TestCase):
+    def setUp(self) -> None:
+        import tick_logger
+
+        self.tl = tick_logger
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        for cache in (tick_logger._LAST_VALID_PX, tick_logger._PENDING_JUMP):
+            cache.clear()
+
+    def test_real_rug_becomes_the_new_baseline(self) -> None:
+        flags = [self.tl._is_price_outlier("T", 1.0, px, 9000.0) for px in (1.0, 1.1, 0.01, 0.011, 0.012)]
+        self.assertEqual(flags, [0, 0, 1, 0, 0])
+        # an isolated spike stays an outlier and does not move the baseline
+        flags = [self.tl._is_price_outlier("S", 1.0, px, 9000.0) for px in (1.0, 20.0, 1.05)]
+        self.assertEqual(flags, [0, 1, 0])
+        self.assertAlmostEqual(self.tl._LAST_VALID_PX["S"], 1.05)
+        self.tl._forget_untracked({"S"})
+        self.assertNotIn("T", self.tl._LAST_VALID_PX)
+
+    def _wallet_db(self, name: str, rows) -> str:
+        path = os.path.join(self.tmp, name)
+        c = sqlite3.connect(path)
+        c.execute("CREATE TABLE positions (id INTEGER PRIMARY KEY, token TEXT, entry_px REAL, status TEXT, exit_ts REAL)")
+        c.executemany("INSERT INTO positions VALUES (?,?,?,?,?)", rows)
+        c.commit()
+        c.close()
+        return path
+
+    def test_open_position_wins_and_bad_db_is_skipped(self) -> None:
+        now = time.time()
+        a = self._wallet_db("a.db", [(1, "T", 1.0, "CLOSED", now - 60)])
+        b = self._wallet_db("b.db", [(7, "T", 1.2, "OPEN", None), (8, "U", 2.0, "OPEN", None)])
+        bad = os.path.join(self.tmp, "bad.db")
+        sqlite3.connect(bad).close()  # no positions table
+        with mock.patch.object(self.tl, "PAPER_DBS", [(0, a), (1000, bad), (2000, b)]), \
+             mock.patch.object(self.tl, "_WALLET_KEY_BY_DB", {a: "B1", bad: "X", b: "B2"}):
+            out = self.tl.get_open_positions()
+        self.assertEqual(sorted(out), [(2007, "T", 1.2, "B2"), (2008, "U", 2.0, "B2")])
+
+    def test_milestones_survive_bad_dbs_and_test_mode_uses_b2(self) -> None:
+        import check_milestones as cm
+
+        empty = os.path.join(self.tmp, "empty.db")
+        sqlite3.connect(empty).close()
+        with open(os.path.join(self.tmp, "corrupt.db"), "wb") as f:
+            f.write(b"x" * 4096)
+        with mock.patch.object(cm, "BASE_DIR", self.tmp):
+            self.assertEqual(cm.count_closed("empty.db", "W_X"), 0)
+            self.assertEqual(cm.count_closed("corrupt.db"), 0)
+        with mock.patch.object(cm, "count_closed", return_value=0), mock.patch.object(cm, "send_tg") as send, \
+             mock.patch.object(sys, "argv", ["check_milestones.py", "--test-tg"]):
+            cm.main()
+        self.assertIn("Breakout Clean", send.call_args.args[0])
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

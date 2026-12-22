@@ -1625,7 +1625,7 @@ def main() -> None:
             except Exception as e:
                 log(f"LOOP ERR: {e}")
                 from tg_alerts import send_alert
-                send_alert("wave2_loop_err", f"🚨 <b>ERRORE LOOP WAVE3 TRADER</b>\n<code>{html.escape(str(e))[:300]}</code>", cooldown_sec=900)
+                send_alert("wave2_loop_err", f"🚨 <b>ERRORE LOOP WAVE3 TRADER</b>\n<code>{html.escape(str(e)[:300])}</code>", cooldown_sec=900)
 
             _STOP_EVENT.wait(POLL_SECONDS)
 
