@@ -8,6 +8,8 @@ import subprocess
 import time
 from datetime import datetime, timezone
 
+from wallets_config import WALLETS
+
 BASE_DIR = "/home/azureuser/memecoin_bot"
 NL = chr(10)
 
@@ -48,6 +50,32 @@ DB_MAP = {
     "f4": os.path.join(BASE_DIR, "wave2_w8.db"),
     "lat": os.path.join(BASE_DIR, "wave2_latency.db"),
 }
+# Every wallet key (b1..b6, c1, k1, k2, f1..f6) is an alias of its wallet DB.
+DB_MAP.update({w["key"].lower(): w["db"] for w in WALLETS})
+
+# /sql runs user SQL: allow only reads. Introspection PRAGMAs take a table/index name;
+# value PRAGMAs are reads only without an argument (journal_mode = DELETE would be a write).
+_SQL_NAME_PRAGMAS = frozenset((
+    "table_info", "table_xinfo", "table_list", "index_list", "index_info", "index_xinfo",
+    "foreign_key_list", "database_list",
+))
+_SQL_VALUE_PRAGMAS = frozenset((
+    "page_count", "page_size", "freelist_count", "journal_mode", "user_version", "compile_options",
+))
+_SQL_OK_ACTIONS = frozenset((
+    sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION,
+    getattr(sqlite3, "SQLITE_RECURSIVE", 33),
+))
+
+
+def _sql_read_only_authorizer(action, arg1, arg2, _db, _src):
+    if action in _SQL_OK_ACTIONS:
+        return sqlite3.SQLITE_OK
+    if action == sqlite3.SQLITE_PRAGMA:
+        name = (arg1 or "").lower()
+        if name in _SQL_NAME_PRAGMAS or (name in _SQL_VALUE_PRAGMAS and arg2 is None):
+            return sqlite3.SQLITE_OK
+    return sqlite3.SQLITE_DENY
 
 
 def _fmt_bytes(n: int) -> str:
@@ -343,6 +371,7 @@ def build_sql_message(arg: str = "") -> str:
     t0 = time.monotonic()
     try:
         conn = _open_ro_db(db_key, timeout_s=5.0)
+        conn.set_authorizer(_sql_read_only_authorizer)
         cur = conn.execute(query)
         cols = [d[0] for d in cur.description] if cur.description else []
         rows = cur.fetchmany(26)
