@@ -56,7 +56,7 @@ The system consists of Python daemons/scripts managed by `systemd` (`BASE_DIR = 
 
 ### 2.2 Strategy Wave 3.4 (`wave2_trader.py` & `wallets_config.py`)
 
-All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`use_cache=False`) with an anti-honeypot round-trip check (`MAX_ROUNDTRIP_LOSS = 0.18`), compute `entry_px_jup` using actual token decimals fetched via RPC `getTokenSupply` (fallback 6 decimals), and schedule async +3s latency checks into `wave2_latency.db`.
+All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`use_cache=False`) with an anti-honeypot round-trip check (`MAX_ROUNDTRIP_LOSS = 0.18`), compute `entry_px_jup` using actual token decimals fetched via RPC `getTokenSupply` (`SOLANA_RPC_URL` if set, then `api.mainnet-beta.solana.com`, then `solana-rpc.publicnode.com`; no entry, near-miss `DEC_FAIL`, when the lookup fails; the decimals are stored in `positions.tok_dec` and used by every exit price, Jupiter confirmation, and `*_DEXFB` fallback), and schedule async +3s latency checks into `wave2_latency.db`.
 
 #### Wave 3.4 Wallet Summary
 
@@ -81,12 +81,13 @@ All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`us
 #### Frenzy 3.4 Details (`check_frenzy_signal`), Exits, and Protections
 * **Shared Frenzy 3.4 base:** `source` in `('pumpfun_grad', 'pumpswap')`, freshness `<= 120s`, `age <= 30m`, `liq >= $15,000`, `vol5 >= $15,000`, `txns5 >= 150`, `avg_trade` in `$30–$120`, `buy_ratio` in `0.55–0.75`, `mc <= $100,000`, `liq/mc <= 1.0`, `cur_px > prev_px`, M/F OK, `rugcheck_score <= 15.0` (non-null), no toxic RugCheck flags.
 * **Veritas filter (`veritas_ok`):** `top10_clean_pct <= 25.0` and `insider_pct <= 5.0` (both non-null).
-* **Live exits & Moonbag:** triggered on DexScreener `px_map` (2s) with **mandatory Jupiter confirmation** (`_confirm_jup_sl_pct`). On `F2`/`F3`/`F4`, if in profit at `TRAIL_25` or `TIME_15M`, `_try_moonbag_75` sells 75%, extends `exit_due_ts` to `entry_ts + 6h`, and manages the remaining 25% with `mb_trail` (arm `+200%`, trailing `-35%`).
+* **Live exits & Moonbag:** triggered on DexScreener `px_map` (2s) with **mandatory Jupiter confirmation** (`_confirm_jup_sl_pct`). On `F2`/`F3`/`F4`, if in profit at `TRAIL_25` or `TIME_15M`, `_try_moonbag_75` sells 75%, extends `exit_due_ts` to `entry_ts + 6h`, and manages the remaining 25% with `mb_trail` (arm `+200%`, trailing `-35%`). A transient Jupiter error on the moonbag quote defers it (same trigger, close backoff) for up to `CLOSE_TRANSIENT_MAX_SEC`, then the normal close path takes over.
 * **Active protections in `wave2_trader.py`:**
   * **Single-instance lock:** `fcntl.flock(LOCK_EX | LOCK_NB)` on `wave2_trader.lock` (stores PID, never unlinked on exit).
   * **Atomic transactions:** `_wallet_tx` (`BEGIN IMMEDIATE` + rollback on `BaseException`) commits `positions` and `cash_eur` together in `_open_position_atomic`, `_apply_moonbag_75`, and `_commit_position_close` (guarded by `WHERE id=? AND status='OPEN'`).
   * **Resilient quote-failure closes:** `pt.jupiter_quote_ex` separates `"transient"` (429/timeout/5xx) from `"no_route"`. On `"transient"`, keeps `OPEN` and retries with `5s→30s + jitter` backoff; past `300s` (or `120s` on `no_route` with live pool), verifies DexScreener (`_fetch_dex_token_status`) and closes as `*_DEXFB` (with `FALLBACK_FRICTION`) or `*_RUG` (only after confirmed `no_route` + dead pool).
   * **Circuit Breaker:** `record_circuit_breaker_shadow` logs triggers to `circuit_breaker_events` (`-35€` daily stop, 2 rugs, 3 consecutive losses) in shadow mode without blocking entries.
+  * **Restart-safe peaks:** armed BE/trailing/`mb_trail` peaks are stored in `positions.peak_px` and reloaded into `_PEAK_PX` at startup.
   * **Graceful shutdown:** `SIGTERM`/`SIGINT` handlers set `_STOP_EVENT` (stops scans/new entries, flushes `_PENDING_CLOSES`, closes DB connections, releases lock).
 
 ---
@@ -113,7 +114,7 @@ All persistent DBs use `PRAGMA journal_mode=WAL;`. Network I/O (HTTP/WS) and SQL
 | Database / Cache | Main Tables (and Key Indexes) | Writers | Readers (`?mode=ro`) |
 | :--- | :--- | :--- | :--- |
 | **`memecoins.db`** | `tokens` (`rc_*`, `top10_clean_*`, `insiders_detected`, `insider_pct*`, `dex_paid`, `has_boost`, `curve_duration_sec`, `idx_tokens_active_due`);<br>`snapshots` (`idx_snap_token_time`, `idx_snap_collected_at`);<br>`market_context`, `smart_wallets`, `smart_signals`, `dev_profiles`. | • `collector.py`<br>• `market_context_collector.py`<br>• `observe_smart_and_devs.py` | `wave2_trader.py`, `paper_trader.py`, `alpha_paper_wallet.py`, `daily_report.py`, `sys_commands.py`, `bot_watchdog.py`, `read_smart_dev_info.py`, `discover_smart_wallets.py` |
-| **`wave2_*.db`** *(15 wallet DBs)* | `state` (`cash_eur`); `positions` (`t1_done`, `jup_rt_spread_pct`, `exit_reason`, etc.); `circuit_breaker_events`. | • `wave2_trader.py` (sole writer via `_wallet_tx`) | `wave2_ui.py`, `tick_logger.py`, `daily_report.py`, `sys_commands.py`, `telegram_bot.py`, `paper_trader.py`, `check_milestones.py` |
+| **`wave2_*.db`** *(15 wallet DBs)* | `state` (`cash_eur`); `positions` (`t1_done`, `jup_rt_spread_pct`, `tok_dec`, `peak_px`, `exit_reason`, etc.); `circuit_breaker_events`. | • `wave2_trader.py` (sole writer via `_wallet_tx`) | `wave2_ui.py`, `tick_logger.py`, `daily_report.py`, `sys_commands.py`, `telegram_bot.py`, `paper_trader.py`, `check_milestones.py` |
 | **`paper_trades.db`** *(V1)* | `state`, `positions`. | • `paper_trader.py` (standalone V1) | `paper_trader.py` |
 | **`wave2_ticks.db`** | `ticks`, `near_miss`, `near_miss_ticks`. | • `tick_logger.py` (`ticks`, `near_miss_ticks`)<br>• `wave2_trader.py` (`near_miss`) | `wave2_trader.py`, `paper_trader.py`, `alpha_paper_wallet.py`, `sys_commands.py` |
 | **`wave2_latency.db`** | `latency_logs` (`wallet`, `pos_id`, `side`, `q0_*`, `q3_*`, `slippage_3s_pct`). | • `wave2_trader.py` (`LAT_LOCK`) | `sys_commands.py` (`/lat`) |
@@ -129,7 +130,7 @@ All persistent DBs use `PRAGMA journal_mode=WAL;`. Network I/O (HTTP/WS) and SQL
 * **Credential and chat variable names (keys only):**
   `TG_BOT_TOKEN`, `TG_CHAT_ID`, `JUP_API_KEY`, `HELIUS_API_KEY`, `HELIUS_API_KEY_2`, `TG_API_ID`, `TG_API_HASH`, `TG_STRING_SESSION`, `ALPHA_CHAT_ID`, `SNOW_CHAT_ID`, `VERITAS_CHAT_ID`.
 * **Operational and strategy parameters:**
-  `SOURCE_DB`, `PAPER_DB`, `WAVE2_LOCK_PATH`, `EUR_USD`, `INITIAL_BUDGET_EUR`, `TRADE_SIZE_EUR`, `FIXED_FEE_EUR`, `FALLBACK_FRICTION`, `HOLD_SECONDS`, `POLL_SECONDS`, `COLLECTOR_STALE_SECONDS`.
+  `SOURCE_DB`, `PAPER_DB`, `WAVE2_LOCK_PATH`, `EUR_USD`, `INITIAL_BUDGET_EUR`, `TRADE_SIZE_EUR`, `FIXED_FEE_EUR`, `FALLBACK_FRICTION`, `HOLD_SECONDS`, `POLL_SECONDS`, `COLLECTOR_STALE_SECONDS`, `SOLANA_RPC_URL`.
 
 ---
 
