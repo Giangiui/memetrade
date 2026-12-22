@@ -6,14 +6,15 @@ import os
 import sqlite3
 import time
 import urllib.request
-from datetime import datetime, timedelta, timezone
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 from wallets_config import WALLETS
 
 BASE_DIR = "/home/azureuser/memecoin_bot"
 EUR_USD = float(os.environ.get("EUR_USD", "1.08"))
 START_CAPITAL = 1000.0
-ROME_TZ = timezone(timedelta(hours=1))
+ROME_TZ = ZoneInfo("Europe/Rome")
 NL = chr(10)
 SEP = "──────────"
 
@@ -46,25 +47,34 @@ def _pf_str(pnls: list[float]) -> str:
     return f"{wins / losses:.2f}"
 
 
-def _load_wallet_data(db_path: str) -> dict:
+def _load_wallet_data(db_path: str, with_closed: bool = True) -> dict:
+    """Wallet state for the views; a DB that cannot be read yields an empty wallet (logged), not an error."""
     out = {"exists": False, "cash": START_CAPITAL, "closed": [], "open": [], "first_ts": None}
     if not os.path.exists(db_path):
         return out
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error as exc:
+        print(f"[wave2_ui] {db_path} non leggibile: {exc}", flush=True)
+        return out
     out["exists"] = True
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
     conn.row_factory = sqlite3.Row
     try:
         r_cash = conn.execute("SELECT value FROM state WHERE key='cash_eur'").fetchone()
         if r_cash:
             out["cash"] = float(r_cash["value"])
-        out["closed"] = [dict(r) for r in conn.execute(
-            "SELECT * FROM positions WHERE status='CLOSED' AND pnl_eur IS NOT NULL ORDER BY id ASC"
-        ).fetchall()]
+        if with_closed:
+            out["closed"] = [dict(r) for r in conn.execute(
+                "SELECT * FROM positions WHERE status='CLOSED' AND pnl_eur IS NOT NULL ORDER BY id ASC"
+            ).fetchall()]
         out["open"] = [dict(r) for r in conn.execute(
             "SELECT * FROM positions WHERE status='OPEN' ORDER BY id ASC"
         ).fetchall()]
         r_first = conn.execute("SELECT MIN(entry_ts) AS m FROM positions").fetchone()
         out["first_ts"] = float(r_first["m"]) if (r_first and r_first["m"]) else os.path.getctime(db_path)
+    except sqlite3.Error as exc:
+        print(f"[wave2_ui] {db_path} non leggibile: {exc}", flush=True)
+        out.update({"exists": False, "closed": [], "open": []})
     finally:
         conn.close()
     return out
@@ -139,7 +149,7 @@ def build_w2_wallet_message() -> str:
             op_cnt = len(d["open"])
             tot_open += op_cnt
             cl_today = [p for p in cl if t_start <= (p.get("exit_ts") or 0) < t_end]
-            if cl_today:
+            if cl_today and w.get("active", True):  # same "Oggi" as /stats today: active wallets only
                 tot_today += sum(p["pnl_eur"] for p in cl_today)
             op_tag = f" · {op_cnt}⏳" if op_cnt > 0 else ""
             out.append(f"{w['icon']} <b>{w['key']}</b> · <b>{tp:+.2f}€</b> | {n}t · WR {wr:.0f}% · PF {pf}{op_tag}")
@@ -175,7 +185,7 @@ def build_w2_wallet_message() -> str:
 
 def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
     now_ts = time.time()
-    wdata_map = {w["key"]: _load_wallet_data(w["db"]) for w in WALLETS}
+    wdata_map = {w["key"]: _load_wallet_data(w["db"], with_closed=False) for w in WALLETS}
 
     mb_keys = {w["key"] for w in WALLETS if w.get("moonbag")}
     mb_count = sum(1 for wk in mb_keys for p in wdata_map.get(wk, {}).get("open", []) if p.get("t1_done"))
@@ -431,7 +441,7 @@ def build_w2_history_page(wallet_key: str = "B1", page: int = 0, per_page: int =
     wk = wallet_key.upper() if wallet_key and wallet_key.upper() in wmap else WALLETS[0]["key"]
     w = wmap[wk]
     d = _load_wallet_data(w["db"])
-    cl = list(reversed(d["closed"]))
+    cl = sorted(d["closed"], key=lambda p: (p.get("exit_ts") or 0.0, p.get("id") or 0), reverse=True)
     total = len(cl)
     total_pages = max(1, (total + per_page - 1) // per_page)
     page = max(0, min(page, total_pages - 1))
