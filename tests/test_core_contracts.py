@@ -330,6 +330,90 @@ class TestWave2MarketDataCache(unittest.TestCase):
         self.assertEqual({k: [x["px"] for x in v] for k, v in by_token.items()}, {"Z": [9.0]})
 
 
+class TestHttpResilience(unittest.TestCase):
+    def test_tick_logger_skips_failed_chunk(self) -> None:
+        import tick_logger
+
+        toks = [f"T{i:02d}" for i in range(30)]  # 2 chunks: 25 + 5
+        pair = lambda t: {"chainId": "solana", "baseToken": {"address": t}, "priceUsd": "1.5",
+                          "liquidity": {"usd": 1000}, "volume": {"m5": 10}, "txns": {"m5": {"buys": 1, "sells": 1}}}
+
+        def chunk_ok_second(chunk):
+            if chunk[0] == "T00":
+                raise TimeoutError("timed out")
+            return {"pairs": [pair(t) for t in chunk]}
+
+        with mock.patch.object(tick_logger, "_fetch_chunk", side_effect=chunk_ok_second):
+            out = tick_logger.fetch_dexscreener(toks)
+        self.assertEqual(sorted(out), toks[25:])
+        self.assertAlmostEqual(out["T25"]["price_usd"], 1.5)
+
+        with mock.patch.object(tick_logger, "_fetch_chunk", side_effect=TimeoutError("down")):
+            with self.assertRaises(TimeoutError):
+                tick_logger.fetch_dexscreener(toks)
+
+    def _collector_db(self):
+        import collector
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        patch = mock.patch.object(collector, "DB_PATH", os.path.join(tmp.name, "memecoins.db"))
+        patch.start()
+        self.addCleanup(patch.stop)
+        conn = collector.init_db()
+        self.addCleanup(conn.close)
+        return collector, conn
+
+    def test_boost_update_without_matches_releases_write_lock(self) -> None:
+        collector, conn = self._collector_db()
+        resp = mock.Mock(status_code=200)
+        resp.json.return_value = [{"chainId": "solana", "tokenAddress": "NotTracked111", "totalAmount": 10}]
+        with mock.patch.object(collector.session, "get", return_value=resp):
+            self.assertEqual(collector.update_boost_flags(conn, "2026-12-22T00:00:00+00:00"), 0)
+        self.assertFalse(conn.in_transaction)
+
+    def test_silent_ws_is_reconnected_with_fallback_until_a_migration(self) -> None:
+        collector, conn = self._collector_db()
+        app = mock.Mock()
+        now = time.time()
+        state = {"connected": True, "down_since": now - 3600, "fallback_active": False,
+                 "connected_since": now - 700, "last_migration_ts": now - 650, "stalled": False, "app": app}
+        with mock.patch.dict(collector._ws_state, state), \
+             mock.patch.object(collector, "_notify_tg"), \
+             mock.patch.object(collector, "fetch_geckoterminal_pumpswap_fallback", return_value=0) as gecko, \
+             mock.patch.object(collector, "fetch_latest_solana_tokens", return_value=[]), \
+             mock.patch.object(collector, "update_boost_flags", return_value=0), \
+             mock.patch.object(collector, "run_rugcheck_t0", return_value=0):
+            collector.collect_cycle(conn)
+            app.close.assert_called_once()
+            gecko.assert_called_once()
+            self.assertTrue(collector._ws_state["stalled"] and collector._ws_state["fallback_active"])
+            # reconnected but still no migration: fallback keeps running
+            collector._ws_state.update(connected=True, connected_since=time.time())
+            collector.collect_cycle(conn)
+            self.assertEqual(gecko.call_count, 2)
+            # first migration after the stall closes the episode
+            collector._note_migration("MintAfterStall111111111111111111111111111")
+            self.assertFalse(collector._ws_state["stalled"] or collector._ws_state["fallback_active"])
+        while not collector.migration_queue.empty():
+            collector.migration_queue.get_nowait()
+
+    def test_rugcheck_429_keeps_attempts(self) -> None:
+        collector, conn = self._collector_db()
+        conn.execute(
+            "INSERT INTO tokens(token_address, first_seen_utc, last_seen_utc, source, status) "
+            "VALUES('Tok429', '2026-12-22T00:00:00+00:00', '2026-12-22T00:00:00+00:00', 'pumpfun_grad', 'active')"
+        )
+        conn.commit()
+        with mock.patch.object(collector.session, "get", return_value=mock.Mock(status_code=429)), \
+             mock.patch.object(collector.time, "sleep"):
+            self.assertEqual(collector.run_rugcheck_t0(conn), 0)
+        attempts, checked = conn.execute(
+            "SELECT rugcheck_attempts, rugcheck_checked FROM tokens WHERE token_address='Tok429'"
+        ).fetchone()
+        self.assertEqual((attempts, checked), (0, 0))
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

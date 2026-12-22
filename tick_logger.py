@@ -3,6 +3,7 @@ import json
 import os
 import sqlite3
 import time
+import urllib.error
 import urllib.request
 from datetime import datetime, timezone
 
@@ -160,23 +161,42 @@ def get_open_positions() -> list[tuple[int, str, float, str]]:
     return out
 
 
+def _fetch_chunk(chunk: list[str]) -> dict:
+    url = f"https://api.dexscreener.com/latest/dex/tokens/{','.join(chunk)}"
+    req = urllib.request.Request(url, headers={"User-Agent": "paper-tick-logger/1.0"})
+    for attempt in range(2):
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except Exception as exc:
+            if attempt == 1:
+                raise
+            retry_after = 2.0
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+                try:
+                    retry_after = min(10.0, max(2.0, float(exc.headers.get("Retry-After") or 5.0)))
+                except (TypeError, ValueError):
+                    retry_after = 5.0
+            time.sleep(retry_after)
+    return {}
+
+
 def fetch_dexscreener(tokens: list[str]) -> dict[str, dict]:
+    """Best pair per token, 25 tokens per request. A failed chunk is skipped; raises only if every chunk failed."""
     out: dict[str, dict] = {}
     unique = list(dict.fromkeys(tokens))
+    last_exc: Exception | None = None
+    ok_chunks = 0
     for idx in range(0, len(unique), 25):
         chunk = unique[idx : idx + 25]
-        url = f"https://api.dexscreener.com/latest/dex/tokens/{','.join(chunk)}"
-        req = urllib.request.Request(url, headers={"User-Agent": "paper-tick-logger/1.0"})
-        data = None
-        for _attempt in range(2):
-            try:
-                with urllib.request.urlopen(req, timeout=15) as resp:
-                    data = json.loads(resp.read().decode("utf-8"))
-                break
-            except Exception:
-                if _attempt == 1:
-                    raise
-                time.sleep(2)
+        try:
+            data = _fetch_chunk(chunk)
+        except Exception as exc:
+            last_exc = exc
+            print(f"[DEXSCREENER] chunk {idx // 25 + 1} ({len(chunk)} token) saltato: {exc}", flush=True)
+            continue
+        ok_chunks += 1
 
         by_tok: dict[str, list[dict]] = {}
         for p in data.get("pairs") or []:
@@ -201,6 +221,8 @@ def fetch_dexscreener(tokens: list[str]) -> dict[str, dict]:
                 "mc_usd": float(best.get("marketCap") or best.get("fdv") or 0.0),
                 "pair_addr": str(best.get("pairAddress") or ""),
             }
+    if ok_chunks == 0 and last_exc is not None:
+        raise last_exc
     return out
 
 

@@ -36,6 +36,7 @@ RUGCHECK_URL = "https://api.rugcheck.xyz/v1/tokens/{}/report"
 PUMPPORTAL_WS_URL = "wss://pumpportal.fun/api/data"
 GECKO_PUMPSWAP_URL = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1"
 WS_FALLBACK_AFTER_SEC = 60
+WS_STALL_SEC = 600                  # connesso ma 0 migrazioni per 10 minuti -> WS considerato bloccato
 SKIP_MINTS = {
     "So11111111111111111111111111111111111111112",
     "EPjFWdd5AufqSSqeM2qN1xzybapC8G4wEGGkZwyTDt1v",
@@ -43,7 +44,41 @@ SKIP_MINTS = {
 }
 
 migration_queue = queue.Queue()
-_ws_state = {"connected": False, "down_since": time.time(), "fallback_active": False}
+# connected_since / last_migration_ts drive the stall check; stalled keeps the GeckoTerminal
+# fallback on after a forced reconnect until PumpPortal delivers a migration again.
+_ws_state = {
+    "connected": False, "down_since": time.time(), "fallback_active": False,
+    "connected_since": 0.0, "last_migration_ts": 0.0, "stalled": False, "app": None,
+}
+
+
+def _note_migration(mint: str) -> None:
+    """A migration received from PumpPortal: queue it and close a stall episode."""
+    migration_queue.put(mint)
+    _ws_state["last_migration_ts"] = time.time()
+    if _ws_state["stalled"]:
+        _ws_state["stalled"] = False
+        _ws_state["fallback_active"] = False
+        _notify_tg("🟢 <b>PumpPortal WS ripristinato</b>: migrazioni di nuovo in arrivo.\nFallback GeckoTerminal disattivato.")
+
+
+def _check_ws_stall(now: float) -> None:
+    """Connected but silent for WS_STALL_SEC: force a reconnect and use the fallback meanwhile."""
+    if not _ws_state["connected"] or _ws_state["stalled"]:
+        return
+    quiet_sec = now - max(_ws_state["last_migration_ts"], _ws_state["connected_since"])
+    if quiet_sec < WS_STALL_SEC:
+        return
+    logging.warning("PumpPortal WS connesso ma muto da %ds: riconnessione forzata + fallback", int(quiet_sec))
+    _ws_state["stalled"] = True
+    _ws_state["connected"] = False
+    _ws_state["down_since"] = now - WS_FALLBACK_AFTER_SEC
+    app = _ws_state.get("app")
+    if app is not None:
+        try:
+            app.close()
+        except Exception as exc:
+            logging.warning("PumpPortal WS close err: %s", exc)
 
 
 def _load_env_fallback() -> dict[str, str]:
@@ -271,10 +306,13 @@ def start_pumpportal_listener():
                     was_fb = _ws_state["fallback_active"]
                     down_min = int((time.time() - _ws_state["down_since"]) / 60)
                     _ws_state["connected"] = True
-                    _ws_state["fallback_active"] = False
+                    _ws_state["connected_since"] = time.time()
                     retry_idx[0] = 0
                     logging.info("PumpPortal WS connesso: iscrizione a subscribeMigration.")
                     ws.send(json.dumps({"method": "subscribeMigration"}))
+                    if _ws_state["stalled"]:
+                        return  # fallback stays on until the first migration (_note_migration)
+                    _ws_state["fallback_active"] = False
                     if was_fb:
                         _notify_tg(f"🟢 <b>PumpPortal WS ripristinato</b> dopo {down_min}m.\nRitorno su PumpPortal (fallback GeckoTerminal disattivato).")
 
@@ -285,7 +323,7 @@ def start_pumpportal_listener():
                             return
                         mint = data.get("mint") or data.get("tokenAddress")
                         if mint and isinstance(mint, str) and len(mint) >= 32:
-                            migration_queue.put(mint)
+                            _note_migration(mint)
                     except Exception:
                         pass
 
@@ -306,6 +344,7 @@ def start_pumpportal_listener():
                     on_error=on_error,
                     on_close=on_close,
                 )
+                _ws_state["app"] = ws_app
                 ws_app.run_forever(ping_interval=30, ping_timeout=10)
             except Exception as exc:
                 logging.warning("PumpPortal WS eccezione: %s", exc)
@@ -410,8 +449,9 @@ def update_boost_flags(conn, now_utc):
             (amt, amt, now_utc, addr),
         )
         updated += cur.rowcount
-    if updated:
-        conn.commit()
+    # Commit even when nothing matched: the UPDATEs opened a write transaction either way,
+    # and leaving it open would hold the DB write lock through the RugCheck HTTP calls.
+    conn.commit()
     return updated
 
 
@@ -523,6 +563,10 @@ def run_rugcheck_t0(conn):
     for addr, fs_utc in pending:
         try:
             resp = session.get(RUGCHECK_URL.format(addr), timeout=15)
+            if resp.status_code == 429:
+                # Rate limited: keep the remaining tokens (and their attempts) for the next cycle.
+                logging.warning("RugCheck HTTP 429: stop per questo ciclo (%d token rinviati)", len(pending) - len(ok_updates) - len(fail_addrs))
+                break
             if resp.status_code == 200:
                 data = resp.json()
                 token_info = data.get("token") or {}
@@ -674,7 +718,8 @@ def collect_cycle(conn):
 
     # 1. Controllo stato PumpPortal WS + fallback GeckoTerminal + alert immediato
     fb_queued = 0
-    if not _ws_state["connected"]:
+    _check_ws_stall(time.time())
+    if not _ws_state["connected"] or _ws_state["stalled"]:
         down_sec = time.time() - _ws_state["down_since"]
         if down_sec >= WS_FALLBACK_AFTER_SEC:
             if not _ws_state["fallback_active"]:
@@ -818,9 +863,9 @@ def collect_cycle(conn):
                 and age_sec >= HOLDER_CHECKPOINTS[new_cp_idx]
                 and helius_elig
             ):
+                helius_calls += 1  # counts attempts: a timeout must not let the next token retry in this cycle
                 try:
                     holder_count, real_holder_count = fetch_helius_holder_count(addr)
-                    helius_calls += 1
                     if holder_count is not None:
                         while new_cp_idx < len(HOLDER_CHECKPOINTS) and age_sec >= HOLDER_CHECKPOINTS[new_cp_idx]:
                             new_cp_idx += 1
