@@ -234,7 +234,7 @@ class TestOpsAlerts(unittest.TestCase):
         db = os.path.join(os.path.dirname(self.state_file), "memecoins.db")
         c = sqlite3.connect(db)
         c.execute("CREATE TABLE market_context (id INTEGER PRIMARY KEY, ts_sec REAL)")
-        c.execute("INSERT INTO market_context(ts_sec) VALUES (?)", (time.time() - 4 * 3600,))
+        c.execute("INSERT INTO market_context(ts_sec) VALUES (?)", (time.time() - 20 * 60,))
         c.commit()
         c.close()
         with mock.patch("subprocess.run"), mock.patch.object(self.tga, "send_alert"), mock.patch.object(self.tga, "clear_alert"):

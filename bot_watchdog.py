@@ -17,8 +17,8 @@ SERVICES = [
     "alpha-paper.service",
 ]
 MEMECOINS_DB = "/home/azureuser/memecoin_bot/memecoins.db"
-# market-context is a one-shot timer: alert when its latest row is older than this (2-3x the timer interval)
-MARKET_CONTEXT_MAX_AGE_SEC = float(os.environ.get("MARKET_CONTEXT_MAX_AGE_SEC", str(3 * 3600)))
+# market-context.timer runs every 5 min: alert when the latest row is older than 3x that
+MARKET_CONTEXT_MAX_AGE_SEC = float(os.environ.get("MARKET_CONTEXT_MAX_AGE_SEC", "900"))
 
 
 def check_services() -> None:
