@@ -24,6 +24,7 @@ TRADE_SIZE_USDC = 21.6  # ~20 EUR
 LATENCY_DELAY_SEC = 3.0
 DEDUP_WINDOW_SEC = 6 * 3600
 
+# Each mN/hN column is the multiple at that age; a check later than the upper bound (listener down) leaves it NULL.
 # Soglie alert salita: +100% (2x), +200% (3x), +400% (5x), +900% (10x)
 ALERT_MILESTONES = [2.0, 3.0, 5.0, 10.0]
 
@@ -49,6 +50,9 @@ JUP_URLS = [
 ]
 
 MINT_RE = re.compile(r"\b[1-9A-HJ-NP-Za-km-z]{32,44}\b")
+
+_INFLIGHT: set[tuple[int, str]] = set()
+_TASKS: set = set()
 
 # Veritas edits received before handle_mint has inserted the call: (chat_id, msg_id) -> (ts, ver_meta)
 _PENDING_VER_EDITS: dict[tuple[int, int], tuple[float, dict]] = {}
@@ -143,10 +147,6 @@ def init_db() -> sqlite3.Connection:
     ]:
         if col not in existing:
             conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {col_def};")
-    conn.execute(
-        "UPDATE calls SET status='TRACKING' WHERE status='DONE' AND call_ts > ?",
-        (time.time() - 24 * 3600,),
-    )
     conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_mint_ts ON calls(mint, call_ts);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);")
     conn.commit()
@@ -169,7 +169,7 @@ def jupiter_quote(in_mint: str, out_mint: str, amount_raw: int):
 def fetch_dexscreener(mint: str) -> dict:
     data = http_get_json(f"https://api.dexscreener.com/latest/dex/tokens/{mint}", timeout=8)
     pairs = (data or {}).get("pairs") or []
-    sol_pairs = [p for p in pairs if p.get("chainId") == "solana"]
+    sol_pairs = [p for p in pairs if p.get("chainId") == "solana" and (p.get("baseToken") or {}).get("address") == mint]
     if not sol_pairs:
         return {}
     best = max(sol_pairs, key=lambda p: float((p.get("liquidity") or {}).get("usd") or 0))
@@ -340,9 +340,28 @@ def parse_veritas_meta(text: str) -> tuple[str | None, dict]:
     }
 
 
+def _spawn(coro) -> asyncio.Task:
+    """create_task keeping a reference until done (the loop keeps only weak references)."""
+    task = asyncio.create_task(coro)
+    _TASKS.add(task)
+    task.add_done_callback(_TASKS.discard)
+    return task
+
+
 async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float, snow_meta: dict = None, ver_meta: dict = None):
-    if is_recent_mint(conn, chat_id, mint, call_ts):
+    # A second message with the same mint while the first is still being quoted is a duplicate:
+    # check and mark before the first await (the dedup on `calls` sees the row only after the insert).
+    key = (chat_id, mint)
+    if key in _INFLIGHT or is_recent_mint(conn, chat_id, mint, call_ts):
         return
+    _INFLIGHT.add(key)
+    try:
+        await _handle_mint(conn, chat_id, msg_id, sender_id, sender_user, mint, call_ts, snow_meta, ver_meta)
+    finally:
+        _INFLIGHT.discard(key)
+
+
+async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float, snow_meta: dict = None, ver_meta: dict = None):
 
     await asyncio.sleep(LATENCY_DELAY_SEC)
 
@@ -422,7 +441,7 @@ async def tracker_loop(conn: sqlite3.Connection):
                 "SELECT id, call_ts, sender_username, is_top_caller, mint, symbol, "
                 "entry_jup_ok, entry_tok_raw, entry_px_dex, entry_mc, "
                 "m5_mult, m15_mult, m30_mult, m60_mult, h2_mult, h4_mult, h12_mult, h24_mult, "
-                "peak_mult, peak_min, last_check_ts, COALESCE(alerted_mult, 1.0) "
+                "peak_mult, peak_min, last_check_ts, COALESCE(alerted_mult, 1.0), COALESCE(dex, '') "
                 "FROM calls WHERE status='TRACKING'"
             ).fetchall()
 
@@ -431,7 +450,7 @@ async def tracker_loop(conn: sqlite3.Connection):
                     cid, call_ts, usr, is_top, mint, sym,
                     jup_ok, tok_raw, entry_px, entry_mc,
                     m5, m15, m30, m60, h2, h4, h12, h24,
-                    peak_m, peak_min, last_chk, alerted_m,
+                    peak_m, peak_min, last_chk, alerted_m, entry_dex,
                 ) = r
                 age_min = (now_ts - call_ts) / 60.0
 
@@ -454,7 +473,10 @@ async def tracker_loop(conn: sqlite3.Connection):
 
                 if mult is None and entry_px and entry_px > 0:
                     dex = await asyncio.to_thread(fetch_dexscreener, mint)
-                    if dex and dex.get("px", 0) > 0:
+                    on_curve = (entry_dex or "").lower() in ("", "bonding", "pumpfun")
+                    if dex and not on_curve and dex.get("liq", 0) < 500:
+                        mult = 0.0  # rugged pool: a price DexScreener still shows is stale
+                    elif dex and dex.get("px", 0) > 0:
                         mult = dex["px"] / entry_px
                     elif dex and dex.get("liq", 0) < 500:
                         mult = 0.0
@@ -463,21 +485,21 @@ async def tracker_loop(conn: sqlite3.Connection):
                     if mult > (peak_m or 0.0):
                         peak_m = mult
                         peak_min = round(age_min, 1)
-                    if age_min >= 5.0 and m5 is None:
+                    if 5.0 <= age_min < 10.0 and m5 is None:
                         m5 = round(mult, 4)
-                    if age_min >= 15.0 and m15 is None:
+                    if 15.0 <= age_min < 25.0 and m15 is None:
                         m15 = round(mult, 4)
-                    if age_min >= 30.0 and m30 is None:
+                    if 30.0 <= age_min < 45.0 and m30 is None:
                         m30 = round(mult, 4)
-                    if age_min >= 60.0 and m60 is None:
+                    if 60.0 <= age_min < 90.0 and m60 is None:
                         m60 = round(mult, 4)
-                    if age_min >= 120.0 and h2 is None:
+                    if 120.0 <= age_min < 180.0 and h2 is None:
                         h2 = round(mult, 4)
-                    if age_min >= 240.0 and h4 is None:
+                    if 240.0 <= age_min < 330.0 and h4 is None:
                         h4 = round(mult, 4)
-                    if age_min >= 720.0 and h12 is None:
+                    if 720.0 <= age_min < 840.0 and h12 is None:
                         h12 = round(mult, 4)
-                    if age_min >= 1440.0 and h24 is None:
+                    if 1440.0 <= age_min < 1500.0 and h24 is None:
                         h24 = round(mult, 4)
 
                     # Controllo milestone di salita (2x, 3x, 5x, 10x)
@@ -557,7 +579,7 @@ async def main():
                 if not mints:
                     return
                 sm = parse_snowiper_meta(raw_txt)
-                asyncio.create_task(handle_mint(
+                _spawn(handle_mint(
                     conn, event.chat_id, event.id,
                     snow_chat_id, "sn0wiper",
                     mints[0], time.time(), snow_meta=sm,
@@ -570,7 +592,7 @@ async def main():
                 v_mint, vm = parse_veritas_meta(raw_txt)
                 if not v_mint:
                     return
-                asyncio.create_task(handle_mint(
+                _spawn(handle_mint(
                     conn, event.chat_id, event.id,
                     veritas_chat_id, "veritas",
                     v_mint, time.time(), ver_meta=vm,
@@ -585,7 +607,7 @@ async def main():
                 return
             now_ts = time.time()
             for mint in mints[:3]:
-                asyncio.create_task(handle_mint(
+                _spawn(handle_mint(
                     conn, event.chat_id, event.id,
                     sender.id, getattr(sender, "username", "") or "",
                     mint, now_ts,
@@ -643,7 +665,7 @@ async def main():
             except Exception as exc:
                 log(f"ERR on_edit_veritas: {exc}")
 
-    asyncio.create_task(tracker_loop(conn))
+    _spawn(tracker_loop(conn))
     await client.run_until_disconnected()
 
 

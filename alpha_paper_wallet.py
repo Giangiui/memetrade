@@ -25,7 +25,8 @@ MAX_IMPACT_PCT = 2.0
 MAX_RC_SCORE = 50.0
 MIN_LIQ_USD = 10000.0
 VER_META_WAIT_SEC = 60.0  # wait this long after the call for Veritas' edit with top10/dev-linked
-TIME_EXIT_GRACE_SEC = 600.0  # time exits retry a failed quote this long before using last_mult
+TIME_EXIT_GRACE_SEC = 600.0
+LOOP_SLEEP_SEC = 4.0  # per-position gaps (12s fast poll, 60-120s otherwise) decide when a quote is due  # time exits retry a failed quote this long before using last_mult
 
 WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF", "W_VERITAS", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST")
 
@@ -94,6 +95,7 @@ def init_paper_db() -> sqlite3.Connection:
     ]:
         if col not in pcols:
             conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {col_def};")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_status ON positions(status);")
     conn.commit()
     return conn
 
@@ -142,12 +144,13 @@ def _record_alpha_near_miss(engine: str, reason: str, r, grads_1h=None, rt_sprea
         ts_utc = datetime.fromtimestamp(cts, tz=timezone.utc).isoformat()
         imp_v = float(r["entry_price_impact"]) if r["entry_price_impact"] is not None else None
         liq_v = float(r["entry_liq"] or 0.0)
+        px_v = float(r["entry_px_dex"]) if ("entry_px_dex" in r.keys() and r["entry_px_dex"]) else None
         tconn.execute(
             "INSERT INTO near_miss(ts_sec,ts_utc,source,engine,block_reason,token,symbol,"
             "entry_px,liq_usd,grads_1h,jup_impact_pct,jup_rt_spread_pct) "
             "VALUES(?,?,'ALPHA',?,?,?,?,?,?,?,?,?)",
             (cts, ts_utc, engine, reason, str(r["mint"]), str(r["symbol"] or r["mint"][:8])[:24],
-             None, liq_v, grads_1h, imp_v, rt_spread),
+             px_v, liq_v, grads_1h, imp_v, rt_spread),
         )
         tconn.commit()
         tconn.close()
@@ -673,9 +676,12 @@ def check_open_positions(pconn: sqlite3.Connection):
                 f"📊 {wallet_summary(pconn, wallet)}"
             )
         else:
+            # A failed quote keeps last_check_ts, so the position is retried at the next loop
+            # instead of waiting its 60-120s gap without any SL/TP check.
             pconn.execute(
                 "UPDATE positions SET peak_mult=?, trough_mult=?, last_mult=?, last_check_ts=? WHERE id=?",
-                (round(peak_m, 4), round(trough_m, 4), round(last_m, 4), now_ts, pid),
+                (round(peak_m, 4), round(trough_m, 4), round(last_m, 4) if last_m is not None else None,
+                 now_ts if mult is not None else last_chk, pid),
             )
             pconn.commit()
 
@@ -684,12 +690,14 @@ def main():
     pconn = init_paper_db()
     log("Alpha Paper Wallets avviati: W_SNOW (S70_20/25/GH25, T18_GH25/CONF) + W_VERITAS (PTP/CLEAN/BE/FAST) | 10€")
     while True:
-        try:
-            poll_new_calls(pconn)
-            check_open_positions(pconn)
-        except Exception as exc:
-            log(f"ERR main loop: {exc}")
-        time.sleep(15)
+        for step in (poll_new_calls, check_open_positions):
+            try:
+                step(pconn)
+            except Exception as exc:
+                log(f"ERR {step.__name__}: {exc}")
+                if pconn.in_transaction:
+                    pconn.rollback()
+        time.sleep(LOOP_SLEEP_SEC)
 
 
 if __name__ == "__main__":

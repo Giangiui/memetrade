@@ -1048,6 +1048,139 @@ class TestPaperTraderOps(unittest.TestCase):
             self.assertIn(w["key"], out)
 
 
+class TestAlphaVerified(unittest.TestCase):
+    MINT = "MintAlpha111111111111111111111111111111111"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = tmp.name
+        self.al = _import_alpha_listener()
+        p = mock.patch.object(self.al, "DB_PATH", os.path.join(self.tmp, "alpha_calls.db"))
+        p.start()
+        self.addCleanup(p.stop)
+        self.conn = self.al.init_db()
+        self.addCleanup(self.conn.close)
+
+    def _quote_mocks(self, delay: float = 0.0):
+        def slow_quote(*a):
+            time.sleep(delay)
+            return {"outAmount": "1000", "priceImpactPct": "0.01"}
+        return (
+            mock.patch.object(self.al, "LATENCY_DELAY_SEC", 0.0),
+            mock.patch.object(self.al, "jupiter_quote", side_effect=slow_quote),
+            mock.patch.object(self.al, "fetch_dexscreener", return_value={"symbol": "A", "dex": "pumpswap", "px": 1.0, "liq": 9000.0, "mc": 9000.0, "vol5": 1.0}),
+            mock.patch.object(self.al, "fetch_rugcheck", return_value=(1.0, "")),
+        )
+
+    def test_concurrent_duplicate_call_is_stored_once(self) -> None:
+        import asyncio
+
+        async def both():
+            await asyncio.gather(
+                self.al.handle_mint(self.conn, -5, 1, 7, "sn0wiper", self.MINT, time.time()),
+                self.al.handle_mint(self.conn, -5, 2, 7, "sn0wiper", self.MINT, time.time()),
+            )
+
+        a, b, c, d = self._quote_mocks(delay=0.05)
+        with a, b, c, d:
+            asyncio.run(both())
+        self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0], 1)
+        self.assertEqual(self.al._INFLIGHT, set())
+
+    def test_restart_does_not_reopen_finished_calls(self) -> None:
+        self.conn.execute(
+            "INSERT INTO calls(call_ts, chat_id, msg_id, sender_username, mint, status) VALUES (?, -5, 1, 'sn0wiper', ?, 'DONE')",
+            (time.time() - 3 * 3600, self.MINT),
+        )
+        self.conn.commit()
+        self.al.init_db().close()
+        self.assertEqual(self.conn.execute("SELECT status FROM calls").fetchone()[0], "DONE")
+
+    def test_milestones_after_downtime_stay_empty(self) -> None:
+        import asyncio
+
+        self.conn.execute(
+            "INSERT INTO calls(call_ts, chat_id, msg_id, sender_username, mint, entry_jup_ok, entry_tok_raw, last_check_ts) "
+            "VALUES (?, -5, 1, 'someone', ?, 1, 1000, 0)",
+            (time.time() - 10 * 3600, self.MINT),
+        )
+        self.conn.commit()
+
+        class Stop(Exception):
+            pass
+
+        with mock.patch.object(self.al, "jupiter_quote", return_value={"outAmount": "43200000"}), \
+             mock.patch.object(self.al.asyncio, "sleep", side_effect=Stop()):
+            with self.assertRaises(Stop):
+                asyncio.run(self.al.tracker_loop(self.conn))
+        row = self.conn.execute("SELECT m5_mult, h2_mult, h4_mult, peak_mult FROM calls").fetchone()
+        self.assertEqual(row, (None, None, None, 2.0))
+
+    def test_tracker_rugged_pool_is_zero_not_stale_price(self) -> None:
+        import asyncio
+
+        for msg_id, dex in ((1, "pumpswap"), (2, "")):
+            self.conn.execute(
+                "INSERT INTO calls(call_ts, chat_id, msg_id, sender_username, mint, dex, entry_jup_ok, entry_tok_raw, "
+                "entry_px_dex, last_check_ts) VALUES (?, -5, ?, 'someone', ?, ?, 1, 1000, 1.0, 0)",
+                (time.time() - 600, msg_id, f"{self.MINT[:-1]}{msg_id}", dex),
+            )
+        self.conn.commit()
+
+        class Stop(Exception):
+            pass
+
+        stale = {"symbol": "A", "dex": "pumpswap", "px": 0.8, "liq": 120.0, "mc": 1.0, "vol5": 0.0}
+        with mock.patch.object(self.al, "jupiter_quote", return_value=None), \
+             mock.patch.object(self.al, "fetch_dexscreener", return_value=stale), \
+             mock.patch.object(self.al.asyncio, "sleep", side_effect=Stop()):
+            with self.assertRaises(Stop):
+                asyncio.run(self.al.tracker_loop(self.conn))
+        got = dict(self.conn.execute("SELECT msg_id, last_mult FROM calls").fetchall())
+        self.assertEqual(got, {1: 0.0, 2: 0.8})  # pool call -> 0x; bonding-curve call keeps the DexScreener ratio
+
+    def test_dexscreener_uses_pairs_of_the_mint(self) -> None:
+        pairs = {"pairs": [
+            {"chainId": "solana", "baseToken": {"address": "Other"}, "quoteToken": {"address": self.MINT},
+             "priceUsd": "99", "liquidity": {"usd": 1e7}},
+            {"chainId": "solana", "baseToken": {"address": self.MINT, "symbol": "A"}, "priceUsd": "0.5",
+             "liquidity": {"usd": 5000}, "dexId": "pumpswap"},
+        ]}
+        with mock.patch.object(self.al, "http_get_json", return_value=pairs):
+            self.assertEqual(self.al.fetch_dexscreener(self.MINT)["px"], 0.5)
+
+    def test_paper_failed_quote_keeps_check_due_and_null_last_mult(self) -> None:
+        import alpha_paper_wallet as apw
+
+        for name, val in (("PAPER_DB", os.path.join(self.tmp, "alpha_paper.db")),):
+            p = mock.patch.object(apw, name, val)
+            p.start()
+            self.addCleanup(p.stop)
+        pconn = apw.init_paper_db()
+        self.addCleanup(pconn.close)
+        pconn.execute(
+            "INSERT INTO positions (wallet, call_id, entry_ts, mint, entry_tok_raw, size_eur, last_mult, last_check_ts) "
+            "VALUES ('W_SNOW_S70_20', 1, ?, 'MintS', 1000, 10.0, NULL, 0)", (time.time() - 600,)
+        )
+        pconn.commit()
+        with mock.patch.object(apw.pt, "jupiter_quote_ex", return_value=(None, "transient", "HTTP 429")):
+            apw.check_open_positions(pconn)
+        self.assertEqual(pconn.execute("SELECT status, last_check_ts, last_mult FROM positions").fetchone(), ("OPEN", 0.0, None))
+
+    def test_paper_near_miss_keeps_entry_price(self) -> None:
+        import alpha_paper_wallet as apw
+
+        ticks = os.path.join(self.tmp, "wave2_ticks.db")
+        r = {"call_ts": time.time(), "entry_price_impact": 3.0, "entry_liq": 9000.0, "mint": "MintNm",
+             "symbol": "N", "entry_px_dex": 0.0042}
+        with mock.patch.object(apw, "TICKS_DB", ticks):
+            apw._record_alpha_near_miss("SNOW", "IMP_2_5_TO_4", r)
+        c = sqlite3.connect(ticks)
+        self.assertEqual(c.execute("SELECT entry_px FROM near_miss").fetchone()[0], 0.0042)
+        c.close()
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
