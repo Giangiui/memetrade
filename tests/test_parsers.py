@@ -1,4 +1,7 @@
-"""Parser regression tests on real Sn0wiper / Veritas messages (samples from the owner, #12)."""
+"""Parser regression tests on real Sn0wiper / Veritas messages (samples from the owner, #12).
+
+Veritas calls are rich_message tables with label and value in the same cell; the fixtures go through
+_flatten_rich_node like extract_event_text does."""
 import importlib
 import os
 import sys
@@ -82,84 +85,38 @@ x media al picco: 2.1x
 1. $SHIBU 29.6x ($9.8k → $288.5k)
 """
 
-VER_CHUD = """CHUDJAK · $CHUD
-🔍 MC called at $59.5K
-📊 ATH 24h x1.48
-CA
-12WCpy9SbASzWaSGt3cXkU8bhHbzKtzCpHD3ZGWEJjsu
-💰 MC | $59,492
-💧 Liq | $34,848 (59%)
-⏱ Age | 9m
-📊 Vol 1h | $222.6K
-👥 Holders: 289
-🧠 Smart | 42
-🎯 Sniper | 0
-📦 Bundler | 38%
-🔟 Top10 | 19%
-🤖 Bot | 54%
-🆕 Fresh | 7%
-👨‍💻 Dev
-Dev wallet | Holding 2%
-Dev-linked wallets | 2%
-Tokens launched | 1
-Best token | $148.2K ATH
-🖼 Image: 3 copies
-🧬 Similar tokens (8)
-Chud | ATH $9.7M | 11.7K holders · 941d before
-◎ Donations help keep Veritas running · SOL wallet:
-45hmRX3ikV7YikDuwivoTihctZd8C2xbwrfZpSDLLiZg
-"""
+def _cell(t):
+    return {"text": {"_": "TextPlain", "text": t}}
 
-VER_TAX = """SUPER CAT · $SC
-🔍 MC called at $60.5K
-📊 ATH 24h x8.83
-⚠️ Transfer tax 1%
-CA
-J8xJDFv4WL4JaFqWqiEwmE5NY44mYcCH7ZxjxmeJJXbU
-💰 MC | $60,511
-👥 Holders: 560
-🧠 Smart | 24
-🎯 Sniper | 0
-📦 Bundler | 31%
-🔟 Top10 | 21%
-🤖 Bot | 65%
-🆕 Fresh | 10%
-👨‍💻 Dev
-Dev wallet | Sold all
-Dev-linked wallets | 0%
-Tokens launched | 201
-Best token | $493.5K ATH
-🖼 Image: 7 copies
-◎ Donations help keep Veritas running · SOL wallet:
-45hmRX3ikV7YikDuwivoTihctZd8C2xbwrfZpSDLLiZg
-"""
 
-VER_ORIGINAL = """VAMP69LARPPAIRFEESDRILL · $SOLANA
-🔍 MC called at $84.6K
-📊 ATH 24h x1
-CA
-GCCmxZZuJrnHahemJ1v22aQEZRZfJxR6V5be6VxSpump
-💰 MC | $84,578
-💧 Liq | $20,158 (24%)
-⏱ Age | 11m
-📊 Vol 1h | $263.9K
-👥 Holders: 767
-🧠 Smart | 49
-🎯 Sniper | 0
-📦 Bundler | 27%
-🔟 Top10 | 22%
-🤖 Bot | 72%
-🆕 Fresh | 10%
-👨‍💻 Dev
-Dev wallet | Sold all
-Dev-linked wallets | 0%
-Tokens launched | 1
-Best token | $120.3K ATH
-🖼 Image: Original
-◎ Donations help keep Veritas running · SOL wallet:
-45hmRX3ikV7YikDuwivoTihctZd8C2xbwrfZpSDLLiZg
-"""
+def _veritas(header: str, pairs: list[tuple[str, str]], footer: str):
+    """A Veritas rich_message: header lines, a 2-column PageBlockTable (label and value in one cell), footer."""
+    return {"_": "RichMessage", "blocks": [
+        {"_": "PageBlockParagraph", "text": {"_": "TextPlain", "text": header}},
+        {"_": "PageBlockTable", "rows": [{"cells": [_cell(a), _cell(b)]} for a, b in pairs]},
+        {"_": "PageBlockParagraph", "text": {"_": "TextPlain", "text": footer}},
+    ]}
 
+
+DONATION = "◎ Donations help keep Veritas running · SOL wallet:\n45hmRX3ikV7YikDuwivoTihctZd8C2xbwrfZpSDLLiZg"
+VER_CHUD = _veritas(
+    "CHUDJAK · $CHUD\n🔍 MC called at $59.5K\n📊 ATH 24h x1.48\nCA\n12WCpy9SbASzWaSGt3cXkU8bhHbzKtzCpHD3ZGWEJjsu",
+    [("💰 MC $59,492", "💧 Liq $34,848 (59%)"), ("⏱ Age 9m", "📊 Vol 1h $222.6K"), ("🧠 Smart 42", "🎯 Sniper 0"),
+     ("📦 Bundler 38%", "🔟 Top10 19%"), ("🤖 Bot 54%", "🆕 Fresh 7%"), ("Dev wallet Holding 2%", "Dev-linked wallets 2%")],
+    "Tokens launched 1\nBest token $148.2K ATH\n🖼 Image: 3 copies\n🧬 Similar tokens (8)\n" + DONATION,
+)
+VER_TAX = _veritas(
+    "SUPER CAT · $SC\n🔍 MC called at $60.5K\n📊 ATH 24h x8.83\n⚠️ Transfer tax 1%\nCA\nJ8xJDFv4WL4JaFqWqiEwmE5NY44mYcCH7ZxjxmeJJXbU",
+    [("💰 MC $60,511", "👥 Holders: 560"), ("🧠 Smart 24", "🎯 Sniper 0"), ("📦 Bundler 31%", "🔟 Top10 21%"),
+     ("🤖 Bot 65%", "🆕 Fresh 10%"), ("Dev wallet Sold all", "Dev-linked wallets 0%")],
+    "Tokens launched 201\nBest token $493.5K ATH\n🖼 Image: 7 copies\n" + DONATION,
+)
+VER_ORIGINAL = _veritas(
+    "VAMP69LARPPAIRFEESDRILL · $SOLANA\n🔍 MC called at $84.6K\n📊 ATH 24h x1\nCA\nGCCmxZZuJrnHahemJ1v22aQEZRZfJxR6V5be6VxSpump",
+    [("💰 MC $84,578", "💧 Liq $20,158 (24%)"), ("⏱ Age 11m", "📊 Vol 1h $263.9K"), ("🧠 Smart 49", "🎯 Sniper 0"),
+     ("📦 Bundler 27%", "🔟 Top10 22%"), ("🤖 Bot 72%", "🆕 Fresh 10%"), ("Dev wallet Sold all", "Dev-linked wallets 0%")],
+    "Tokens launched 1\nBest token $120.3K ATH\n🖼 Image: Original\n" + DONATION,
+)
 VER_DEX_PAID = """💠 DEX PAID — LMEOW
 5PHwxowi88MhRLtHcVvCHBDaQK1uJhRzarrVC2PXn9LG
 DexScreener profile paid 55 min after the call · MC $217.5K
@@ -194,26 +151,26 @@ class TestVeritasSamples(unittest.TestCase):
         self.al = _alpha_listener()
 
     def test_full_calls(self) -> None:
-        cases = {
-            VER_CHUD: ("12WCpy9SbASzWaSGt3cXkU8bhHbzKtzCpHD3ZGWEJjsu", 19.0, 38.0, 54.0, 7.0, 2.0, 42, 0, 3),
-            VER_TAX: ("J8xJDFv4WL4JaFqWqiEwmE5NY44mYcCH7ZxjxmeJJXbU", 21.0, 31.0, 65.0, 10.0, 0.0, 24, 1, 7),
-            VER_ORIGINAL: ("GCCmxZZuJrnHahemJ1v22aQEZRZfJxR6V5be6VxSpump", 22.0, 27.0, 72.0, 10.0, 0.0, 49, 0, 0),
-        }
+        cases = [
+            ("12WCpy9SbASzWaSGt3cXkU8bhHbzKtzCpHD3ZGWEJjsu", 19.0, 38.0, 54.0, 7.0, 2.0, 42, 0, 3),
+            ("J8xJDFv4WL4JaFqWqiEwmE5NY44mYcCH7ZxjxmeJJXbU", 21.0, 31.0, 65.0, 10.0, 0.0, 24, 1, 7),
+            ("GCCmxZZuJrnHahemJ1v22aQEZRZfJxR6V5be6VxSpump", 22.0, 27.0, 72.0, 10.0, 0.0, 49, 0, 0),
+        ]
         keys = ("ver_top10", "ver_bundler", "ver_bot", "ver_fresh", "ver_dev_linked", "ver_smart", "ver_tax", "ver_img_copies")
-        for text, (mint, *vals) in cases.items():
+        for rich, (mint, *vals) in ((VER_CHUD, cases[0]), (VER_TAX, cases[1]), (VER_ORIGINAL, cases[2])):
             with self.subTest(mint=mint):
-                got_mint, vm = self.al.parse_veritas_meta(text)
+                got_mint, vm = self.al.parse_veritas_meta(self.al._flatten_rich_node(rich))
                 self.assertEqual(got_mint, mint)
                 self.assertEqual(tuple(vm[k] for k in keys), tuple(vals))
 
     def test_flattened_rich_table(self) -> None:
         cell = lambda t: {"text": {"_": "TextPlain", "text": t}}
         table = {"_": "PageBlockTable", "rows": [
-            {"cells": [cell("🔟 Top10"), cell("19%")]},
-            {"cells": [cell("Dev-linked wallets"), cell("2%")]},
+            {"cells": [cell("📦 Bundler 38%"), cell("🔟 Top10 19%")]},
+            {"cells": [cell("Dev wallet Holding 2%"), cell("Dev-linked wallets 2%")]},
         ]}
         flat = self.al._flatten_rich_node(table)
-        self.assertEqual(flat, "🔟 Top10 | 19%\nDev-linked wallets | 2%")
+        self.assertEqual(flat, "📦 Bundler 38% | 🔟 Top10 19%\nDev wallet Holding 2% | Dev-linked wallets 2%")
         _, vm = self.al.parse_veritas_meta("🔍 MC called at $59.5K\nCA\n12WCpy9SbASzWaSGt3cXkU8bhHbzKtzCpHD3ZGWEJjsu\n" + flat)
         self.assertEqual((vm["ver_top10"], vm["ver_dev_linked"]), (19.0, 2.0))
 
