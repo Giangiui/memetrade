@@ -71,10 +71,19 @@ def send_tg(text):
 
 
 def count_closed(db_name, wallet_key=None):
+    """Closed trades of a target; 0 (logged) if its DB cannot be read, so one DB does not stop the others."""
     db_path = os.path.join(BASE_DIR, db_name)
     if not os.path.exists(db_path):
         return 0
-    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return _count_closed(db_path, wallet_key)
+    except sqlite3.Error as exc:
+        print(f"[MILESTONE] {db_name} non leggibile: {exc}")
+        return 0
+
+
+def _count_closed(db_path, wallet_key):
+    con = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
     try:
         if wallet_key is None:
             row = con.execute(
@@ -82,7 +91,9 @@ def count_closed(db_name, wallet_key=None):
             ).fetchone()
             return int(row[0] if row else 0)
         tbls = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()]
-        tbl = next((t for t in tbls if "pos" in t.lower()), tbls[0])
+        tbl = next((t for t in tbls if "pos" in t.lower()), None)
+        if tbl is None:
+            return 0
         cols = [r[1] for r in con.execute(f"PRAGMA table_info({tbl})").fetchall()]
         cl = {c.lower(): c for c in cols}
         c_w = next((cl[k] for k in ("wallet", "wallet_id", "strategy") if k in cl), "wallet")
@@ -170,7 +181,7 @@ def build_target_message():
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--dry-run", action="store_true", help="Stampa stato senza inviare ne salvare")
-    ap.add_argument("--test-tg", action="store_true", help="Invia un test simulando W2 pronto senza salvare stato")
+    ap.add_argument("--test-tg", action="store_true", help="Invia un test simulando B2 pronto senza salvare stato")
     args = ap.parse_args()
 
     state = load_state()
@@ -182,14 +193,14 @@ def main():
 
     for t in TARGETS:
         n = count_closed(t["db"], t["wallet"])
-        if args.test_tg and t["key"] == "W2":
+        if args.test_tg and t["key"] == "B2":
             n = t["target"]
         hit = n >= t["target"]
         if not hit:
             all_hit = False
         statuses.append((t, n, hit))
         if args.test_tg:
-            if t["key"] == "W2":
+            if t["key"] == "B2":
                 newly_hit.append((t, n))
         elif hit and sent.get(t["key"]) != t["target"]:
             newly_hit.append((t, n))
