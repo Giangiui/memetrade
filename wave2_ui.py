@@ -149,7 +149,7 @@ def build_w2_wallet_message() -> str:
             op_cnt = len(d["open"])
             tot_open += op_cnt
             cl_today = [p for p in cl if t_start <= (p.get("exit_ts") or 0) < t_end]
-            if cl_today:
+            if cl_today and w.get("active", True):  # same "Oggi" as /stats today: active wallets only
                 tot_today += sum(p["pnl_eur"] for p in cl_today)
             op_tag = f" · {op_cnt}⏳" if op_cnt > 0 else ""
             out.append(f"{w['icon']} <b>{w['key']}</b> · <b>{tp:+.2f}€</b> | {n}t · WR {wr:.0f}% · PF {pf}{op_tag}")

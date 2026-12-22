@@ -241,6 +241,18 @@ class TestUiReporting(unittest.TestCase):
         self.assertEqual(start, datetime(2026, 7, 14, 22, 0, tzinfo=timezone.utc).timestamp())  # 00:00 CEST
         self.assertEqual(end - start, 86400)
 
+    def test_wallet_today_counts_active_wallets_only(self) -> None:
+        import wallets_config
+        import wave2_ui
+
+        now = time.time()
+        closed = lambda: {"exists": True, "cash": 1000.0, "open": [], "first_ts": now,
+                          "closed": [{"pnl_eur": 1.0, "exit_ts": now - 60}]}
+        n_active = sum(1 for w in wallets_config.WALLETS if w.get("active", True))
+        with mock.patch.object(wave2_ui, "_load_wallet_data", side_effect=lambda db: closed()):
+            msg = wave2_ui.build_w2_wallet_message()
+        self.assertIn(f"Oggi: <b>{n_active:+.2f}€</b>", msg)
+
     def test_unreadable_wallet_db_does_not_break_views(self) -> None:
         import wave2_ui
 
