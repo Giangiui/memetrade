@@ -71,6 +71,10 @@ RPC_URLS = list(dict.fromkeys(u for u in (
     "https://api.mainnet-beta.solana.com",
     "https://solana-rpc.publicnode.com",
 ) if u))
+MARKET_WINDOW_SEC = 4 * 3600
+# Snapshots of the last MARKET_WINDOW_SEC by token, extended incrementally by id (snapshots is append-only).
+_MD_SNAPS: dict[str, list[dict]] = {}
+_MD_LAST_SNAP_ID = 0
 TICKS_DB = os.path.join(BASE_DIR, "wave2_ticks.db")
 _STOP_EVENT = threading.Event()
 _W_ICONS = {w["key"]: w["icon"] for w in WALLETS}
@@ -694,17 +698,27 @@ def record_circuit_breaker_shadow(conn: sqlite3.Connection, now_ts: float) -> tu
 
 
 def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, dict], int, float]:
+    global _MD_LAST_SNAP_ID
     conn = sqlite3.connect(f"file:{SRC_DB}?mode=ro", uri=True, timeout=8)
-    cutoff_iso = datetime.fromtimestamp(now_ts - 4 * 3600, tz=timezone.utc).isoformat()
-    snaps = conn.execute(
-        "SELECT token_address, collected_at_utc, dex_id, price_usd, liquidity_usd, market_cap, "
-        "volume_m5, buys_m5, sells_m5, age_minutes "
-        "FROM snapshots WHERE collected_at_utc >= ? ORDER BY id ASC",
-        (cutoff_iso,),
-    ).fetchall()
+    cutoff_ts = now_ts - MARKET_WINDOW_SEC
+    cutoff_iso = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).isoformat()
+    snap_cols = (
+        "SELECT id, token_address, collected_at_utc, dex_id, price_usd, liquidity_usd, market_cap, "
+        "volume_m5, buys_m5, sells_m5, age_minutes FROM snapshots "
+    )
+    max_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM snapshots").fetchone()[0]
+    if max_id < _MD_LAST_SNAP_ID:
+        # memecoins.db was replaced (e.g. restored): start over
+        _MD_SNAPS.clear()
+        _MD_LAST_SNAP_ID = 0
+    if _MD_LAST_SNAP_ID:
+        snaps = conn.execute(snap_cols + "WHERE id > ? ORDER BY id ASC", (_MD_LAST_SNAP_ID,)).fetchall()
+    else:
+        snaps = conn.execute(snap_cols + "WHERE collected_at_utc >= ? ORDER BY id ASC", (cutoff_iso,)).fetchall()
 
-    by_token: dict[str, list[dict]] = {}
-    for addr, ts_raw, dex_id, px, liq, mc, vol5, b5, s5, age in snaps:
+    by_token = _MD_SNAPS
+    for sid, addr, ts_raw, dex_id, px, liq, mc, vol5, b5, s5, age in snaps:
+        _MD_LAST_SNAP_ID = sid
         if not addr or px is None or px <= 0:
             continue
         bf = float(b5 or 0.0)
@@ -720,6 +734,14 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
             "txns5": bf + sf,
             "age": float(age) if age is not None else None,
         })
+    for addr in list(by_token):
+        series = by_token[addr]
+        if series[0]["ts"] < cutoff_ts:
+            series = [x for x in series if x["ts"] >= cutoff_ts]
+            if series:
+                by_token[addr] = series
+            else:
+                del by_token[addr]
 
     tok_rows = conn.execute(
         "SELECT token_address, symbol, first_seen_utc, source, rugcheck_score, mint_revoked, freeze_revoked, risks_summary, dex_paid, first_dex_paid_utc, has_boost, first_boost_utc, top10_clean_pct, insider_pct "
