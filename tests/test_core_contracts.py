@@ -174,6 +174,93 @@ class TestSignalAndParsers(unittest.TestCase):
         self.assertIn("Uso:", msg_bad_db)
 
 
+class TestWave2MarketDataCache(unittest.TestCase):
+    def setUp(self) -> None:
+        import wave2_trader as w2
+
+        self.w2 = w2
+        self._tmpdir = tempfile.TemporaryDirectory()
+        self.db = os.path.join(self._tmpdir.name, "memecoins.db")
+        conn = sqlite3.connect(self.db)
+        conn.execute(
+            "CREATE TABLE snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, collected_at_utc TEXT, token_address TEXT, "
+            "dex_id TEXT, price_usd REAL, liquidity_usd REAL, market_cap REAL, volume_m5 REAL, buys_m5 REAL, "
+            "sells_m5 REAL, age_minutes REAL)"
+        )
+        conn.execute(
+            "CREATE TABLE tokens (token_address TEXT PRIMARY KEY, symbol TEXT, first_seen_utc TEXT, last_seen_utc TEXT, "
+            "source TEXT, rugcheck_score REAL, mint_revoked INTEGER, freeze_revoked INTEGER, risks_summary TEXT, "
+            "dex_paid INTEGER, first_dex_paid_utc TEXT, has_boost INTEGER, first_boost_utc TEXT, "
+            "top10_clean_pct REAL, insider_pct REAL)"
+        )
+        conn.commit()
+        conn.close()
+        self._patch = mock.patch.object(w2, "SRC_DB", self.db)
+        self._patch.start()
+        self._reset()
+
+    def tearDown(self) -> None:
+        self._patch.stop()
+        self._reset()
+        self._tmpdir.cleanup()
+
+    def _reset(self) -> None:
+        self.w2._MD_SNAPS.clear()
+        self.w2._MD_LAST_SNAP_ID = 0
+
+    def _insert(self, rows: list[tuple[float, str, float]]) -> None:
+        from datetime import datetime, timezone
+
+        conn = sqlite3.connect(self.db)
+        for ts, tok, px in rows:
+            iso = datetime.fromtimestamp(ts, tz=timezone.utc).isoformat()
+            conn.execute(
+                "INSERT INTO snapshots(collected_at_utc, token_address, dex_id, price_usd, liquidity_usd, market_cap, "
+                "volume_m5, buys_m5, sells_m5, age_minutes) VALUES(?,?,'pumpswap',?,20000,60000,15000,100,50,12)",
+                (iso, tok, px),
+            )
+            conn.execute(
+                "INSERT OR REPLACE INTO tokens(token_address, symbol, first_seen_utc, last_seen_utc, source) "
+                "VALUES(?,?,?,?,'pumpfun_grad')",
+                (tok, tok, iso, iso),
+            )
+        conn.commit()
+        conn.close()
+
+    def _full_reload(self, now_ts: float):
+        self._reset()
+        by_token, meta, grads, avg = self.w2.fetch_market_data(now_ts)
+        return {k: list(v) for k, v in by_token.items()}, meta, grads, avg
+
+    def test_incremental_matches_full_reload(self) -> None:
+        t0 = 1_800_000_000.0
+        window = self.w2.MARKET_WINDOW_SEC
+        self._insert([(t0 - window - 60, "A", 1.0), (t0 - 600, "A", 1.1), (t0 - 300, "B", 2.0), (t0 - 10, "A", 0.0)])
+        by_token, *_ = self.w2.fetch_market_data(t0)
+        self.assertEqual({k: [x["px"] for x in v] for k, v in by_token.items()}, {"A": [1.1], "B": [2.0]})
+
+        # New rows arrive and time moves on: A's only point leaves the window
+        self._insert([(t0 + 30, "B", 2.2), (t0 + 40, "C", 3.0)])
+        t1 = t0 - 600 + window + 1
+        inc = self.w2.fetch_market_data(t1)
+        inc = ({k: list(v) for k, v in inc[0].items()}, *inc[1:])
+        self.assertEqual({k: [x["px"] for x in v] for k, v in inc[0].items()}, {"B": [2.0, 2.2], "C": [3.0]})
+        self.assertEqual(inc, self._full_reload(t1))
+
+    def test_replaced_db_restarts_cache(self) -> None:
+        t0 = 1_800_000_000.0
+        self._insert([(t0 - 60, "A", 1.0), (t0 - 30, "A", 1.1)])
+        self.w2.fetch_market_data(t0)
+        conn = sqlite3.connect(self.db)
+        conn.execute("DELETE FROM snapshots")
+        conn.execute("DELETE FROM sqlite_sequence")
+        conn.commit()
+        conn.close()
+        self._insert([(t0 - 5, "Z", 9.0)])
+        by_token, *_ = self.w2.fetch_market_data(t0)
+        self.assertEqual({k: [x["px"] for x in v] for k, v in by_token.items()}, {"Z": [9.0]})
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
