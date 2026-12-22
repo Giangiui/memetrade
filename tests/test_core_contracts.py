@@ -218,7 +218,7 @@ class TestWave2TransactionsAndResilience(unittest.TestCase):
         self.assertAlmostEqual(out_eur, 12.0)
 
         # SL confirmation: 8.1 USDC for 10 tokens at entry 1.08 -> -25%
-        with mock.patch.object(self.w2.pt, "jupiter_quote", return_value={"outAmount": "8100000"}):
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=({"outAmount": "8100000"}, "", "")):
             self.assertAlmostEqual(self.w2._confirm_jup_sl_pct("x", 10_000_000_000, 1.08, 9), -25.0)
 
     def test_dexfb_fallback_uses_position_decimals(self) -> None:
@@ -334,6 +334,36 @@ class TestWave2TransactionsAndResilience(unittest.TestCase):
                 self.w2.maybe_sl_breakout(w_cfg, self.conn, lat_conn, {tok: entry_px * 0.4}, now_ts + 2 * i)
         # t=0 (then wait 5s), t=6 (wait 10s), t=16 (wait 20s): 3 quotes instead of 11
         self.assertEqual(conf.call_count, 3)
+
+    def test_jupiter_breaker_pauses_confirmations(self) -> None:
+        self.w2._JUP_BREAKER.update(fails=0, open_until=0.0)
+        self.addCleanup(self.w2._JUP_BREAKER.update, fails=0, open_until=0.0)
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=(None, "transient", "timed out")) as q:
+            for _ in range(3):
+                self.assertIsNone(self.w2._confirm_jup_sl_pct("x", 1000, 1.0, 6))
+            self.assertEqual(q.call_args.kwargs["timeout"], self.w2.CONFIRM_QUOTE_TIMEOUT_SEC)
+            self.assertEqual(q.call_args.kwargs["attempts"], 1)
+            self.assertGreater(self.w2._JUP_BREAKER["open_until"], time.time())
+            # while open, gated confirmations do not call Jupiter at all
+            self.assertIsNone(self.w2._gated_confirm("TEST_W", 99, "exit", time.time(), "x", 1000, 1.0, 6))
+            self.assertEqual(q.call_count, 3)
+
+    def test_quote_attempts_are_configurable(self) -> None:
+        import io
+        import urllib.error
+
+        calls = []
+
+        def fake(req, timeout=0):
+            calls.append(timeout)
+            raise urllib.error.HTTPError(req.full_url, 429, "x", {}, io.BytesIO(b""))
+
+        with mock.patch.object(self.w2.pt, "_jup_cache_conn", return_value=None), \
+             mock.patch.object(self.w2.pt.time, "sleep") as sl, \
+             mock.patch.object(self.w2.pt.urllib.request, "urlopen", side_effect=fake):
+            self.w2.pt.jupiter_quote_ex("A", self.w2.pt.USDC_MINT, 10, use_cache=False, timeout=3.0, attempts=1)
+        self.assertEqual(calls, [3.0] * len(self.w2.pt.JUP_ENDPOINTS))
+        sl.assert_not_called()
 
     def test_trail_peak_reconfirmation_is_paced(self) -> None:
         now_ts = time.time()

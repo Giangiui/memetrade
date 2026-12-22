@@ -873,11 +873,29 @@ def check_frenzy_signal(
     return True, {"liq": liq, "avg_trade": avg_trade, "buy_ratio": buy_ratio, "age": float(age), "veritas_ok": veritas_ok}
 
 
+CONFIRM_QUOTE_TIMEOUT_SEC = 3.0
+JUP_BREAKER_FAILS = 3
+JUP_BREAKER_COOLDOWN_SEC = 25.0
+# Consecutive transient failures of SL/trail confirmations; when open, new confirmations are skipped
+_JUP_BREAKER = {"fails": 0, "open_until": 0.0}
+
+
 def _confirm_jup_sl_pct(token: str, rem_raw: int, entry_px: float, dec: int) -> float | None:
+    """Jupiter sell-quote change vs entry (%), or None. One short attempt per endpoint: an SL/trail
+    confirmation that cannot answer quickly is retried next cycle rather than stalling the loop."""
     rem_int = int(rem_raw or 0)
     if rem_int <= 0 or not entry_px or entry_px <= 0:
         return None
-    q = pt.jupiter_quote(token, pt.USDC_MINT, rem_int, use_cache=False)
+    q, err_kind, _ = pt.jupiter_quote_ex(
+        token, pt.USDC_MINT, rem_int, use_cache=False, timeout=CONFIRM_QUOTE_TIMEOUT_SEC, attempts=1
+    )
+    if err_kind == "transient":
+        _JUP_BREAKER["fails"] += 1
+        if _JUP_BREAKER["fails"] >= JUP_BREAKER_FAILS:
+            _JUP_BREAKER.update(fails=0, open_until=time.time() + JUP_BREAKER_COOLDOWN_SEC)
+            log(f"JUP_BREAKER: {JUP_BREAKER_FAILS} conferme SL/trail fallite di fila, pausa {JUP_BREAKER_COOLDOWN_SEC:.0f}s (le chiusure dovute proseguono)")
+    else:
+        _JUP_BREAKER["fails"] = 0
     if not q or int(q.get("outAmount", 0)) <= 0:
         return None
     jup_px = (int(q["outAmount"]) / 1e6) / (rem_int / (10 ** dec))
@@ -897,6 +915,8 @@ def _gated_confirm(
     """_confirm_jup_sl_pct paced per position: after a failed quote (no route, rug, 429) wait 5s
     doubling up to 60s; peak (arm/trail) confirmations at most every PEAK_RECONFIRM_GAP_SEC.
     Exit confirmations that get a quote are never delayed. A skipped call returns None."""
+    if time.time() < _JUP_BREAKER["open_until"]:
+        return None
     key = (wk, pos_id, kind)
     st = _CONFIRM_GATE.get(key)
     if st and now_ts < st["next_ts"]:

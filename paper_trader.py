@@ -250,7 +250,10 @@ def jupiter_quote_ex(
     amount_raw: int,
     use_cache: bool = True,
     ttl: float = JUP_CACHE_TTL_DEFAULT,
+    timeout: float = 5.0,
+    attempts: int = 2,
 ) -> tuple[dict | None, str, str]:
+    """Jupiter quote with error kind: ("", "transient", "no_route"). timeout/attempts are per endpoint."""
     import random
     import urllib.error
 
@@ -306,9 +309,9 @@ def jupiter_quote_ex(
             if JUP_API_KEY and "api.jup.ag" in base and "lite-api" not in base:
                 hdrs["x-api-key"] = JUP_API_KEY
             req = urllib.request.Request(url, headers=hdrs)
-            for attempt in range(2):
+            for attempt in range(attempts):
                 try:
-                    with urllib.request.urlopen(req, timeout=5) as resp:
+                    with urllib.request.urlopen(req, timeout=timeout) as resp:
                         data = json.loads(resp.read().decode("utf-8"))
                         if data.get("outAmount") and int(data["outAmount"]) > 0:
                             if cconn is not None:
@@ -337,7 +340,7 @@ def jupiter_quote_ex(
                         _jup_log_metric(cconn, "err_429", time.time())
                         last_kind = "transient"
                         last_detail = f"HTTP 429 {body}"
-                        if attempt == 0:
+                        if attempt + 1 < attempts:
                             time.sleep(0.5 + random.uniform(0.05, 0.35))
                             continue
                     elif e.code == 400:
@@ -355,7 +358,7 @@ def jupiter_quote_ex(
                         _jup_log_metric(cconn, "err_other", time.time())
                         last_kind = "transient"
                         last_detail = f"HTTP {e.code} {body}"
-                        if attempt == 0:
+                        if attempt + 1 < attempts:
                             time.sleep(0.5 + random.uniform(0.05, 0.35))
                             continue
                         break
@@ -368,7 +371,7 @@ def jupiter_quote_ex(
                     _jup_log_metric(cconn, "err_other", time.time())
                     last_kind = "transient"
                     last_detail = str(exc)[:200]
-                    if attempt == 0:
+                    if attempt + 1 < attempts:
                         time.sleep(0.5 + random.uniform(0.05, 0.35))
                         continue
                     break
