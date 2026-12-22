@@ -143,10 +143,13 @@ def init_db() -> sqlite3.Connection:
         ("snow_note", "TEXT"),
         ("tg_msg_id", "INTEGER"),
         ("raw_text", "TEXT"),
-        ("snow_top_ts", "REAL"),
-        ("snow_top_reasons", "TEXT"),
-        ("snow_max_milestone_x", "REAL"),
-        ("snow_max_milestone_min", "REAL"),
+        ("call_type", "TEXT"),
+        ("radar_score", "INTEGER"),
+        ("is_top_call", "INTEGER"),
+        ("top_call_ts", "REAL"),
+        ("top_call_reasons", "TEXT"),
+        ("max_milestone_x", "REAL"),
+        ("max_milestone_min", "REAL"),
         ("ver_top10", "REAL"),
         ("ver_bundler", "REAL"),
         ("ver_bot", "REAL"),
@@ -163,18 +166,22 @@ def init_db() -> sqlite3.Connection:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_tg_msg_id ON calls(tg_msg_id);")
     conn.execute("UPDATE calls SET tg_msg_id = msg_id WHERE tg_msg_id IS NULL;")
     conn.execute("""
-        CREATE TABLE IF NOT EXISTS snow_events (
+        CREATE TABLE IF NOT EXISTS call_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             call_id INTEGER,
+            source_bot TEXT,
             tg_msg_id INTEGER UNIQUE,
             reply_to_msg_id INTEGER,
+            mint TEXT,
             ts REAL,
             event_type TEXT,
+            milestone_x REAL,
             raw_text TEXT
         )
     """)
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_snow_events_call_id ON snow_events(call_id);")
-    conn.execute("CREATE INDEX IF NOT EXISTS idx_snow_events_reply ON snow_events(reply_to_msg_id);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_call_events_call_id ON call_events(call_id);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_call_events_reply ON call_events(reply_to_msg_id);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_call_events_source ON call_events(source_bot);")
     conn.commit()
     return conn
 
@@ -321,12 +328,13 @@ def parse_snowiper_meta(text: str) -> dict:
     }
 
 
-def parse_snowiper_reply(text: str) -> dict:
-    """Classify a Sn0wiper channel reply and extract passive telemetry (TOP CALL / MILESTONE / PACK_CALL / OTHER)."""
+def parse_call_reply(text: str) -> dict:
+    """Classify a Sn0wiper or Veritas reply and extract passive telemetry (TOP_CALL / MILESTONE / PACK_CALL / OTHER)."""
     txt = text or ""
     low = txt.lower()
     is_top = "top call" in low
-    is_milestone = ("since the call" in low) or ("dalla call" in low)
+    m_x = re.search(r"(\d+(?:\.\d+)?)\s*[x×]\s*(?:since the call|dalla prima call|dalla call)", txt, re.I)
+    is_milestone = m_x is not None
     is_pack = "pack call" in low
     if is_top:
         event_type = "TOP_CALL"
@@ -337,12 +345,9 @@ def parse_snowiper_reply(text: str) -> dict:
     else:
         event_type = "OTHER"
 
-    milestone_x = None
+    milestone_x = float(m_x.group(1)) if m_x else None
     milestone_min = None
     if is_milestone:
-        m_x = re.search(r"(\d+(?:\.\d+)?)\s*x\s+(?:since the call|dalla call)", txt, re.I)
-        if m_x:
-            milestone_x = float(m_x.group(1))
         m_hm = re.search(r"\bin\s+(\d+)\s*h\s*(\d+)\s*m\b", txt, re.I)
         if m_hm:
             milestone_min = float(int(m_hm.group(1)) * 60 + int(m_hm.group(2)))
@@ -352,25 +357,28 @@ def parse_snowiper_reply(text: str) -> dict:
                 val = float(m_t.group(1))
                 milestone_min = val * 60.0 if m_t.group(2).lower() == "h" else val
 
+    mints = [m for m in extract_mints(txt) if m != VERITAS_DONATION_WALLET]
     return {
         "event_type": event_type,
         "is_top": is_top,
         "top_reasons": _extract_snow_top_reasons(txt) if is_top else None,
         "milestone_x": milestone_x,
         "milestone_min": milestone_min,
+        "mint": mints[0] if mints else None,
     }
 
 
-def record_snowiper_reply(
+def record_call_reply(
     conn: sqlite3.Connection,
+    source_bot: str,
     chat_id: int,
     tg_msg_id: int,
     reply_to_msg_id: int | None,
     raw_text: str,
     ts: float,
 ) -> tuple[int | None, dict]:
-    """Persist any Sn0wiper reply into snow_events and update linked call telemetry (never inserts into calls)."""
-    info = parse_snowiper_reply(raw_text)
+    """Persist any Sn0wiper/Veritas reply into call_events and update linked call telemetry (never inserts into calls)."""
+    info = parse_call_reply(raw_text)
     call_id = None
     if reply_to_msg_id:
         row = conn.execute(
@@ -379,13 +387,24 @@ def record_snowiper_reply(
         ).fetchone()
         if row:
             call_id = row[0]
+    if call_id is None and info["mint"]:
+        row = conn.execute(
+            "SELECT id FROM calls WHERE mint=? AND sender_username=? ORDER BY call_ts DESC LIMIT 1",
+            (info["mint"], source_bot),
+        ).fetchone()
+        if row:
+            call_id = row[0]
 
     conn.execute(
         """
-        INSERT OR IGNORE INTO snow_events (call_id, tg_msg_id, reply_to_msg_id, ts, event_type, raw_text)
-        VALUES (?, ?, ?, ?, ?, ?)
+        INSERT OR IGNORE INTO call_events (
+            call_id, source_bot, tg_msg_id, reply_to_msg_id, mint, ts, event_type, milestone_x, raw_text
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (call_id, tg_msg_id, reply_to_msg_id, ts, info["event_type"], raw_text),
+        (
+            call_id, source_bot, tg_msg_id, reply_to_msg_id,
+            info["mint"], ts, info["event_type"], info["milestone_x"], raw_text,
+        ),
     )
 
     if call_id is not None:
@@ -393,9 +412,10 @@ def record_snowiper_reply(
             conn.execute(
                 """
                 UPDATE calls
-                SET snow_is_top = 1,
-                    snow_top_ts = COALESCE(snow_top_ts, ?),
-                    snow_top_reasons = COALESCE(NULLIF(?, ''), snow_top_reasons)
+                SET is_top_call = 1,
+                    snow_is_top = 1,
+                    top_call_ts = COALESCE(top_call_ts, ?),
+                    top_call_reasons = COALESCE(NULLIF(?, ''), top_call_reasons)
                 WHERE id = ?
                 """,
                 (ts, info["top_reasons"] or "", call_id),
@@ -404,9 +424,9 @@ def record_snowiper_reply(
             conn.execute(
                 """
                 UPDATE calls
-                SET snow_max_milestone_x = ?,
-                    snow_max_milestone_min = ?
-                WHERE id = ? AND (snow_max_milestone_x IS NULL OR snow_max_milestone_x < ?)
+                SET max_milestone_x = ?,
+                    max_milestone_min = ?
+                WHERE id = ? AND (max_milestone_x IS NULL OR max_milestone_x < ?)
                 """,
                 (info["milestone_x"], info["milestone_min"], call_id, info["milestone_x"]),
             )
@@ -559,7 +579,10 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
     pending = _PENDING_VER_EDITS.pop((chat_id, msg_id), None)
     if pending:
         vm.update({k: v for k, v in pending[1].items() if v is not None})
-    snow_top_ts = call_ts if sm.get("snow_is_top") else None
+    radar_score = int(round(sm["snow_score"])) if sm.get("snow_score") is not None else None
+    is_top_call = sm.get("snow_is_top") if sm else None
+    top_call_ts = call_ts if is_top_call else None
+    call_type = sm.get("snow_call_type") if sm else ("CALL" if vm else None)
     conn.execute("""
         INSERT INTO calls (
             call_ts, chat_id, msg_id, tg_msg_id, raw_text, sender_id, sender_username, is_top_caller,
@@ -568,9 +591,9 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
             last_check_ts, alerted_mult,
             snow_score, snow_is_bc, snow_top10, snow_dev, snow_sw,
             snow_call_type, snow_is_top, snow_is_pack, snow_is_dangerous, snow_note,
-            snow_top_ts, snow_top_reasons,
+            call_type, radar_score, is_top_call, top_call_ts, top_call_reasons,
             ver_top10, ver_bundler, ver_bot, ver_fresh, ver_dev_linked, ver_smart, ver_tax, ver_img_copies
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         call_ts, chat_id, msg_id, msg_id, raw_text, sender_id, label_user, is_top,
         mint, dex.get("symbol", ""), dex.get("dex", ""), jup_ok, tok_raw, price_impact,
@@ -578,7 +601,7 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
         rc_score, rc_risks, time.time(),
         sm.get("snow_score"), sm.get("snow_is_bc"), sm.get("snow_top10"), sm.get("snow_dev"), sm.get("snow_sw"),
         sm.get("snow_call_type"), sm.get("snow_is_top"), sm.get("snow_is_pack"), sm.get("snow_is_dangerous"), sm.get("snow_note"),
-        snow_top_ts, sm.get("snow_top_reasons"),
+        call_type, radar_score, is_top_call, top_call_ts, sm.get("snow_top_reasons"),
         vm.get("ver_top10"), vm.get("ver_bundler"), vm.get("ver_bot"), vm.get("ver_fresh"),
         vm.get("ver_dev_linked"), vm.get("ver_smart"), vm.get("ver_tax"), vm.get("ver_img_copies"),
     ))
@@ -751,14 +774,14 @@ async def main():
         try:
             raw_txt = extract_event_text(event)
             if snow_chat_id and event.chat_id == snow_chat_id:
-                if event.is_reply:
-                    cid, rinfo = record_snowiper_reply(
-                        conn, event.chat_id, event.id,
-                        getattr(event, "reply_to_msg_id", None),
-                        raw_txt, time.time(),
+                reply_to_id = getattr(event, "reply_to_msg_id", None)
+                if event.is_reply or reply_to_id is not None:
+                    cid, rinfo = record_call_reply(
+                        conn, "sn0wiper", event.chat_id, event.id,
+                        reply_to_id, raw_txt, time.time(),
                     )
                     log(
-                        f"SNOW REPLY [{rinfo['event_type']}] msg={event.id} reply_to={getattr(event, 'reply_to_msg_id', None)} "
+                        f"CALL EVENT [sn0wiper:{rinfo['event_type']}] msg={event.id} reply_to={reply_to_id} "
                         f"call_id={cid} x={rinfo['milestone_x']} min={rinfo['milestone_min']}"
                     )
                     return
@@ -778,7 +801,16 @@ async def main():
                 return
 
             if veritas_chat_id and event.chat_id == veritas_chat_id:
-                if event.is_reply:
+                reply_to_id = getattr(event, "reply_to_msg_id", None)
+                if event.is_reply or reply_to_id is not None:
+                    cid, rinfo = record_call_reply(
+                        conn, "veritas", event.chat_id, event.id,
+                        reply_to_id, raw_txt, time.time(),
+                    )
+                    log(
+                        f"CALL EVENT [veritas:{rinfo['event_type']}] msg={event.id} reply_to={reply_to_id} "
+                        f"call_id={cid} x={rinfo['milestone_x']} min={rinfo['milestone_min']}"
+                    )
                     return
                 v_mint, vm = parse_veritas_meta(raw_txt)
                 if not v_mint:
@@ -786,7 +818,7 @@ async def main():
                 _spawn(handle_mint(
                     conn, event.chat_id, event.id,
                     veritas_chat_id, "veritas",
-                    v_mint, time.time(), ver_meta=vm,
+                    v_mint, time.time(), ver_meta=vm, raw_text=raw_txt,
                 ))
                 return
 

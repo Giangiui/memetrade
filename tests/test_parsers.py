@@ -188,65 +188,95 @@ class TestSnowiperSamples(unittest.TestCase):
             try:
                 asyncio.run(self.al._handle_mint(conn, -1001, 1762, -1001, "sn0wiper", mint, 1700000000.0, snow_meta=sm, raw_text=SNOW_GRADUATED))
                 row = conn.execute(
-                    "SELECT tg_msg_id, snow_score, snow_call_type, snow_is_top, snow_is_pack, snow_is_dangerous, snow_note, snow_top_ts, snow_top_reasons, raw_text FROM calls WHERE mint=?",
+                    "SELECT tg_msg_id, call_type, radar_score, is_top_call, top_call_ts, top_call_reasons, raw_text FROM calls WHERE mint=?",
                     (mint,),
                 ).fetchone()
             finally:
                 conn.close()
-        self.assertEqual(row[:9], (1762, 74.0, "CALL", 1, 1, 0, "✅ bought by the bot", 1700000000.0, "🎤 KOL in + 📈 trending + 💯 high score"))
-        self.assertIn("SN0WIPER RADAR", row[9])
+        self.assertEqual(row[:6], (1762, "CALL", 74, 1, 1700000000.0, "🎤 KOL in + 📈 trending + 💯 high score"))
+        self.assertIn("SN0WIPER RADAR", row[6])
 
-    def test_snow_replies_update_events_and_call_telemetry_without_new_calls(self) -> None:
+    def test_snow_and_veritas_replies_use_call_events_and_never_open_trades(self) -> None:
         import asyncio
         import tempfile
         from unittest import mock
+        import alpha_paper_wallet as apw
 
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         db_path = os.path.join(tmp.name, "alpha_calls.db")
-        # Call without TOP CALL at open time
+        paper_db = os.path.join(tmp.name, "alpha_paper.db")
         base_call = SNOW_BONDING.replace("💧 bonding curve · pump.fun", "💧 liquidity $25k · pump.fun")
         sm = self.al.parse_snowiper_meta(base_call)
-        mint = self.al.extract_mints(base_call)[0]
+        s_mint = self.al.extract_mints(base_call)[0]
+        v_flat = self.al._flatten_rich_node(VER_CHUD)
+        v_mint, vm = self.al.parse_veritas_meta(v_flat)
+
         with mock.patch.object(self.al, "DB_PATH", db_path), \
              mock.patch.object(self.al, "LATENCY_DELAY_SEC", 0), \
              mock.patch.object(self.al, "jupiter_quote", return_value={"outAmount": "1000000", "priceImpactPct": "0.01"}), \
-             mock.patch.object(self.al, "fetch_dexscreener", return_value={"symbol": "HYG", "dex": "pumpswap", "px": 0.01, "liq": 25000.0, "mc": 25000.0, "vol5": 1000.0}), \
+             mock.patch.object(self.al, "fetch_dexscreener", return_value={"symbol": "TOK", "dex": "pumpswap", "px": 0.01, "liq": 25000.0, "mc": 25000.0, "vol5": 1000.0}), \
              mock.patch.object(self.al, "fetch_rugcheck", return_value=(10.0, "")):
             conn = self.al.init_db()
             try:
-                asyncio.run(self.al._handle_mint(conn, -1001, 2000, -1001, "sn0wiper", mint, 1700000000.0, snow_meta=sm, raw_text=base_call))
-                # 1) TOP CALL reply
-                cid, info = self.al.record_snowiper_reply(
-                    conn, -1001, 2001, 2000,
-                    "🔥 TOP CALL · $HYG · 🐺 strong pack + 🎤 KOL in",
-                    1700000120.0,
-                )
-                self.assertEqual(info["event_type"], "TOP_CALL")
-                self.assertIsNotNone(cid)
-                # Second TOP CALL reply must NOT overwrite snow_top_ts
-                self.al.record_snowiper_reply(conn, -1001, 2002, 2000, "🔥 TOP CALL · $HYG · extra reason", 1700000300.0)
-                # 2) Milestone 2x in 10m, then 5x in 2h, then out-of-order 3x (ignored for max)
-                self.al.record_snowiper_reply(conn, -1001, 2003, 2000, SNOW_UPDATE, 1700000600.0)
-                self.al.record_snowiper_reply(conn, -1001, 2004, 2000, "🚀 $HYG 5x since the call\nMC $15k → $75k in 2h", 1700007200.0)
-                self.al.record_snowiper_reply(conn, -1001, 2005, 2000, "🚀 $HYG 3x since the call\nMC $15k → $45k in 30m", 1700007300.0)
-                # 3) PACK_CALL reply + OTHER reply on unknown msg_id
-                self.al.record_snowiper_reply(conn, -1001, 2006, 2000, "🐺 PACK CALL · 3 smart bought", 1700007400.0)
-                cid_other, info_other = self.al.record_snowiper_reply(conn, -1001, 2007, 9999, "✅ $X · CALL confirmed · MC $50k", 1700007500.0)
-                self.assertIsNone(cid_other)
-                self.assertEqual(info_other["event_type"], "OTHER")
+                asyncio.run(self.al._handle_mint(conn, -1001, 2000, -1001, "sn0wiper", s_mint, 1700000000.0, snow_meta=sm, raw_text=base_call))
+                asyncio.run(self.al._handle_mint(conn, -1002, 9847, -1002, "veritas", v_mint, 1700000010.0, ver_meta=vm, raw_text=v_flat))
+
+                # Advance alpha_paper_wallet cursor past the 2 original calls
+                pconn = apw.init_paper_db_at(paper_db) if hasattr(apw, "init_paper_db_at") else None
+                with mock.patch.object(apw, "PAPER_DB", paper_db), mock.patch.object(apw, "CALLS_DB", db_path):
+                    pconn = apw.init_paper_db()
+                    apw.set_meta(pconn, "last_call_id", "2")
+
+                    # Sn0wiper replies: TOP CALL (2x, first ts wins) + ASCII 'x' milestones + PACK + OTHER
+                    s_cid, info = self.al.record_call_reply(
+                        conn, "sn0wiper", -1001, 2001, 2000,
+                        "🔥 TOP CALL · $HYG · 🐺 strong pack + 🎤 KOL in",
+                        1700000120.0,
+                    )
+                    self.assertEqual(info["event_type"], "TOP_CALL")
+                    self.al.record_call_reply(conn, "sn0wiper", -1001, 2002, 2000, "🔥 TOP CALL · $HYG · extra reason", 1700000300.0)
+                    self.al.record_call_reply(conn, "sn0wiper", -1001, 2003, 2000, SNOW_UPDATE, 1700000600.0)
+                    self.al.record_call_reply(conn, "sn0wiper", -1001, 2004, 2000, "🚀 $HYG 5x since the call\nMC $15k → $75k in 2h", 1700007200.0)
+                    self.al.record_call_reply(conn, "sn0wiper", -1001, 2005, 2000, "🚀 $HYG 3x since the call\nMC $15k → $45k in 30m", 1700007300.0)
+                    self.al.record_call_reply(conn, "sn0wiper", -1001, 2006, 2000, "🐺 PACK CALL · 3 smart bought", 1700007400.0)
+                    cid_other, info_other = self.al.record_call_reply(conn, "sn0wiper", -1001, 2007, 9999, "✅ $X · CALL confirmed · MC $50k", 1700007500.0)
+                    self.assertIsNone(cid_other)
+                    self.assertEqual(info_other["event_type"], "OTHER")
+
+                    # Veritas reply: Unicode '×' milestone with mint in plain text (fallback by mint+source when reply_to_msg_id misses)
+                    ver_reply = f"🚀 $CHUD 3.5× dalla prima call\nCA {v_mint}\nMC $59.5K → $208.2K in 45m"
+                    v_cid, v_info = self.al.record_call_reply(conn, "veritas", -1002, 9901, 99999, ver_reply, 1700002710.0)
+                    self.assertEqual(v_info["event_type"], "MILESTONE")
+                    self.assertEqual(v_info["mint"], v_mint)
+                    self.assertIsNotNone(v_cid)
+
+                    # Polling alpha_paper_wallet after all replies must open 0 new positions
+                    apw.poll_new_calls(pconn)
+                    n_pos = pconn.execute("SELECT COUNT(*) FROM positions").fetchone()[0]
+                    pconn.close()
 
                 n_calls = conn.execute("SELECT COUNT(*) FROM calls").fetchone()[0]
-                n_events = conn.execute("SELECT COUNT(*) FROM snow_events").fetchone()[0]
-                call_row = conn.execute(
-                    "SELECT snow_is_top, snow_top_ts, snow_top_reasons, snow_max_milestone_x, snow_max_milestone_min FROM calls WHERE id=?",
-                    (cid,),
+                n_events = conn.execute("SELECT COUNT(*) FROM call_events").fetchone()[0]
+                s_row = conn.execute(
+                    "SELECT is_top_call, top_call_ts, top_call_reasons, max_milestone_x, max_milestone_min FROM calls WHERE id=?",
+                    (s_cid,),
+                ).fetchone()
+                v_row = conn.execute(
+                    "SELECT max_milestone_x, max_milestone_min FROM calls WHERE id=?",
+                    (v_cid,),
+                ).fetchone()
+                v_ev = conn.execute(
+                    "SELECT source_bot, mint, event_type, milestone_x FROM call_events WHERE tg_msg_id=9901"
                 ).fetchone()
             finally:
                 conn.close()
-        self.assertEqual(n_calls, 1)
-        self.assertEqual(n_events, 7)
-        self.assertEqual(call_row, (1, 1700000120.0, "extra reason", 5.0, 120.0))
+        self.assertEqual(n_calls, 2)
+        self.assertEqual(n_pos, 0)
+        self.assertEqual(n_events, 8)
+        self.assertEqual(s_row, (1, 1700000120.0, "extra reason", 5.0, 120.0))
+        self.assertEqual(v_row, (3.5, 45.0))
+        self.assertEqual(v_ev, ("veritas", v_mint, "MILESTONE", 3.5))
 
 
 class TestVeritasSamples(unittest.TestCase):
