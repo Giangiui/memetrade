@@ -5,12 +5,14 @@ import os
 import re
 import sqlite3
 import subprocess
+import threading
 import time
 import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 from read_smart_dev_info import format_smart_dev_line
+from wallets_config import WALLETS
 from read_smart_dev_info import build_smart_status_message
 
 LOCAL_TZ = ZoneInfo('Europe/Rome')
@@ -317,7 +319,9 @@ def jupiter_quote_ex(
             "amount": str(amount_raw),
             "slippageBps": "300",
         })
+        ep_kinds: list[str] = []
         for base in JUP_ENDPOINTS:
+            ep_kind = "transient"
             url = f"{base}?{params}"
             hdrs = {"User-Agent": "n1t-paper-trader/1.0"}
             if JUP_API_KEY and "api.jup.ag" in base and "lite-api" not in base:
@@ -339,10 +343,15 @@ def jupiter_quote_ex(
                                 except Exception:
                                     pass
                             return data, "", ""
-                        saw_no_route = True
-                        no_route_detail = "outAmount=0"
-                        last_kind = "no_route"
-                        last_detail = "outAmount=0"
+                        if "outAmount" in data:
+                            saw_no_route = True
+                            ep_kind = "no_route"
+                            no_route_detail = "outAmount=0"
+                            last_kind = "no_route"
+                            last_detail = "outAmount=0"
+                        else:
+                            last_kind = "transient"
+                            last_detail = f"HTTP 200 senza outAmount {json.dumps(data)[:160]}"
                     break
                 except urllib.error.HTTPError as e:
                     body = ""
@@ -362,6 +371,7 @@ def jupiter_quote_ex(
                         low = body.lower()
                         if any(k in low for k in ("route", "liquidity", "tradable", "could not find", "no_routes")):
                             saw_no_route = True
+                            ep_kind = "no_route"
                             no_route_detail = f"HTTP 400 {body}"
                             last_kind = "no_route"
                         else:
@@ -390,8 +400,14 @@ def jupiter_quote_ex(
                         continue
                     break
 
-        if saw_no_route:
+            ep_kinds.append(ep_kind)
+
+        # "no_route" (which can end in a *_RUG close at 0) only when every endpoint agrees:
+        # a 429/5xx on one endpoint and a 400 on the other is a transient failure.
+        if saw_no_route and ep_kinds and all(k == "no_route" for k in ep_kinds):
             return None, "no_route", no_route_detail
+        if last_kind == "no_route":
+            last_kind = "transient"
         return None, last_kind, last_detail
     finally:
         if cconn is not None:
@@ -644,14 +660,16 @@ def close_due_positions(pconn: sqlite3.Connection, by_token: dict[str, list[dict
         pnl_eur = out_eur - size_eur
         pnl_pct = (pnl_eur / size_eur) * 100.0 if size_eur > 0 else 0.0
 
-        cash = get_cash(pconn) + out_eur
-        set_cash(pconn, cash)
-        pconn.execute(
+        cur_upd = pconn.execute(
             "UPDATE positions SET status='CLOSED', exec_mode=?, exit_ts=?, exit_px=?, "
-            "out_eur=?, pnl_eur=?, pnl_pct=? WHERE id=?",
+            "out_eur=?, pnl_eur=?, pnl_pct=? WHERE id=? AND status='OPEN'",
             (exit_mode, now_ts, exit_px, out_eur, pnl_eur, pnl_pct, pos_id),
         )
-        pconn.commit()
+        if cur_upd.rowcount != 1:
+            pconn.rollback()
+            continue
+        cash = get_cash(pconn) + out_eur
+        set_cash(pconn, cash)  # commits the position update and the cash together
 
         locked = pconn.execute("SELECT COALESCE(SUM(size_eur), 0) FROM positions WHERE status='OPEN'").fetchone()[0]
         eq = cash + float(locked)
@@ -877,8 +895,7 @@ def _wave2_dbs_info() -> str:
     base = "/home/azureuser/memecoin_bot"
     parts = []
     tot_bytes = 0
-    for ico, wk, fname in (("💎", "W1", "wave2_w1.db"), ("🛡️", "W2", "wave2_w2.db"), ("🔥", "W3", "wave2_w3.db"), ("🎯", "W4", "wave2_w4.db"), ("⚡", "W5", "wave2_w5.db"), ("🌙", "W6", "wave2_w6.db")):
-        fpath = os.path.join(base, fname)
+    for ico, wk, fpath in ((w["icon"], w["key"], w["db"]) for w in WALLETS):
         if not os.path.exists(fpath):
             parts.append(f"{wk} n/d")
             continue
@@ -1031,6 +1048,7 @@ def _tg_get_updates(offset: int, poll_timeout: int = 0) -> list[dict]:
             return data.get("result", []) if data.get("ok") else []
     except Exception as exc:
         log(f"[TG POLL ERROR] {exc}")
+        time.sleep(2)  # the long-poll caller would otherwise retry immediately, in a tight loop
         return []
 
 
@@ -1235,14 +1253,13 @@ def build_history_page(
     return text_out, {"inline_keyboard": kb}
 
 
-_BACKUP_LOCK = None
+_BACKUP_LOCK = threading.Lock()
+BACKUP_STATE_FILE = "/home/azureuser/memecoin_bot/.last_backup_day"
+BACKUP_RETRY_SEC = 1800.0
+_LAST_AUTO_BACKUP_TRY = 0.0
 
 
 def _get_backup_lock():
-    global _BACKUP_LOCK
-    if _BACKUP_LOCK is None:
-        import threading
-        _BACKUP_LOCK = threading.Lock()
     return _BACKUP_LOCK
 
 
@@ -1415,15 +1432,16 @@ def run_backup_task(is_auto: bool = False) -> None:
 
     base_dir = "/home/azureuser/memecoin_bot"
     backup_dir = os.path.join(base_dir, "backups")
-    os.makedirs(backup_dir, exist_ok=True)
     ts_str = datetime.now(LOCAL_TZ).strftime("%Y%m%d_%H%M")
     tag = "AUTOMATICO" if is_auto else "MANUALE"
-    tmp_dir = tempfile.mkdtemp(prefix="mc_bkp_")
+    tmp_dir = None
 
     try:
+        os.makedirs(backup_dir, exist_ok=True)
+        tmp_dir = tempfile.mkdtemp(prefix="mc_bkp_")
         core_zip = os.path.join(backup_dir, f"backup_core_{ts_str}.zip")
         from wallets_config import WALLET_DB_NAMES
-        core_dbs = WALLET_DB_NAMES + ["wave2_latency.db", "wave2_ticks.db", "alpha_calls.db"]
+        core_dbs = WALLET_DB_NAMES + ["wave2_latency.db", "wave2_ticks.db", "alpha_calls.db", "alpha_paper.db"]
         included_code = 0
         included_dbs = []
 
@@ -1520,6 +1538,14 @@ def run_backup_task(is_auto: bool = False) -> None:
                         f"errori invio parti TG: <code>{html.escape('; '.join(failed_parts)[:250])}</code>"
                     )
 
+        if is_auto:
+            # The day counts as backed up only once the local zips exist
+            try:
+                with open(BACKUP_STATE_FILE, "w", encoding="utf-8") as f:
+                    f.write(datetime.now(LOCAL_TZ).strftime("%Y-%m-%d"))
+            except Exception as exc:
+                log(f"[BACKUP] stato giornaliero non salvato: {exc}")
+
         # Pulizia backup locali più vecchi di 7 giorni
         cutoff = time.time() - 7 * 86400
         for old_f in glob.glob(os.path.join(backup_dir, "backup_*.zip")):
@@ -1532,31 +1558,30 @@ def run_backup_task(is_auto: bool = False) -> None:
         log(f"[BACKUP ERROR] {exc}")
         send_telegram(f"❌ Errore durante il backup: <code>{html.escape(str(exc)[:300])}</code>")
     finally:
-        shutil.rmtree(tmp_dir, ignore_errors=True)
+        if tmp_dir:
+            shutil.rmtree(tmp_dir, ignore_errors=True)
         lock.release()
 
 
 def maybe_run_daily_backup() -> None:
-    import threading
     now = datetime.now(LOCAL_TZ)
     if now.hour == 0 and now.minute < 5:
         return
+    global _LAST_AUTO_BACKUP_TRY
     today = now.strftime("%Y-%m-%d")
-    state_file = "/home/azureuser/memecoin_bot/.last_backup_day"
     last_day = ""
-    if os.path.exists(state_file):
+    if os.path.exists(BACKUP_STATE_FILE):
         try:
-            with open(state_file, "r", encoding="utf-8") as f:
+            with open(BACKUP_STATE_FILE, "r", encoding="utf-8") as f:
                 last_day = f.read().strip()
         except Exception:
             last_day = ""
     if last_day == today:
         return
-    try:
-        with open(state_file, "w", encoding="utf-8") as f:
-            f.write(today)
-    except Exception:
-        pass
+    # run_backup_task writes BACKUP_STATE_FILE when it succeeds; until then retry every 30 min
+    if time.time() - _LAST_AUTO_BACKUP_TRY < BACKUP_RETRY_SEC:
+        return
+    _LAST_AUTO_BACKUP_TRY = time.time()
     threading.Thread(target=run_backup_task, kwargs={"is_auto": True}, daemon=True).start()
 
 
@@ -1735,7 +1760,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     elif cb_data == "restart:confirm":
                         # restart_expired_60s
                         cb_msg_date = int((cb.get('message') or {}).get('date') or 0)
-                        if cb_msg_date and (time.time() - cb_msg_date) > 60:
+                        if not cb_msg_date or (time.time() - cb_msg_date) > 60:
                             answer_callback_query(cb_id, '⏳ Richiesta scaduta (oltre 60s)')
                             edit_telegram_message(
                                 cb_chat_id,
@@ -1956,6 +1981,37 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
 
 
 
+ALPHA_PAPER_DB = "/home/azureuser/memecoin_bot/alpha_paper.db"
+
+
+def _alpha_position_lines(tok_addr: str | None) -> list[str]:
+    """/coin lines for the Sn0wiper/Veritas/Alpha paper positions on a mint (alpha_paper.db)."""
+    if not tok_addr or not os.path.exists(ALPHA_PAPER_DB):
+        return []
+    try:
+        conn = sqlite3.connect(f"file:{ALPHA_PAPER_DB}?mode=ro", uri=True, timeout=3)
+        try:
+            rows = conn.execute(
+                "SELECT wallet, id, status, last_mult, peak_mult, exit_mult, exit_reason, pnl_eur "
+                "FROM positions WHERE mint = ? ORDER BY id",
+                (tok_addr,),
+            ).fetchall()
+        finally:
+            conn.close()
+    except sqlite3.Error as exc:
+        log(f"[COIN] alpha_paper.db non leggibile: {exc}")
+        return []
+    out = []
+    for wallet, pid, status, last_m, peak_m, exit_m, reason, pnl in rows:
+        tag = html.escape(str(wallet).removeprefix("W_"))
+        if status == "CLOSED" and pnl is not None:
+            rsn = f" [{html.escape(str(reason))}]" if reason else ""
+            out.append(f"❄️ <b>{tag} #{pid}</b>: <b>{float(pnl):+.2f}€</b> @ {float(exit_m or 0):.2f}x{rsn}")
+        else:
+            out.append(f"❄️ <b>{tag} #{pid}</b>: <b>OPEN</b> {float(last_m or 1):.2f}x (pk {float(peak_m or 1):.2f}x)")
+    return out
+
+
 def coin_refresh_markup(msg: str) -> dict | None:
     import re
     m = re.search(r"Mint:</b> <code>([A-Za-z0-9]+)</code>", msg)
@@ -2045,8 +2101,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
                 tok_addr = trow[0]
 
         if not tok_addr and arg:
-            for _wdb in ("wave2_w1.db", "wave2_w2.db", "wave2_w3.db", "wave2_w4.db", "wave2_w5.db", "wave2_w6.db", "wave2_w7.db", "wave2_w8.db"):
-                _wp = f"/home/azureuser/memecoin_bot/{_wdb}"
+            for _wp in (w["db"] for w in WALLETS):
                 if not os.path.exists(_wp):
                     continue
                 try:
@@ -2197,8 +2252,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
 
     pos_w2 = {}
     if tok_addr:
-        for _wk, _wdb in (("W1", "wave2_w1.db"), ("W2", "wave2_w2.db"), ("W3", "wave2_w3.db"), ("W4", "wave2_w4.db"), ("W5", "wave2_w5.db"), ("W6", "wave2_w6.db"), ("W7", "wave2_w7.db"), ("W8", "wave2_w8.db")):
-            _wp = f"/home/azureuser/memecoin_bot/{_wdb}"
+        for _wk, _wp in ((w["key"], w["db"]) for w in WALLETS):
             if not os.path.exists(_wp):
                 continue
             try:
@@ -2394,9 +2448,9 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
             lines.append(f"🧪 <b>V2 #{pid2}</b>: <b>{st2}</b> | BE={be2}")
 
     if pos_w2:
-        _w_icons = {"W1": "💎", "W2": "🛡️", "W3": "🔥", "W4": "🎯", "W5": "⚡", "W6": "🌙", "W7": "☄️", "W8": "🧬"}
+        _w_icons = {w["key"]: w["icon"] for w in WALLETS}
         _first_w = True
-        for _wk in ("W1", "W2", "W3", "W4", "W5", "W6", "W7", "W8"):
+        for _wk in (w["key"] for w in WALLETS):
             _wp_row = pos_w2.get(_wk)
             if not _wp_row:
                 continue
@@ -2426,6 +2480,8 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
             _ex_s = f" | {' | '.join(_extra_w)}" if _extra_w else ""
             lines.append(f"{_w_icons.get(_wk, '')} <b>{_wk} #{_pid}</b>{_e_part}: {_res}{_ex_s}")
             _first_w = False
+
+    lines.extend(_alpha_position_lines(tok_addr))
 
     if not pos_w2 or not any(pos_w2.values()):
         _skip_diag = _diagnose_wave2_skip(tok_addr, SOURCE_DB)
@@ -2748,7 +2804,6 @@ def main() -> None:
                     tok_raw = 0
 
                 cash -= TRADE_SIZE_EUR
-                set_cash(pconn, cash)
                 exit_due = now_ts + HOLD_SECONDS
                 cur_ins = pconn.execute(
                     "INSERT INTO positions(token, status, exec_mode, entry_ts, exit_due_ts, size_eur, entry_px, token_amount_raw, liq_usd, avg_trade, buy_ratio) "
@@ -2756,7 +2811,7 @@ def main() -> None:
                     (token, exec_mode, now_ts, exit_due, TRADE_SIZE_EUR, info["px"], tok_raw, info["liq"], info["avg_trade"], info["buy_ratio"]),
                 )
                 new_pid = cur_ins.lastrowid
-                pconn.commit()
+                set_cash(pconn, cash)  # commits the position and the cash together
                 seen.add(token)
 
                 n_open = pconn.execute("SELECT COUNT(*) FROM positions WHERE status='OPEN'").fetchone()[0]
