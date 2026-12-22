@@ -53,86 +53,33 @@ def init_paper_db() -> sqlite3.Connection:
         )
     """)
 
-    tbl = conn.execute(
-        "SELECT sql FROM sqlite_master WHERE type='table' AND name='positions'"
-    ).fetchone()
-
-    if tbl is None:
-        conn.execute("""
-            CREATE TABLE positions (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                wallet TEXT NOT NULL DEFAULT 'W_ALPHA',
-                call_id INTEGER NOT NULL,
-                entry_ts REAL NOT NULL,
-                caller TEXT,
-                mint TEXT NOT NULL,
-                symbol TEXT,
-                dex TEXT,
-                entry_tok_raw INTEGER NOT NULL,
-                entry_impact REAL,
-                rc_score REAL,
-                entry_liq REAL,
-                size_eur REAL NOT NULL,
-                peak_mult REAL DEFAULT 1.0,
-                trough_mult REAL DEFAULT 1.0,
-                last_mult REAL DEFAULT 1.0,
-                last_check_ts REAL DEFAULT 0,
-                status TEXT DEFAULT 'OPEN',
-                exit_ts REAL,
-                exit_mult REAL,
-                exit_reason TEXT,
-                pnl_eur REAL,
-                UNIQUE(wallet, call_id)
-            )
-        """)
-    else:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-        if "wallet" not in cols or "trough_mult" not in cols:
-            log("Migrazione tabella positions -> aggiunta wallet, trough_mult e UNIQUE(wallet, call_id)")
-            conn.execute("ALTER TABLE positions RENAME TO positions_old;")
-            conn.execute("""
-                CREATE TABLE positions (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    wallet TEXT NOT NULL DEFAULT 'W_ALPHA',
-                    call_id INTEGER NOT NULL,
-                    entry_ts REAL NOT NULL,
-                    caller TEXT,
-                    mint TEXT NOT NULL,
-                    symbol TEXT,
-                    dex TEXT,
-                    entry_tok_raw INTEGER NOT NULL,
-                    entry_impact REAL,
-                    rc_score REAL,
-                    entry_liq REAL,
-                    size_eur REAL NOT NULL,
-                    peak_mult REAL DEFAULT 1.0,
-                    trough_mult REAL DEFAULT 1.0,
-                    last_mult REAL DEFAULT 1.0,
-                    last_check_ts REAL DEFAULT 0,
-                    status TEXT DEFAULT 'OPEN',
-                    exit_ts REAL,
-                    exit_mult REAL,
-                    exit_reason TEXT,
-                    pnl_eur REAL,
-                    UNIQUE(wallet, call_id)
-                )
-            """)
-            liq_expr = "entry_liq" if "entry_liq" in cols else "NULL"
-            conn.execute(f"""
-                INSERT INTO positions (
-                    wallet, call_id, entry_ts, caller, mint, symbol, dex,
-                    entry_tok_raw, entry_impact, rc_score, entry_liq, size_eur,
-                    peak_mult, trough_mult, last_mult, last_check_ts,
-                    status, exit_ts, exit_mult, exit_reason, pnl_eur
-                )
-                SELECT
-                    'W_ALPHA', call_id, entry_ts, caller, mint, symbol, dex,
-                    entry_tok_raw, entry_impact, rc_score, {liq_expr}, size_eur,
-                    peak_mult, MIN(1.0, COALESCE(last_mult, 1.0)), last_mult, last_check_ts,
-                    status, exit_ts, exit_mult, exit_reason, pnl_eur
-                FROM positions_old
-            """)
-            conn.execute("DROP TABLE positions_old;")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS positions (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            wallet TEXT NOT NULL DEFAULT 'W_ALPHA',
+            call_id INTEGER NOT NULL,
+            entry_ts REAL NOT NULL,
+            caller TEXT,
+            mint TEXT NOT NULL,
+            symbol TEXT,
+            dex TEXT,
+            entry_tok_raw INTEGER NOT NULL,
+            entry_impact REAL,
+            rc_score REAL,
+            entry_liq REAL,
+            size_eur REAL NOT NULL,
+            peak_mult REAL DEFAULT 1.0,
+            trough_mult REAL DEFAULT 1.0,
+            last_mult REAL DEFAULT 1.0,
+            last_check_ts REAL DEFAULT 0,
+            status TEXT DEFAULT 'OPEN',
+            exit_ts REAL,
+            exit_mult REAL,
+            exit_reason TEXT,
+            pnl_eur REAL,
+            UNIQUE(wallet, call_id)
+        )
+    """)
 
     pcols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
     for col, col_def in [
