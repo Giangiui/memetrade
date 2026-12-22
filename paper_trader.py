@@ -1,6 +1,8 @@
 from __future__ import annotations
+import html
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import time
@@ -115,6 +117,48 @@ def _truncate_tg_text(text: str, max_len: int = 3950) -> str:
     return text[:cut].rstrip() + "\n… <i>(messaggio troncato)</i>"
 
 
+_TG_TAG_RE = re.compile(r"<[^>]+>")
+
+
+def _tg_plain_text(text: str) -> str:
+    """Message without HTML markup, for resending when Telegram rejects the entities."""
+    return html.unescape(_TG_TAG_RE.sub("", text))
+
+
+def _tg_error_body(exc: Exception) -> str:
+    try:
+        return exc.read().decode("utf-8", errors="ignore")[:300]
+    except Exception:
+        return ""
+
+
+def _tg_post_with_html_fallback(url: str, data: dict, tag: str) -> None:
+    """POST to the Bot API; if Telegram cannot parse the HTML, resend once as plain text."""
+    for attempt in range(3):
+        req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode("utf-8"), method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=8) as resp:
+                resp.read()
+            return
+        except Exception as exc:
+            if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
+                body = _tg_error_body(exc)
+                low = body.lower()
+                if "message is not modified" in low:
+                    return
+                if "can't parse entities" in low and "parse_mode" in data:
+                    log(f"[{tag} WARN] HTML rifiutato, reinvio come testo: {body[:160]}")
+                    data = {k: v for k, v in data.items() if k != "parse_mode"}
+                    data["text"] = _tg_plain_text(data["text"])
+                    continue
+                log(f"[{tag} ERROR] {exc} {body[:200]}")
+                return
+            if attempt == 2:
+                log(f"[{tag} ERROR] {exc}")
+            else:
+                time.sleep(0.6 * (attempt + 1))
+
+
 def send_telegram(text: str, reply_markup: dict | None = None) -> None:
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return
@@ -129,21 +173,7 @@ def send_telegram(text: str, reply_markup: dict | None = None) -> None:
         }
         if reply_markup and idx == len(chunks) - 1:
             data["reply_markup"] = json.dumps(reply_markup)
-        payload = urllib.parse.urlencode(data).encode("utf-8")
-        req = urllib.request.Request(url, data=payload, method="POST")
-        for attempt in range(3):
-            try:
-                with urllib.request.urlopen(req, timeout=8) as resp:
-                    resp.read()
-                break
-            except Exception as exc:
-                if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
-                    log(f"[TG ERROR] {exc}")
-                    break
-                if attempt == 2:
-                    log(f"[TG ERROR] {exc}")
-                else:
-                    time.sleep(0.6 * (attempt + 1))
+        _tg_post_with_html_fallback(url, data, "TG")
 
 
 def edit_telegram_message(
@@ -161,23 +191,7 @@ def edit_telegram_message(
     }
     if reply_markup:
         data["reply_markup"] = json.dumps(reply_markup)
-    payload = urllib.parse.urlencode(data).encode("utf-8")
-    req = urllib.request.Request(url, data=payload, method="POST")
-    for attempt in range(3):
-        try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
-                resp.read()
-            break
-        except Exception as exc:
-            if "message is not modified" in str(exc).lower():
-                break
-            if isinstance(exc, urllib.error.HTTPError) and exc.code == 400:
-                log(f"[TG EDIT ERROR] {exc}")
-                break
-            if attempt == 2:
-                log(f"[TG EDIT ERROR] {exc}")
-            else:
-                time.sleep(0.6 * (attempt + 1))
+    _tg_post_with_html_fallback(url, data, "TG EDIT")
 
 
 def answer_callback_query(callback_id: str, text: str = "") -> None:
@@ -1513,7 +1527,7 @@ def run_backup_task(is_auto: bool = False) -> None:
                 pass
     except Exception as exc:
         log(f"[BACKUP ERROR] {exc}")
-        send_telegram(f"❌ Errore durante il backup: <code>{str(exc)[:300]}</code>")
+        send_telegram(f"❌ Errore durante il backup: <code>{html.escape(str(exc)[:300])}</code>")
     finally:
         shutil.rmtree(tmp_dir, ignore_errors=True)
         lock.release()
@@ -1752,7 +1766,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         )
                         if res.returncode != 0:
                             err = (res.stderr or res.stdout or "errore sconosciuto").strip()
-                            send_telegram(f"❌ Errore riavvio servizi: <code>{err[:300]}</code>")
+                            send_telegram(f"❌ Errore riavvio servizi: <code>{html.escape(err[:300])}</code>")
                     elif cb_data.startswith("coin:"):
                         c_addr = cb_data.split(":", 1)[1].strip()
                         answer_callback_query(cb_id, "Apro scheda coin...")
@@ -1761,7 +1775,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     elif cb_data.startswith("w2_hist:"):
                         import wave2_ui
                         hp = cb_data.split(":")
-                        wk = hp[1] if len(hp) > 1 else "W1"
+                        wk = hp[1] if len(hp) > 1 else "B1"
                         pg = int(hp[2]) if len(hp) > 2 and hp[2].isdigit() else 0
                         answer_callback_query(cb_id, f"Storico {wk}")
                         h_txt, h_mk = wave2_ui.build_w2_history_page(wk, pg)
@@ -1775,7 +1789,9 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                             h_page = int(h_parts[4])
                             answer_callback_query(cb_id, "Aggiornato")
                             if h_port == 1:
-                                h_txt, h_mk = build_history_page(pconn, port_id=1, mode=h_mode, day_key=h_day, page=h_page)
+                                # pconn is the B1 wallet DB (wave2 schema): show its wave2 history
+                                import wave2_ui
+                                h_txt, h_mk = wave2_ui.build_w2_history_page("B1", 0)
                                 edit_telegram_message(cb_chat_id, int(cb_msg_id), h_txt, reply_markup=h_mk)
                             else:
                                 v2p = "/home/azureuser/memecoin_bot/paper_trades_v2.db"
@@ -1832,7 +1848,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram(wave2_ui.build_w2_wallet_message())
             elif text in ("/storico", "storico") or text.startswith(("/storico ", "storico ")):
                 import wave2_ui
-                h_txt, h_mk = wave2_ui.build_w2_history_page("W1", 0)
+                parts = text.split(maxsplit=1)
+                h_txt, h_mk = wave2_ui.build_w2_history_page(parts[1].strip() if len(parts) > 1 else "B1", 0)
                 send_telegram(h_txt, reply_markup=h_mk)
             elif text in ("/restart", "restart"):
                 send_telegram(
@@ -1861,7 +1878,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     importlib.reload(_cm)
                     send_telegram(_cm.build_target_message())
                 except Exception as _exc:
-                    send_telegram(f"⚠️ Errore /target: {_exc}")
+                    send_telegram(f"⚠️ Errore /target: {html.escape(str(_exc))}")
             elif text.startswith("/compare") or text == "compare":
                 import wave2_ui
                 cmp_txt, cmp_mk = wave2_ui.build_w2_compare_message()
@@ -1921,7 +1938,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 parts = raw_text.split(None, 1)
                 arg = parts[1].strip() if len(parts) > 1 else ""
                 send_telegram(sys_commands.build_schema_message(arg))
-            elif text in ("/sql", "sql") or text.startswith("/sql ") or text.startswith("/sql" + chr(10)):
+            elif text in ("/sql", "sql") or text.startswith(("/sql ", "/sql" + chr(10), "sql ", "sql" + chr(10))):
                 import sys_commands
                 raw_text = (msg.get("text") or "").strip()
                 parts = raw_text.split(None, 1)
@@ -1999,7 +2016,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
                 (arg + "%",),
             ).fetchone()
     except Exception as exc:
-        return f"⚠️ Errore lettura posizioni V1: {exc}"
+        return f"⚠️ Errore lettura posizioni: {html.escape(str(exc))}"
 
     if pos_v1:
         tok_addr = pos_v1[1]
@@ -2111,7 +2128,7 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
 
         mconn.close()
     except Exception as exc:
-        return f"⚠️ Errore lettura memecoins.db: {exc}"
+        return f"⚠️ Errore lettura memecoins.db: {html.escape(str(exc))}"
 
     # Posizione V2 sullo stesso token (se presente)
     v2_path = "/home/azureuser/memecoin_bot/paper_trades_v2.db"
@@ -2556,7 +2573,7 @@ def build_market_context_message() -> str:
 
         conn.close()
     except Exception as exc:
-        return f"⚠️ Tabella <code>market_context</code> non disponibile ({exc})."
+        return f"⚠️ Tabella <code>market_context</code> non disponibile ({html.escape(str(exc))})."
 
     if not latest:
         return "📊 Nessun dato ancora salvato in <code>market_context</code>."

@@ -533,6 +533,78 @@ class TestAlphaRacesAndExits(unittest.TestCase):
         )
 
 
+class TestTelegramUi(unittest.TestCase):
+    def test_send_resends_plain_text_when_html_is_rejected(self) -> None:
+        import io
+        import urllib.error
+        import urllib.parse
+
+        import paper_trader as pt
+
+        sent = []
+
+        def fake_urlopen(req, timeout=0):
+            sent.append(dict(urllib.parse.parse_qsl(req.data.decode("utf-8"))))
+            if len(sent) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 400, "Bad Request", {},
+                    io.BytesIO(b'{"ok":false,"description":"Bad Request: can\'t parse entities: Unsupported start tag"}'),
+                )
+            return io.BytesIO(b'{"ok":true}')
+
+        with mock.patch.object(pt, "TG_BOT_TOKEN", "t"), mock.patch.object(pt, "TG_CHAT_ID", "1"), \
+             mock.patch.object(pt.urllib.request, "urlopen", side_effect=fake_urlopen):
+            pt.send_telegram("<b>Errore</b> <code>File <module> &amp; co</code>")
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0]["parse_mode"], "HTML")
+        self.assertNotIn("parse_mode", sent[1])
+        self.assertEqual(sent[1]["text"], "Errore File  & co")
+
+    def _sql_db(self) -> str:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = os.path.join(tmp.name, "w.db")
+        conn = sqlite3.connect(path)
+        conn.execute("CREATE TABLE positions (id INTEGER PRIMARY KEY, pnl_eur REAL)")
+        conn.execute("INSERT INTO positions VALUES (1, 2.5)")
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_sql_authorizer_allows_reads_only(self) -> None:
+        import sys_commands
+
+        path = self._sql_db()
+        with mock.patch.dict(sys_commands.DB_MAP, {"b6": path}):
+            self.assertIn("2.5", sys_commands.build_sql_message("b6 SELECT pnl_eur FROM positions"))
+            self.assertIn("pnl_eur", sys_commands.build_sql_message("b6 PRAGMA table_info(positions)"))
+            self.assertIn("pnl_eur", sys_commands.build_sql_message(
+                "b6 WITH x AS (SELECT * FROM positions) SELECT * FROM x"))
+            for q in ("PRAGMA query_only = OFF", "PRAGMA integrity_check", "PRAGMA journal_mode = DELETE"):
+                with self.subTest(q=q):
+                    self.assertIn("not authorized", sys_commands.build_sql_message(f"b6 {q}"))
+
+    def test_db_map_has_every_wallet(self) -> None:
+        import sys_commands
+        import wallets_config
+
+        for w in wallets_config.WALLETS:
+            self.assertEqual(sys_commands.DB_MAP[w["key"].lower()], w["db"])
+
+    def test_storico_passes_wallet_argument(self) -> None:
+        import paper_trader as pt
+        import wave2_ui
+
+        upd = [{"update_id": 5, "message": {"chat": {"id": 1}, "text": "/storico K2"}}]
+        with mock.patch.object(pt, "TG_CHAT_ID", "1"), \
+             mock.patch.object(pt, "_tg_get_updates", return_value=upd), \
+             mock.patch.object(pt, "maybe_run_daily_backup"), \
+             mock.patch.object(pt, "send_telegram"), \
+             mock.patch.object(wave2_ui, "build_w2_history_page", return_value=("x", {})) as hist:
+            pt.poll_telegram_commands(None, {}, time.time(), 0)
+        hist.assert_called_once_with("k2", 0)
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
