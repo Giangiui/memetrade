@@ -221,7 +221,14 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
             sz = float(p.get("size_eur") or 10.0)
             rem_raw = int(p.get("rem_token_raw") or 0)
             real_eur = float(p.get("realized_eur") or 0.0)
-            rem_val_eur = ((rem_raw / 1e6) * cur_px) / EUR_USD if (cur_px > 0 and rem_raw > 0) else sz
+            tok_raw = int(p.get("token_amount_raw") or 0)
+            tok_dec = p.get("tok_dec")
+            dec = int(tok_dec) if tok_dec is not None else 6
+            if cur_px > 0 and rem_raw > 0:
+                rem_val_eur = ((rem_raw / (10 ** dec)) * cur_px) / EUR_USD
+            else:
+                # No live price: value what is still held at its cost basis.
+                rem_val_eur = sz * (rem_raw / tok_raw) if tok_raw > 0 else sz
             live_pnl = (real_eur + rem_val_eur) - sz
             live_pct = (live_pnl / sz * 100.0) if sz > 0 else 0.0
             tok_pnl += live_pnl

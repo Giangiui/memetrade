@@ -645,6 +645,12 @@ def _build_since_last_block(section: str, active_rows: list, tag_map: dict, has_
     return out
 
 
+SNOW_V3_WALLETS = frozenset((
+    "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20",
+    "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF",
+))
+
+
 def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp1_wallets: set, now_ts: float) -> list[str]:
     open_rows = [r for r in rows if r["status"] == "OPEN"]
     if not open_rows:
@@ -661,8 +667,15 @@ def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp
         tp1 = int(r["tp1_done"] or 0) if has_tp1 else 0
         if wk in tp1_wallets and tp1:
             real = float(r["realized_eur"] or 0.0)
-            pnl_now = real + (lm - 1.0) * (sz * 0.5)
-            tp1_s = " · TP1✅"
+            if wk in SNOW_V3_WALLETS:
+                # Sn0wiper v3: 40% sold at TP1, another 30% at TP2
+                tp2 = int(r["tp2_done"] or 0) if "tp2_done" in r.keys() else 0
+                rem_frac = 0.3 if tp2 else 0.6
+            else:
+                tp2 = 0
+                rem_frac = 0.5
+            pnl_now = real + (lm - 1.0) * (sz * rem_frac)
+            tp1_s = " · TP2✅" if tp2 else " · TP1✅"
         else:
             pnl_now = (lm - 1.0) * sz
             tp1_s = ""
