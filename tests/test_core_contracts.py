@@ -246,6 +246,97 @@ class TestTelegramUi(unittest.TestCase):
         hist.assert_called_once_with("k2", 0)
 
 
+class TestPaperTraderOps(unittest.TestCase):
+    def _http_error(self, code: int, body: bytes):
+        import io
+        import urllib.error
+
+        return urllib.error.HTTPError("https://x", code, "err", {}, io.BytesIO(body))
+
+    def _quote_kind(self, outcomes) -> str:
+        import io
+
+        import paper_trader as pt
+
+        def fake(req, timeout=0):
+            o = outcomes.pop(0)
+            if isinstance(o, Exception):
+                raise o
+            return io.BytesIO(o)
+
+        with mock.patch.object(pt, "_jup_cache_conn", return_value=None), \
+             mock.patch.object(pt.time, "sleep"), \
+             mock.patch.object(pt.urllib.request, "urlopen", side_effect=fake):
+            q, kind, _ = pt.jupiter_quote_ex("MintA", pt.USDC_MINT, 1000, use_cache=False)
+        self.assertIsNone(q)
+        return kind
+
+    def test_quote_no_route_needs_every_endpoint(self) -> None:
+        def no_route():
+            return self._http_error(400, b'{"error":"Could not find any route","errorCode":"COULD_NOT_FIND_ANY_ROUTE"}')
+
+        # primary rate-limited twice, fallback says no route: transient, not a rug
+        self.assertEqual(self._quote_kind([self._http_error(429, b""), self._http_error(429, b""), no_route()]), "transient")
+        # both endpoints: no route
+        self.assertEqual(self._quote_kind([no_route(), no_route()]), "no_route")
+        # HTTP 200 without outAmount (error payload) on both: transient
+        self.assertEqual(self._quote_kind([b'{"error":"busy"}', b'{"error":"busy"}']), "transient")
+
+    def test_poll_error_backs_off(self) -> None:
+        import paper_trader as pt
+
+        with mock.patch.object(pt, "TG_BOT_TOKEN", "t"), mock.patch.object(pt, "TG_CHAT_ID", "1"), \
+             mock.patch.object(pt.urllib.request, "urlopen", side_effect=OSError("network down")), \
+             mock.patch.object(pt.time, "sleep") as sl:
+            self.assertEqual(pt._tg_get_updates(0, poll_timeout=20), [])
+        sl.assert_called_once_with(2)
+
+    def test_restart_button_without_date_is_expired(self) -> None:
+        import paper_trader as pt
+
+        upd = [{"update_id": 9, "callback_query": {"id": "c", "data": "restart:confirm",
+                                                    "message": {"chat": {"id": 1}, "message_id": 3, "date": 0}}}]
+        with mock.patch.object(pt, "TG_CHAT_ID", "1"), mock.patch.object(pt, "_tg_get_updates", return_value=upd), \
+             mock.patch.object(pt, "answer_callback_query"), mock.patch.object(pt, "edit_telegram_message"), \
+             mock.patch.object(pt, "maybe_run_daily_backup"), mock.patch.object(pt.subprocess, "run") as run:
+            pt.poll_telegram_commands(None, {}, time.time(), 0)
+        run.assert_not_called()
+
+    def test_failed_backup_releases_lock_and_is_retried(self) -> None:
+        import paper_trader as pt
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        marker = os.path.join(tmp.name, ".last_backup_day")
+        with mock.patch.object(pt, "BACKUP_STATE_FILE", marker), mock.patch.object(pt, "send_telegram"), \
+             mock.patch.object(pt.os, "makedirs", side_effect=OSError("No space left on device")):
+            pt.run_backup_task(is_auto=True)
+        self.assertTrue(pt._get_backup_lock().acquire(blocking=False))
+        pt._get_backup_lock().release()
+        self.assertFalse(os.path.exists(marker))
+
+        noon = pt.datetime(2026, 12, 22, 12, 0, tzinfo=pt.LOCAL_TZ)
+        with mock.patch.object(pt, "BACKUP_STATE_FILE", marker), mock.patch.object(pt, "_LAST_AUTO_BACKUP_TRY", 0.0), \
+             mock.patch.object(pt, "datetime", wraps=pt.datetime) as dt, mock.patch.object(pt.threading, "Thread") as th:
+            dt.now.return_value = noon
+            pt.maybe_run_daily_backup()
+            pt.maybe_run_daily_backup()  # within BACKUP_RETRY_SEC: no second thread
+            self.assertEqual(th.call_count, 1)
+            with open(marker, "w", encoding="utf-8") as f:
+                f.write("2026-12-22")
+            pt._LAST_AUTO_BACKUP_TRY = 0.0
+            pt.maybe_run_daily_backup()
+            self.assertEqual(th.call_count, 1)
+
+    def test_status_db_block_lists_every_wallet(self) -> None:
+        import paper_trader as pt
+        import wallets_config
+
+        out = pt._wave2_dbs_info()
+        for w in wallets_config.WALLETS:
+            self.assertIn(w["key"], out)
+
+
 class TestWave2TransactionsAndResilience(unittest.TestCase):
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()

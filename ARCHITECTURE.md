@@ -83,7 +83,7 @@ All wallets start with `START_CAPITAL = 1000.0€`, use real Jupiter quotes (`us
 * **Active protections in `wave2_trader.py`:**
   * **Single-instance lock:** `fcntl.flock(LOCK_EX | LOCK_NB)` on `wave2_trader.lock` (stores PID, never unlinked on exit).
   * **Atomic transactions:** `_wallet_tx` (`BEGIN IMMEDIATE` + rollback on `BaseException`) commits `positions` and `cash_eur` together in `_open_position_atomic`, `_apply_moonbag_75`, and `_commit_position_close` (guarded by `WHERE id=? AND status='OPEN'`).
-  * **Resilient quote-failure closes:** `pt.jupiter_quote_ex` separates `"transient"` (429/timeout/5xx) from `"no_route"`. On `"transient"`, keeps `OPEN` and retries with `5s→30s + jitter` backoff; past `300s` (or `120s` on `no_route` with live pool), verifies DexScreener (`_fetch_dex_token_status`) and closes as `*_DEXFB` (with `FALLBACK_FRICTION`) or `*_RUG` (only after confirmed `no_route` + dead pool).
+  * **Resilient quote-failure closes:** `pt.jupiter_quote_ex` separates `"transient"` (429/timeout/5xx, or an HTTP 200 without `outAmount`) from `"no_route"` (only when every Jupiter endpoint reports no route). On `"transient"`, keeps `OPEN` and retries with `5s→30s + jitter` backoff; past `300s` (or `120s` on `no_route` with live pool), verifies DexScreener (`_fetch_dex_token_status`) and closes as `*_DEXFB` (with `FALLBACK_FRICTION`) or `*_RUG` (only after confirmed `no_route` + dead pool).
   * **Circuit Breaker:** `record_circuit_breaker_shadow` logs triggers to `circuit_breaker_events` (`-35€` daily stop, 2 rugs, 3 consecutive losses) in shadow mode without blocking entries.
   * **Graceful shutdown:** `SIGTERM`/`SIGINT` handlers set `_STOP_EVENT` (stops scans/new entries, flushes `_PENDING_CLOSES`, closes DB connections, releases lock).
 
