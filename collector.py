@@ -201,6 +201,7 @@ def init_db():
         "first_dex_paid_utc TEXT",
         "has_boost INTEGER NOT NULL DEFAULT 0",
         "boost_total_amount REAL DEFAULT 0",
+        "first_boost_amount REAL",
         "first_boost_utc TEXT",
         "next_holder_cp_idx INTEGER NOT NULL DEFAULT 0",
         "latest_holder_count INTEGER",
@@ -401,10 +402,11 @@ def update_boost_flags(conn, now_utc):
             UPDATE tokens
             SET has_boost = 1,
                 boost_total_amount = MAX(COALESCE(boost_total_amount, 0), ?),
+                first_boost_amount = COALESCE(first_boost_amount, ?),
                 first_boost_utc = COALESCE(first_boost_utc, ?)
             WHERE token_address = ?
             """,
-            (amt, now_utc, addr),
+            (amt, amt, now_utc, addr),
         )
         updated += cur.rowcount
     if updated:
