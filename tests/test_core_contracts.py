@@ -216,6 +216,32 @@ class TestHttpResilience(unittest.TestCase):
             self.assertEqual(collector.update_boost_flags(conn, "2026-12-22T00:00:00+00:00"), 0)
         self.assertFalse(conn.in_transaction)
 
+    def test_silent_ws_is_reconnected_with_fallback_until_a_migration(self) -> None:
+        collector, conn = self._collector_db()
+        app = mock.Mock()
+        now = time.time()
+        state = {"connected": True, "down_since": now - 3600, "fallback_active": False,
+                 "connected_since": now - 700, "last_migration_ts": now - 650, "stalled": False, "app": app}
+        with mock.patch.dict(collector._ws_state, state), \
+             mock.patch.object(collector, "_notify_tg"), \
+             mock.patch.object(collector, "fetch_geckoterminal_pumpswap_fallback", return_value=0) as gecko, \
+             mock.patch.object(collector, "fetch_latest_solana_tokens", return_value=[]), \
+             mock.patch.object(collector, "update_boost_flags", return_value=0), \
+             mock.patch.object(collector, "run_rugcheck_t0", return_value=0):
+            collector.collect_cycle(conn)
+            app.close.assert_called_once()
+            gecko.assert_called_once()
+            self.assertTrue(collector._ws_state["stalled"] and collector._ws_state["fallback_active"])
+            # reconnected but still no migration: fallback keeps running
+            collector._ws_state.update(connected=True, connected_since=time.time())
+            collector.collect_cycle(conn)
+            self.assertEqual(gecko.call_count, 2)
+            # first migration after the stall closes the episode
+            collector._note_migration("MintAfterStall111111111111111111111111111")
+            self.assertFalse(collector._ws_state["stalled"] or collector._ws_state["fallback_active"])
+        while not collector.migration_queue.empty():
+            collector.migration_queue.get_nowait()
+
     def test_rugcheck_429_keeps_attempts(self) -> None:
         collector, conn = self._collector_db()
         conn.execute(
