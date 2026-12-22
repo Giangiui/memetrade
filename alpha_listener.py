@@ -236,13 +236,14 @@ def parse_snowiper_meta(text: str) -> dict:
     m_sc = re.search(r"(\d+(?:\.\d+)?)\s*/\s*100", text)
     m_t10 = re.search(r"top10\s+(\d+(?:\.\d+)?)%", text, re.I)
     m_dev = re.search(r"dev\s+(\d+(?:\.\d+)?)%", text, re.I)
-    m_sw = re.search(r"smart wallet\s+(\d+)", text, re.I)
+    # "smart wallet 15 (at call 2)" after Sn0wiper's live edits: the value at call time wins
+    m_sw = re.search(r"smart wallet\s+(\d+)(?:\s*\(at call\s+(\d+)\))?", text, re.I)
     return {
         "snow_score": float(m_sc.group(1)) if m_sc else None,
         "snow_is_bc": 1 if "bonding curve" in text.lower() else 0,
         "snow_top10": float(m_t10.group(1)) if m_t10 else None,
         "snow_dev": float(m_dev.group(1)) if m_dev else None,
-        "snow_sw": int(m_sw.group(1)) if m_sw else None,
+        "snow_sw": int(m_sw.group(2) or m_sw.group(1)) if m_sw else None,
     }
 
 
