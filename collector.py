@@ -409,8 +409,9 @@ def update_boost_flags(conn, now_utc):
             (amt, amt, now_utc, addr),
         )
         updated += cur.rowcount
-    if updated:
-        conn.commit()
+    # Commit even when nothing matched: the UPDATEs opened a write transaction either way,
+    # and leaving it open would hold the DB write lock through the RugCheck HTTP calls.
+    conn.commit()
     return updated
 
 
@@ -522,6 +523,10 @@ def run_rugcheck_t0(conn):
     for addr, fs_utc in pending:
         try:
             resp = session.get(RUGCHECK_URL.format(addr), timeout=15)
+            if resp.status_code == 429:
+                # Rate limited: keep the remaining tokens (and their attempts) for the next cycle.
+                logging.warning("RugCheck HTTP 429: stop per questo ciclo (%d token rinviati)", len(pending) - len(ok_updates) - len(fail_addrs))
+                break
             if resp.status_code == 200:
                 data = resp.json()
                 token_info = data.get("token") or {}
@@ -817,9 +822,9 @@ def collect_cycle(conn):
                 and age_sec >= HOLDER_CHECKPOINTS[new_cp_idx]
                 and helius_elig
             ):
+                helius_calls += 1  # counts attempts: a timeout must not let the next token retry in this cycle
                 try:
                     holder_count, real_holder_count = fetch_helius_holder_count(addr)
-                    helius_calls += 1
                     if holder_count is not None:
                         while new_cp_idx < len(HOLDER_CHECKPOINTS) and age_sec >= HOLDER_CHECKPOINTS[new_cp_idx]:
                             new_cp_idx += 1
