@@ -230,6 +230,28 @@ class TestOpsAlerts(unittest.TestCase):
         self.assertEqual(al.parse_top_callers('"123:alice, 456:bob,bad,x:y"'), {123: "alice", 456: "bob"})
         self.assertEqual(al.parse_top_callers(""), {})
 
+    def test_watchdog_market_context_freshness(self) -> None:
+        db = os.path.join(os.path.dirname(self.state_file), "memecoins.db")
+        c = sqlite3.connect(db)
+        c.execute("CREATE TABLE market_context (id INTEGER PRIMARY KEY, ts_sec REAL)")
+        c.execute("INSERT INTO market_context(ts_sec) VALUES (?)", (time.time() - 4 * 3600,))
+        c.commit()
+        c.close()
+        with mock.patch("subprocess.run"), mock.patch.object(self.tga, "send_alert"), mock.patch.object(self.tga, "clear_alert"):
+            sys.modules.pop("bot_watchdog", None)
+            bw = importlib.import_module("bot_watchdog")
+        with mock.patch.object(bw, "MEMECOINS_DB", db), mock.patch.object(bw, "send_alert") as alert, \
+             mock.patch.object(bw, "clear_alert") as clear:
+            bw.check_market_context()
+            self.assertEqual(alert.call_args.args[0], "market_ctx_stale")
+            c = sqlite3.connect(db)
+            c.execute("INSERT INTO market_context(ts_sec) VALUES (?)", (time.time() - 60,))
+            c.commit()
+            c.close()
+            bw.check_market_context()
+            clear.assert_called_once()
+        self.assertIn("alpha-paper.service", bw.SERVICES)
+
     def test_watchdog_import_has_no_side_effects(self) -> None:
         sys.modules.pop("bot_watchdog", None)
         with mock.patch("subprocess.run") as run, mock.patch.object(self.tga, "send_alert") as alert:
