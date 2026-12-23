@@ -577,6 +577,23 @@ def _apply_moonbag_75(
     return True
 
 
+def _get_cycle_sell_quote(
+    token: str,
+    amount_raw: int,
+    cycle_sell_quotes: dict | None = None,
+    **quote_kwargs,
+) -> tuple[dict | None, str, str]:
+    """Sell quote toward USDC cached only for the current 2s loop cycle by (token, amount_raw).
+    Caches errors/None too so sibling wallets stay aligned and don't hammer Jupiter on 429s."""
+    key = (token, int(amount_raw))
+    if cycle_sell_quotes is not None and key in cycle_sell_quotes:
+        return cycle_sell_quotes[key]
+    res = pt.jupiter_quote_ex(token, pt.USDC_MINT, int(amount_raw), use_cache=False, **quote_kwargs)
+    if cycle_sell_quotes is not None:
+        cycle_sell_quotes[key] = res
+    return res
+
+
 def _try_moonbag_75(
     wcfg: dict,
     conn: sqlite3.Connection,
@@ -584,6 +601,7 @@ def _try_moonbag_75(
     row: tuple,
     now_ts: float,
     trigger_reason: str,
+    cycle_sell_quotes: dict | None = None,
 ) -> bool:
     """Se la posizione moonbag e' in profitto, incassa 75% ed estende 25% a 6h. Ritorna True se gestito."""
     pos_id, token, sym, size_eur, entry_px, rem_raw, realized_eur = row
@@ -592,7 +610,7 @@ def _try_moonbag_75(
     if sell_raw <= 0 or entry_px <= 0:
         return False
     rkey = (wcfg["key"], pos_id)
-    q, err_kind, err_detail = pt.jupiter_quote_ex(token, pt.USDC_MINT, sell_raw, use_cache=False)
+    q, err_kind, err_detail = _get_cycle_sell_quote(token, sell_raw, cycle_sell_quotes)
     if not q or int(q.get("outAmount", 0)) <= 0:
         rstate = _CLOSE_RETRY_STATE.get(rkey)
         if err_kind == "transient" and (rstate is None or now_ts - rstate["first_fail_ts"] < CLOSE_TRANSIENT_MAX_SEC):
@@ -917,22 +935,30 @@ JUP_BREAKER_COOLDOWN_SEC = 25.0
 _JUP_BREAKER = {"fails": 0, "open_until": 0.0}
 
 
-def _confirm_jup_sl_pct(token: str, rem_raw: int, entry_px: float, dec: int) -> float | None:
+def _confirm_jup_sl_pct(
+    token: str,
+    rem_raw: int,
+    entry_px: float,
+    dec: int,
+    cycle_sell_quotes: dict | None = None,
+) -> float | None:
     """Jupiter sell-quote change vs entry (%), or None. One short attempt per endpoint: an SL/trail
     confirmation that cannot answer quickly is retried next cycle rather than stalling the loop."""
     rem_int = int(rem_raw or 0)
     if rem_int <= 0 or not entry_px or entry_px <= 0:
         return None
-    q, err_kind, _ = pt.jupiter_quote_ex(
-        token, pt.USDC_MINT, rem_int, use_cache=False, timeout=CONFIRM_QUOTE_TIMEOUT_SEC, attempts=1
+    cache_hit = cycle_sell_quotes is not None and (token, rem_int) in cycle_sell_quotes
+    q, err_kind, _ = _get_cycle_sell_quote(
+        token, rem_int, cycle_sell_quotes, timeout=CONFIRM_QUOTE_TIMEOUT_SEC, attempts=1
     )
-    if err_kind == "transient":
-        _JUP_BREAKER["fails"] += 1
-        if _JUP_BREAKER["fails"] >= JUP_BREAKER_FAILS:
-            _JUP_BREAKER.update(fails=0, open_until=time.time() + JUP_BREAKER_COOLDOWN_SEC)
-            log(f"JUP_BREAKER: {JUP_BREAKER_FAILS} conferme SL/trail fallite di fila, pausa {JUP_BREAKER_COOLDOWN_SEC:.0f}s (le chiusure dovute proseguono)")
-    else:
-        _JUP_BREAKER["fails"] = 0
+    if not cache_hit:
+        if err_kind == "transient":
+            _JUP_BREAKER["fails"] += 1
+            if _JUP_BREAKER["fails"] >= JUP_BREAKER_FAILS:
+                _JUP_BREAKER.update(fails=0, open_until=time.time() + JUP_BREAKER_COOLDOWN_SEC)
+                log(f"JUP_BREAKER: {JUP_BREAKER_FAILS} conferme SL/trail fallite di fila, pausa {JUP_BREAKER_COOLDOWN_SEC:.0f}s (le chiusure dovute proseguono)")
+        else:
+            _JUP_BREAKER["fails"] = 0
     if not q or int(q.get("outAmount", 0)) <= 0:
         return None
     jup_px = (int(q["outAmount"]) / 1e6) / (rem_int / (10 ** dec))
@@ -947,18 +973,36 @@ _CONFIRM_GATE: dict[tuple[str, int, str], dict] = {}
 
 
 def _gated_confirm(
-    wk: str, pos_id: int, kind: str, now_ts: float, token: str, rem_raw: int, entry_px: float, dec: int
+    wk: str,
+    pos_id: int,
+    kind: str,
+    now_ts: float,
+    token: str,
+    rem_raw: int,
+    entry_px: float,
+    dec: int,
+    cycle_sell_quotes: dict | None = None,
 ) -> float | None:
     """_confirm_jup_sl_pct paced per position: after a failed quote (no route, rug, 429) wait 5s
     doubling up to 60s; peak (arm/trail) confirmations at most every PEAK_RECONFIRM_GAP_SEC.
-    Exit confirmations that get a quote are never delayed. A skipped call returns None."""
-    if time.time() < _JUP_BREAKER["open_until"]:
-        return None
+    Exit confirmations that get a quote are never delayed. A skipped call returns None.
+    If a sibling wallet already fetched a valid quote for (token, rem_raw) in this cycle,
+    reuse it without extra HTTP calls so sibling wallets stay aligned."""
+    rem_int = int(rem_raw or 0)
+    cached_entry = cycle_sell_quotes.get((token, rem_int)) if cycle_sell_quotes is not None else None
+    has_valid_cache = bool(cached_entry and cached_entry[0] and int(cached_entry[0].get("outAmount", 0)) > 0)
     key = (wk, pos_id, kind)
     st = _CONFIRM_GATE.get(key)
-    if st and now_ts < st["next_ts"]:
-        return None
-    chg = _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+    if not has_valid_cache:
+        if time.time() < _JUP_BREAKER["open_until"]:
+            return None
+        if st and now_ts < st["next_ts"]:
+            return None
+    chg = (
+        _confirm_jup_sl_pct(token, rem_raw, entry_px, dec, cycle_sell_quotes)
+        if cycle_sell_quotes is not None
+        else _confirm_jup_sl_pct(token, rem_raw, entry_px, dec)
+    )
     if chg is None:
         fails = (st["fails"] if st else 0) + 1
         delay = min(CONFIRM_FAIL_BACKOFF_MAX_SEC, CONFIRM_FAIL_BACKOFF_BASE_SEC * 2 ** (fails - 1))
@@ -978,9 +1022,17 @@ def _drop_closed_state(wk: str, open_ids: set) -> None:
             _CONFIRM_GATE.pop(k, None)
 
 
-def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) -> None:
+def maybe_sl_breakout(
+    w_cfg: dict,
+    conn,
+    lat_conn,
+    px_map: dict,
+    now_ts: float,
+    cycle_sell_quotes: dict | None = None,
+) -> None:
     """Breakout/Confirm/Boost (B1-B6, C1, K1-K2): SL -25% + BE parametrizzato da wallets_config."""
     wk = w_cfg["key"]
+    quotes = cycle_sell_quotes if cycle_sell_quotes is not None else {}
     be_arm = float(w_cfg.get("be_arm", BE_ARM_MULT_BREAKOUT))
     be_floor = float(w_cfg.get("be_floor", BE_FLOOR_MULT_BREAKOUT))
     be_tag = str(w_cfg.get("be_tag", "BE_50"))
@@ -1003,7 +1055,7 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
         chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
         if cur_px > prev_peak:
             if cur_px >= entry_px * be_arm and prev_peak < entry_px * be_arm:
-                jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec)
+                jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec, quotes)
                 jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                 if jup_px is None or jup_px < entry_px * be_arm:
                     peak_px = prev_peak
@@ -1018,22 +1070,24 @@ def maybe_sl_breakout(w_cfg: dict, conn, lat_conn, px_map: dict, now_ts: float) 
             _persist_peak(conn, pos_id, peak_px)
 
         if peak_px >= entry_px * be_arm and cur_px <= entry_px * be_floor:
-            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec, quotes)
             jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
             if jup_px is None or jup_px > entry_px * be_floor:
                 continue
             log(f"{wk} {be_tag} #{pos_id} {sym} chg={chg_pct:.1f}% jup={jup_chg:.1f}%")
             _PEAK_PX.pop(pk_key, None)
-            close_full_position(w_cfg, conn, lat_conn, row, now_ts, be_tag)
+            pref_q = (quotes.get((token, int(rem_raw or 0))) or (None, "", ""))[0]
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, be_tag, prefetched_quote=pref_q, cycle_sell_quotes=quotes)
             continue
 
         if chg_pct <= SL_PCT_BREAKOUT:
-            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec, quotes)
             if jup_chg is None or jup_chg > SL_PCT_BREAKOUT:
                 continue
             log(f"{wk} SL_25 #{pos_id} {sym} dex={chg_pct:.1f}% jup={jup_chg:.1f}%")
             _PEAK_PX.pop(pk_key, None)
-            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_25")
+            pref_q = (quotes.get((token, int(rem_raw or 0))) or (None, "", ""))[0]
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_25", prefetched_quote=pref_q, cycle_sell_quotes=quotes)
 
 
 def maybe_sl_frenzy(
@@ -1045,9 +1099,11 @@ def maybe_sl_frenzy(
     use_trail: bool = True,
     moonbag: bool = False,
     mb_trail: bool = False,
+    cycle_sell_quotes: dict | None = None,
 ) -> None:
     """Frenzy (F1-F6): SL -20% + TRAIL -25%@+35% (use_trail) | moonbag: 75% se in profitto, 25% libero (F6) o con mb_trail (F2/F3/F4)."""
     wk = w_cfg["key"]
+    quotes = cycle_sell_quotes if cycle_sell_quotes is not None else {}
     rows = conn.execute(
         "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur, COALESCE(t1_done, 0) "
         "FROM positions WHERE status='OPEN'"
@@ -1070,7 +1126,7 @@ def maybe_sl_frenzy(
             prev_peak = _PEAK_PX.get(pk_key, entry_px)
             if cur_px > prev_peak:
                 if cur_px >= entry_px * MOONBAG_TRAIL_ARM_MULT:
-                    jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec)
+                    jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec, quotes)
                     jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                     if jup_px is None or jup_px < entry_px * MOONBAG_TRAIL_ARM_MULT:
                         peak_px = prev_peak
@@ -1086,13 +1142,14 @@ def maybe_sl_frenzy(
             if peak_px >= entry_px * MOONBAG_TRAIL_ARM_MULT:
                 dd_peak = ((cur_px / peak_px) - 1.0) * 100.0
                 if dd_peak <= MOONBAG_TRAIL_DD_PCT:
-                    jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
+                    jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec, quotes)
                     jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                     jup_dd = ((jup_px / peak_px) - 1.0) * 100.0 if jup_px is not None else None
                     if jup_dd is not None and jup_dd <= MOONBAG_TRAIL_DD_PCT:
                         log(f"{wk} MB_TRAIL35 #{pos_id} {sym} dd_peak={dd_peak:.1f}% jup_dd={jup_dd:.1f}%")
                         _PEAK_PX.pop(pk_key, None)
-                        close_full_position(w_cfg, conn, lat_conn, row, now_ts, "MB_TRAIL35")
+                        pref_q = (quotes.get((token, int(rem_raw or 0))) or (None, "", ""))[0]
+                        close_full_position(w_cfg, conn, lat_conn, row, now_ts, "MB_TRAIL35", prefetched_quote=pref_q, cycle_sell_quotes=quotes)
             continue
         if (wk, pos_id) in _CLOSE_RETRY_STATE:
             continue
@@ -1107,7 +1164,7 @@ def maybe_sl_frenzy(
         if use_trail:
             if cur_px > prev_peak:
                 if cur_px >= entry_px * TRAIL_ARM_MULT_FRENZY:
-                    jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec)
+                    jup_chg = _gated_confirm(wk, pos_id, "peak", now_ts, token, rem_raw, entry_px, dec, quotes)
                     jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                     if jup_px is None or jup_px < entry_px * TRAIL_ARM_MULT_FRENZY:
                         peak_px = prev_peak
@@ -1122,27 +1179,29 @@ def maybe_sl_frenzy(
                 _persist_peak(conn, pos_id, peak_px)
 
         if chg_pct <= SL_PCT_FRENZY:
-            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec, quotes)
             if jup_chg is None or jup_chg > SL_PCT_FRENZY:
                 continue
             log(f"{wk} SL_20 #{pos_id} {sym} dex={chg_pct:.1f}% jup={jup_chg:.1f}%")
             _PEAK_PX.pop(pk_key, None)
-            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_20")
+            pref_q = (quotes.get((token, int(rem_raw or 0))) or (None, "", ""))[0]
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_20", prefetched_quote=pref_q, cycle_sell_quotes=quotes)
             continue
 
         if use_trail and peak_px >= entry_px * TRAIL_ARM_MULT_FRENZY:
             dd_peak = ((cur_px / peak_px) - 1.0) * 100.0
             if dd_peak <= TRAIL_DD_PCT_FRENZY:
-                jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec)
+                jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec, quotes)
                 jup_px = entry_px * (1.0 + jup_chg / 100.0) if jup_chg is not None else None
                 jup_dd = ((jup_px / peak_px) - 1.0) * 100.0 if jup_px is not None else None
                 if jup_dd is None or jup_dd > TRAIL_DD_PCT_FRENZY:
                     continue
                 log(f"{wk} TRAIL_25 #{pos_id} {sym} chg={chg_pct:.1f}% dd_peak={dd_peak:.1f}% jup_dd={jup_dd:.1f}%")
                 _PEAK_PX.pop(pk_key, None)
-                if moonbag and _try_moonbag_75(w_cfg, conn, lat_conn, row, now_ts, "TRAIL_25"):
+                if moonbag and _try_moonbag_75(w_cfg, conn, lat_conn, row, now_ts, "TRAIL_25", cycle_sell_quotes=quotes):
                     continue
-                close_full_position(w_cfg, conn, lat_conn, row, now_ts, "TRAIL_25")
+                pref_q = (quotes.get((token, int(rem_raw or 0))) or (None, "", ""))[0]
+                close_full_position(w_cfg, conn, lat_conn, row, now_ts, "TRAIL_25", prefetched_quote=pref_q, cycle_sell_quotes=quotes)
 
 
 def _fetch_dex_token_status(token: str, now_ts: float | None = None) -> tuple[str, float, float]:
@@ -1227,6 +1286,8 @@ def close_full_position(
     row: tuple,
     now_ts: float,
     reason: str,
+    prefetched_quote: dict | None = None,
+    cycle_sell_quotes: dict | None = None,
 ) -> bool:
     pos_id, token, sym, size_eur, entry_px, rem_raw, realized_eur = row
     wk = wcfg["key"]
@@ -1240,7 +1301,10 @@ def close_full_position(
     if rem_int <= 0:
         return _commit_position_close(wcfg, conn, pos_id, token, sym, size_eur, realized_eur, 0.0, 0.0, now_ts, base_reason)
 
-    q, err_kind, err_detail = pt.jupiter_quote_ex(token, pt.USDC_MINT, rem_int, use_cache=False)
+    if prefetched_quote is not None and int(prefetched_quote.get("outAmount", 0)) > 0:
+        q, err_kind, err_detail = prefetched_quote, "", ""
+    else:
+        q, err_kind, err_detail = _get_cycle_sell_quote(token, rem_int, cycle_sell_quotes)
     if q and int(q.get("outAmount", 0)) > 0:
         out_usdc_raw = int(q["outAmount"])
         impact = _parse_impact(q)
@@ -1574,6 +1638,7 @@ def main() -> None:
 
         while not _STOP_EVENT.is_set():
             now_ts = time.time()
+            cycle_sell_quotes: dict[tuple[str, int], tuple[dict | None, str, str]] = {}
             try:
                 # 1. Chiudi posizioni scadute o pendenti
                 for w in WALLETS:
@@ -1606,7 +1671,7 @@ def main() -> None:
                         row = full_row[:7]
                         if w.get("moonbag") and not t1_done:
                             mb_trigger = rstate["reason"] if rstate else "TIME_15M"
-                            if mb_trigger in ("TIME_15M", "TRAIL_25") and _try_moonbag_75(w, c, lat_conn, row, now_ts, mb_trigger):
+                            if mb_trigger in ("TIME_15M", "TRAIL_25") and _try_moonbag_75(w, c, lat_conn, row, now_ts, mb_trigger, cycle_sell_quotes=cycle_sell_quotes):
                                 continue
                             def_reason = "TIME_15M"
                         elif w.get("moonbag") and t1_done:
@@ -1615,7 +1680,7 @@ def main() -> None:
                             def_reason = "TIME_30M"
                         else:
                             def_reason = "TIME_15M"
-                        close_full_position(w, c, lat_conn, row, now_ts, def_reason)
+                        close_full_position(w, c, lat_conn, row, now_ts, def_reason, cycle_sell_quotes=cycle_sell_quotes)
 
                 # 2. Controllo SL / BE / Trailing ogni 2s
                 if not _STOP_EVENT.is_set() and now_ts - last_dex_ts >= DEX_PRICE_INTERVAL:
@@ -1632,9 +1697,9 @@ def main() -> None:
                             if not open_by_w.get(wk):
                                 continue
                             if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
-                                maybe_sl_breakout(w, conns[wk], lat_conn, px_map, now_ts)
+                                maybe_sl_breakout(w, conns[wk], lat_conn, px_map, now_ts, cycle_sell_quotes=cycle_sell_quotes)
                             else:
-                                maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)))
+                                maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)), cycle_sell_quotes=cycle_sell_quotes)
 
                 # 3. Scansione segnali ogni 2s
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:

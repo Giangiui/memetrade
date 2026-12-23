@@ -1606,6 +1606,98 @@ class TestWave2TransactionsAndResilience(unittest.TestCase):
         self.assertEqual(reason_after, "TIME_15M_RUG")
         self.assertAlmostEqual(out_after, 0.0)
 
+    def test_cycle_quote_reuses_confirm_in_close_single_call(self) -> None:
+        now_ts = time.time()
+        row = self._open_9dec("MintCycle1x1111111111111111111111111111111", now_ts, now_ts + 1800)
+        tok, entry_px = row[1], row[4]
+        w_cfg = {"key": "TEST_W", "category": "BREAKOUT", "be_arm": 1.5, "be_floor": 1.05, "be_tag": "BE_50"}
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        # -30% sell quote: 10 tokens @ 0.756 USD = 7.56 USDC -> triggers SL_25 (-25%)
+        q = {"outAmount": "7560000", "priceImpactPct": "0.01"}
+        cycle_q: dict = {}
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=(q, "", "")) as q_mock, \
+             mock.patch.object(self.w2, "schedule_latency_check") as lat_mock:
+            self.w2.maybe_sl_breakout(w_cfg, self.conn, lat_conn, {tok: entry_px * 0.70}, now_ts, cycle_sell_quotes=cycle_q)
+        self.assertEqual(q_mock.call_count, 1)
+        lat_mock.assert_called_once()
+        st, reason, exit_px = self.conn.execute(
+            "SELECT status, exit_reason, exit_px FROM positions WHERE id=?", (row[0],)
+        ).fetchone()
+        self.assertEqual((st, reason), ("CLOSED", "SL_25"))
+        self.assertAlmostEqual(exit_px, 0.756)
+
+    def test_cycle_quote_shares_across_three_sibling_wallets_and_confirm_gate(self) -> None:
+        now_ts = time.time()
+        tok = "MintCycleSib111111111111111111111111111111"
+        conns = []
+        cfgs = []
+        for idx in range(3):
+            wk = f"SIB_{idx}"
+            dbp = os.path.join(self._tmpdir.name, f"sib_{idx}.db")
+            c = self.w2.init_wallet_db(dbp)
+            self.w2._open_position_atomic(
+                c, tok, "SIB", now_ts, now_ts + 1800, 10.0, 1.08, 10_000_000_000,
+                25000.0, 20000.0, 80.0, 0.65, 12.0, 0.5, 10, 15000.0, 2.0, tok_dec=9,
+            )
+            conns.append(c)
+            cfgs.append({"key": wk, "category": "BREAKOUT", "be_arm": 1.5, "be_floor": 1.05, "be_tag": "BE_50"})
+        self.addCleanup(lambda: [c.close() for c in conns])
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+
+        # Peak backoff on SIB_0 must not block exit; exit backoff on SIB_2 must still reuse sibling valid cache
+        self.w2._CONFIRM_GATE[("SIB_0", 1, "peak")] = {"fails": 2, "next_ts": now_ts + 30.0}
+        self.w2._CONFIRM_GATE[("SIB_2", 1, "exit")] = {"fails": 1, "next_ts": now_ts + 30.0}
+
+        q = {"outAmount": "7560000", "priceImpactPct": "0.01"}
+        cycle_q: dict = {}
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", return_value=(q, "", "")) as q_mock, \
+             mock.patch.object(self.w2, "schedule_latency_check"):
+            for cfg, c in zip(cfgs, conns):
+                self.w2.maybe_sl_breakout(cfg, c, lat_conn, {tok: 1.08 * 0.70}, now_ts, cycle_sell_quotes=cycle_q)
+        self.assertEqual(q_mock.call_count, 1)
+        results = [c.execute("SELECT status, exit_px, pnl_eur FROM positions WHERE id=1").fetchone() for c in conns]
+        self.assertEqual(results[0], results[1])
+        self.assertEqual(results[1], results[2])
+        self.assertEqual(results[0][0], "CLOSED")
+
+    def test_cycle_quote_isolates_different_sizes_and_moonbag_75(self) -> None:
+        now_ts = time.time()
+        tok = "MintCycleSz1111111111111111111111111111111"
+        # Wallet A: 10 EUR (10 tokens, 9 dec), Wallet B: 15 EUR (15 tokens, 9 dec), Wallet C: moonbag 75% (7.5 tokens)
+        c_a = self.w2.init_wallet_db(os.path.join(self._tmpdir.name, "sz_a.db"))
+        c_b = self.w2.init_wallet_db(os.path.join(self._tmpdir.name, "sz_b.db"))
+        c_c = self.w2.init_wallet_db(os.path.join(self._tmpdir.name, "sz_c.db"))
+        c_d = self.w2.init_wallet_db(os.path.join(self._tmpdir.name, "sz_d.db"))
+        self.addCleanup(lambda: [c.close() for c in (c_a, c_b, c_c, c_d)])
+        for c, sz, raw in ((c_a, 10.0, 10_000_000_000), (c_b, 15.0, 15_000_000_000), (c_c, 10.0, 10_000_000_000), (c_d, 10.0, 10_000_000_000)):
+            self.w2._open_position_atomic(
+                c, tok, "SZ", now_ts - 900, now_ts, sz, 1.08, raw,
+                25000.0, 20000.0, 80.0, 0.65, 12.0, 0.5, 10, 15000.0, 2.0, tok_dec=9,
+            )
+        rows = [
+            c.execute("SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur FROM positions WHERE id=1").fetchone()
+            for c in (c_a, c_b, c_c, c_d)
+        ]
+        lat_conn = mock.MagicMock(spec=sqlite3.Connection)
+        seen_amounts = []
+
+        def fake_quote(_in, _out, amt, **_kw):
+            seen_amounts.append(amt)
+            # 2x price (2.16 USD/token) -> USDC raw = amt / 1e9 * 2.16 * 1e6
+            out_usdc = int(round((amt / 1e9) * 2.16 * 1e6))
+            return ({"outAmount": str(out_usdc), "priceImpactPct": "0.01"}, "", "")
+
+        cycle_q: dict = {}
+        with mock.patch.object(self.w2.pt, "jupiter_quote_ex", side_effect=fake_quote), \
+             mock.patch.object(self.w2.pt, "send_telegram"), \
+             mock.patch.object(self.w2, "schedule_latency_check"):
+            self.w2.close_full_position({"key": "SZ_A", "category": "BREAKOUT"}, c_a, lat_conn, rows[0], now_ts, "TIME_30M", cycle_sell_quotes=cycle_q)
+            self.w2.close_full_position({"key": "SZ_B", "category": "BREAKOUT"}, c_b, lat_conn, rows[1], now_ts, "TIME_30M", cycle_sell_quotes=cycle_q)
+            # Two sibling moonbag wallets with same sell_raw (7.5 tokens) share ONE 75% quote (separate from 100% quote)
+            self.assertTrue(self.w2._try_moonbag_75({"key": "SZ_C", "category": "FRENZY"}, c_c, lat_conn, rows[2], now_ts, "TIME_15M", cycle_sell_quotes=cycle_q))
+            self.assertTrue(self.w2._try_moonbag_75({"key": "SZ_D", "category": "FRENZY"}, c_d, lat_conn, rows[3], now_ts, "TIME_15M", cycle_sell_quotes=cycle_q))
+        self.assertEqual(seen_amounts, [10_000_000_000, 15_000_000_000, 7_500_000_000])
+
 
 if __name__ == "__main__":
     unittest.main()
