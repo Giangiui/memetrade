@@ -936,6 +936,64 @@ class TestCollectorData(unittest.TestCase):
             self.col.collect_cycle(self.conn)
         self.assertEqual(self.conn.execute("SELECT COUNT(*) FROM snapshots WHERE token_address='TokLive'").fetchone()[0], 1)
 
+    def test_gecko_fallback_filters_only_pumpswap_and_tags_source(self) -> None:
+        def _pool(dex_id: str, mint: str) -> dict:
+            return {"relationships": {"dex": {"data": {"id": dex_id}}, "base_token": {"data": {"id": f"solana_{mint}"}}}}
+
+        m_pf = "MintPumpFunCurve111111111111111111111111111"
+        m_md = "MintMeteoraDbc11111111111111111111111111111"
+        m_ps = "MintPumpSwapReal111111111111111111111111111"
+        m_existing = "MintExistingGrad111111111111111111111111111"
+        self._token(m_existing, source="pumpfun_grad")
+
+        payload = {
+            "data": [
+                _pool("pump-fun", m_pf),
+                _pool("pumpfun", m_pf),
+                _pool("meteoradbc", m_md),
+                _pool("raydium-clmm", m_md),
+                _pool("pumpswap", m_ps),
+                _pool("pumpswap", m_existing),
+            ]
+        }
+        self.assertEqual(self.col.parse_geckoterminal_pumpswap_mints(payload), [m_ps, m_existing])
+
+        resp = mock.Mock(status_code=200)
+        resp.json.return_value = payload
+        # Drain any stale queue items first
+        while not self.col.migration_queue.empty():
+            self.col.migration_queue.get_nowait()
+        self.col._gecko_fb_state.update(next_ts=0.0, fails=0)
+        with mock.patch.object(self.col.session, "get", return_value=resp) as get_m, \
+             mock.patch("tg_alerts.clear_alert"):
+            queued = self.col.fetch_geckoterminal_pumpswap_fallback(now_ts=1000.0)
+            # Immediate second call within GECKO_FB_MIN_INTERVAL_SEC must be skipped by backoff
+            queued2 = self.col.fetch_geckoterminal_pumpswap_fallback(now_ts=1010.0)
+        self.assertEqual((queued, queued2, get_m.call_count), (2, 0, 1))
+        ws_added, fb_added = self.col.drain_migration_queue(self.conn, "2026-12-23T10:00:00+00:00")
+        self.assertEqual((ws_added, fb_added), (0, 1))
+        self.assertEqual(self._row(m_ps, "source"), (self.col.GECKO_FALLBACK_SOURCE,))
+        self.assertEqual(self._row(m_existing, "source"), ("pumpfun_grad",))
+        self.assertIsNone(self._row(m_pf, "source"))
+        self.assertIsNone(self._row(m_md, "source"))
+
+    def test_ws_stall_alert_distinguishes_silence_from_disconnect(self) -> None:
+        now = time.time()
+        with mock.patch.dict(self.col._ws_state, {
+            "connected": True, "stalled": False, "fallback_active": False,
+            "connected_since": now - 700, "last_migration_ts": now - 700, "down_since": now, "app": None,
+        }), \
+             mock.patch.object(self.col, "_notify_tg") as notify, \
+             mock.patch.object(self.col, "fetch_geckoterminal_pumpswap_fallback", return_value=0), \
+             mock.patch.object(self.col, "fetch_latest_solana_tokens", return_value=[]), \
+             mock.patch.object(self.col, "update_boost_flags", return_value=0), \
+             mock.patch.object(self.col, "run_rugcheck_t0", return_value=0):
+            self.col.collect_cycle(self.conn)
+        notify.assert_called_once()
+        msg = notify.call_args.args[0]
+        self.assertIn("silenzioso", msg)
+        self.assertNotIn("502/disconnesso", msg)
+
 
 class TestPaperTraderOps(unittest.TestCase):
     def _http_error(self, code: int, body: bytes):

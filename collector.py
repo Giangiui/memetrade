@@ -36,6 +36,9 @@ TOKENS_URL = "https://api.dexscreener.com/tokens/v1/solana/{}"
 RUGCHECK_URL = "https://api.rugcheck.xyz/v1/tokens/{}/report"
 PUMPPORTAL_WS_URL = "wss://pumpportal.fun/api/data"
 GECKO_PUMPSWAP_URL = "https://api.geckoterminal.com/api/v2/networks/solana/new_pools?page=1"
+GECKO_FALLBACK_SOURCE = "gecko_fallback_pumpswap"
+GECKO_FB_MIN_INTERVAL_SEC = 40
+GECKO_FB_ERR_BACKOFF_MAX_SEC = 120
 WS_FALLBACK_AFTER_SEC = 60
 WS_STALL_SEC = 600                  # connesso ma 0 migrazioni per 10 minuti -> WS considerato bloccato
 DEX_MISS_DEAD = 3                   # token >= 30m assente da DexScreener per 3 snapshot consecutivi -> dead
@@ -52,21 +55,23 @@ _ws_state = {
     "connected": False, "down_since": time.time(), "fallback_active": False,
     "connected_since": 0.0, "last_migration_ts": 0.0, "stalled": False, "app": None,
 }
+_gecko_fb_state = {"next_ts": 0.0, "fails": 0}
 
 
 def _note_migration(mint: str) -> None:
     """A migration received from PumpPortal: queue it and close a stall episode."""
-    migration_queue.put(mint)
+    migration_queue.put((mint, "pumpfun_grad"))
     _ws_state["last_migration_ts"] = time.time()
     if _ws_state["stalled"]:
         _ws_state["stalled"] = False
         _ws_state["fallback_active"] = False
+        _gecko_fb_state.update(next_ts=0.0, fails=0)
         _notify_tg("🟢 <b>PumpPortal WS ripristinato</b>: migrazioni di nuovo in arrivo.\nFallback GeckoTerminal disattivato.")
 
 
 def _check_ws_stall(now: float) -> None:
     """Connected but silent for WS_STALL_SEC: force a reconnect and use the fallback meanwhile."""
-    if not _ws_state["connected"] or _ws_state["stalled"]:
+    if not _ws_state["connected"]:
         return
     quiet_sec = now - max(_ws_state["last_migration_ts"], _ws_state["connected_since"])
     if quiet_sec < WS_STALL_SEC:
@@ -145,35 +150,56 @@ def _notify_tg(msg: str) -> None:
         logging.warning("Telegram alert err: %s", exc)
 
 
-def fetch_geckoterminal_pumpswap_fallback() -> int:
+def parse_geckoterminal_pumpswap_mints(payload: dict | None) -> list[str]:
+    """Extract only true PumpSwap pool base mints (dex_id == 'pumpswap'), rejecting pump-fun bonding curves and other DEXs."""
+    items = (payload or {}).get("data") or []
+    mints: list[str] = []
+    seen: set[str] = set()
+    for pool in items:
+        rel = pool.get("relationships") or {}
+        dex_id = (((rel.get("dex") or {}).get("data") or {}).get("id") or "").strip().lower()
+        if dex_id != "pumpswap":
+            continue
+        base_id = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
+        if base_id.startswith("solana_"):
+            mint = base_id[len("solana_"):]
+            if len(mint) >= 32 and mint not in SKIP_MINTS and mint not in seen:
+                seen.add(mint)
+                mints.append(mint)
+    return mints
+
+
+def fetch_geckoterminal_pumpswap_fallback(now_ts: float | None = None) -> int:
+    now = now_ts if now_ts is not None else time.time()
+    if now < _gecko_fb_state["next_ts"]:
+        return 0
     added = 0
     try:
         resp = session.get(
             GECKO_PUMPSWAP_URL,
             headers={"Accept": "application/json;version=20230302"},
-            timeout=12,
+            timeout=(5, 20),
         )
         if resp.status_code != 200:
-            logging.warning("GeckoTerminal fallback HTTP %s", resp.status_code)
+            _gecko_fb_state["fails"] += 1
+            delay = min(GECKO_FB_ERR_BACKOFF_MAX_SEC, GECKO_FB_MIN_INTERVAL_SEC * (2 ** min(_gecko_fb_state["fails"] - 1, 2)))
+            _gecko_fb_state["next_ts"] = now + delay
+            logging.warning("GeckoTerminal fallback HTTP %s (prossimo tentativo tra %ds)", resp.status_code, int(delay))
             from tg_alerts import send_alert
             send_alert("gecko_fb_err", f"🚨 <b>FALLBACK GECKOTERMINAL KO</b>\nPumpPortal WS down e GeckoTerminal HTTP <b>{resp.status_code}</b>.", cooldown_sec=900)
             return 0
+        _gecko_fb_state["fails"] = 0
+        _gecko_fb_state["next_ts"] = now + GECKO_FB_MIN_INTERVAL_SEC
         from tg_alerts import clear_alert
         clear_alert("gecko_fb_err", "🟢 <b>GeckoTerminal fallback ripristinato</b> (HTTP 200).")
-        items = (resp.json() or {}).get("data") or []
-        for pool in items:
-            rel = pool.get("relationships") or {}
-            dex_id = (((rel.get("dex") or {}).get("data") or {}).get("id") or "").lower()
-            if "pump" not in dex_id:
-                continue
-            base_id = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
-            if base_id.startswith("solana_"):
-                mint = base_id[len("solana_"):]
-                if len(mint) >= 32 and mint not in SKIP_MINTS:
-                    migration_queue.put(mint)
-                    added += 1
+        for mint in parse_geckoterminal_pumpswap_mints(resp.json()):
+            migration_queue.put((mint, GECKO_FALLBACK_SOURCE))
+            added += 1
     except Exception as exc:
-        logging.warning("GeckoTerminal fallback err: %s", exc)
+        _gecko_fb_state["fails"] += 1
+        delay = min(GECKO_FB_ERR_BACKOFF_MAX_SEC, GECKO_FB_MIN_INTERVAL_SEC * (2 ** min(_gecko_fb_state["fails"] - 1, 2)))
+        _gecko_fb_state["next_ts"] = now + delay
+        logging.warning("GeckoTerminal fallback err: %s (prossimo tentativo tra %ds)", exc, int(delay))
         import html
         from tg_alerts import send_alert
         send_alert("gecko_fb_err", f"🚨 <b>FALLBACK GECKOTERMINAL KO</b>\n<code>{html.escape(str(exc)[:300])}</code>", cooldown_sec=900)
@@ -361,33 +387,54 @@ def start_pumpportal_listener():
 
 
 def drain_migration_queue(conn, now_utc):
-    added = 0
-    seen = set()
+    ws_added = 0
+    fb_added = 0
+    seen_ws = set()
+    seen_fb = set()
     while True:
         try:
-            mint = migration_queue.get_nowait()
+            item = migration_queue.get_nowait()
         except queue.Empty:
             break
-        if mint in seen:
-            continue
-        seen.add(mint)
-        conn.execute(
-            """
-            INSERT INTO tokens (token_address, first_seen_utc, last_seen_utc, source, status, next_snapshot_at, dex_paid)
-            VALUES (?, ?, ?, 'pumpfun_grad', 'active', 0, 0)
-            ON CONFLICT(token_address) DO UPDATE SET
-                last_seen_utc = excluded.last_seen_utc,
-                source = 'pumpfun_grad',
-                status = CASE WHEN tokens.status IN ('dead', 'stagnant') THEN 'active' ELSE tokens.status END,
-                next_snapshot_at = 0,
-                dex_miss_count = 0
-            """,
-            (mint, now_utc, now_utc),
-        )
-        added += 1
-    if added:
+        if isinstance(item, tuple):
+            mint, src = item[0], item[1]
+        else:
+            mint, src = item, "pumpfun_grad"
+        if src == "pumpfun_grad":
+            if mint in seen_ws:
+                continue
+            seen_ws.add(mint)
+            conn.execute(
+                """
+                INSERT INTO tokens (token_address, first_seen_utc, last_seen_utc, source, status, next_snapshot_at, dex_paid)
+                VALUES (?, ?, ?, 'pumpfun_grad', 'active', 0, 0)
+                ON CONFLICT(token_address) DO UPDATE SET
+                    last_seen_utc = excluded.last_seen_utc,
+                    source = 'pumpfun_grad',
+                    status = CASE WHEN tokens.status IN ('dead', 'stagnant') THEN 'active' ELSE tokens.status END,
+                    next_snapshot_at = 0,
+                    dex_miss_count = 0
+                """,
+                (mint, now_utc, now_utc),
+            )
+            ws_added += 1
+        else:
+            if mint in seen_fb or mint in seen_ws:
+                continue
+            seen_fb.add(mint)
+            cur = conn.execute(
+                """
+                INSERT INTO tokens (token_address, first_seen_utc, last_seen_utc, source, status, next_snapshot_at, dex_paid)
+                VALUES (?, ?, ?, ?, 'active', 0, 0)
+                ON CONFLICT(token_address) DO NOTHING
+                """,
+                (mint, now_utc, now_utc, src),
+            )
+            if cur.rowcount > 0:
+                fb_added += 1
+    if ws_added or fb_added:
         conn.commit()
-    return added
+    return ws_added, fb_added
 
 
 def get_next_interval_sec(age_sec, liq=None, txns_m5=0):
@@ -737,21 +784,26 @@ def collect_cycle(conn):
     now_ts = int(now_dt.timestamp())
 
     # 1. Controllo stato PumpPortal WS + fallback GeckoTerminal + alert immediato
-    fb_queued = 0
     _check_ws_stall(time.time())
     if not _ws_state["connected"] or _ws_state["stalled"]:
         down_sec = time.time() - _ws_state["down_since"]
         if down_sec >= WS_FALLBACK_AFTER_SEC:
             if not _ws_state["fallback_active"]:
                 _ws_state["fallback_active"] = True
-                _notify_tg(
-                    "⚠️ <b>PumpPortal WS down</b> (502/disconnesso).\n"
-                    "Attivato fallback automatico <b>GeckoTerminal (PumpSwap)</b>."
-                )
-            fb_queued = fetch_geckoterminal_pumpswap_fallback()
+                if _ws_state["stalled"]:
+                    _notify_tg(
+                        f"⚠️ <b>PumpPortal WS silenzioso (&gt;{WS_STALL_SEC}s)</b>: connesso ma 0 migrazioni.\n"
+                        "Riconnessione forzata + fallback automatico <b>GeckoTerminal (PumpSwap)</b>."
+                    )
+                else:
+                    _notify_tg(
+                        "⚠️ <b>PumpPortal WS down</b> (502/disconnesso).\n"
+                        "Attivato fallback automatico <b>GeckoTerminal (PumpSwap)</b>."
+                    )
+            fetch_geckoterminal_pumpswap_fallback()
 
-    # Nuovi token graduated da PumpPortal WS (o fallback GeckoTerminal)
-    grad_added = drain_migration_queue(conn, now_utc)
+    # Nuovi token graduated da PumpPortal WS vs fallback GeckoTerminal (contatori separati)
+    grad_added, fb_queued = drain_migration_queue(conn, now_utc)
 
     # 2. Nuovi profili da DexScreener (aggiorna anche dex_paid se il token era già entrato da Pump.fun)
     try:
