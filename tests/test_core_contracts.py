@@ -378,7 +378,8 @@ class TestHttpResilience(unittest.TestCase):
         app = mock.Mock()
         now = time.time()
         state = {"connected": True, "down_since": now - 3600, "fallback_active": False,
-                 "connected_since": now - 700, "last_migration_ts": now - 650, "stalled": False, "app": app}
+                 "connected_since": now - 1300, "last_migration_ts": now - 1250, "stalled": False, "app": app,
+                 "stall_alert_sent": False, "last_stall_alert_ts": 0.0}
         with mock.patch.dict(collector._ws_state, state), \
              mock.patch.object(collector, "_notify_tg"), \
              mock.patch.object(collector, "fetch_geckoterminal_pumpswap_fallback", return_value=0) as gecko, \
@@ -942,6 +943,7 @@ class TestCollectorData(unittest.TestCase):
 
         m_pf = "MintPumpFunCurve111111111111111111111111111"
         m_md = "MintMeteoraDbc11111111111111111111111111111"
+        m_bonk = "MintExternalBonk11111111111111111111111bonk"
         m_ps = "MintPumpSwapReal111111111111111111111111111"
         m_existing = "MintExistingGrad111111111111111111111111111"
         self._token(m_existing, source="pumpfun_grad")
@@ -952,6 +954,7 @@ class TestCollectorData(unittest.TestCase):
                 _pool("pumpfun", m_pf),
                 _pool("meteoradbc", m_md),
                 _pool("raydium-clmm", m_md),
+                _pool("pumpswap", m_bonk),
                 _pool("pumpswap", m_ps),
                 _pool("pumpswap", m_existing),
             ]
@@ -977,11 +980,17 @@ class TestCollectorData(unittest.TestCase):
         self.assertIsNone(self._row(m_pf, "source"))
         self.assertIsNone(self._row(m_md, "source"))
 
-    def test_ws_stall_alert_distinguishes_silence_from_disconnect(self) -> None:
+    def test_ws_stall_adaptive_threshold_cooldown_and_disconnect_bypass(self) -> None:
         now = time.time()
+        # 1) Adaptive threshold: 900s when grads_1h >= 20, 1200s when grads_1h < 20
+        self.assertEqual(self.col._effective_ws_stall_sec(25), 900)
+        self.assertEqual(self.col._effective_ws_stall_sec(15), 1200)
+
+        # At 1000s quiet: low-activity (0 grads/h in empty DB) must NOT trigger stall yet
         with mock.patch.dict(self.col._ws_state, {
             "connected": True, "stalled": False, "fallback_active": False,
-            "connected_since": now - 700, "last_migration_ts": now - 700, "down_since": now, "app": None,
+            "connected_since": now - 1000, "last_migration_ts": now - 1000, "down_since": now, "app": None,
+            "stall_alert_sent": False, "last_stall_alert_ts": 0.0,
         }), \
              mock.patch.object(self.col, "_notify_tg") as notify, \
              mock.patch.object(self.col, "fetch_geckoterminal_pumpswap_fallback", return_value=0), \
@@ -989,10 +998,52 @@ class TestCollectorData(unittest.TestCase):
              mock.patch.object(self.col, "update_boost_flags", return_value=0), \
              mock.patch.object(self.col, "run_rugcheck_t0", return_value=0):
             self.col.collect_cycle(self.conn)
-        notify.assert_called_once()
-        msg = notify.call_args.args[0]
-        self.assertIn("silenzioso", msg)
-        self.assertNotIn("502/disconnesso", msg)
+            self.assertFalse(self.col._ws_state["stalled"])
+            notify.assert_not_called()
+
+        # At 1250s quiet: triggers stall, sends TG alert (>1200s) and recovery when migration arrives
+        with mock.patch.dict(self.col._ws_state, {
+            "connected": True, "stalled": False, "fallback_active": False,
+            "connected_since": now - 1250, "last_migration_ts": now - 1250, "down_since": now, "app": None,
+            "stall_alert_sent": False, "last_stall_alert_ts": 0.0,
+        }), \
+             mock.patch.object(self.col, "_notify_tg") as notify, \
+             mock.patch.object(self.col, "fetch_geckoterminal_pumpswap_fallback", return_value=0), \
+             mock.patch.object(self.col, "fetch_latest_solana_tokens", return_value=[]), \
+             mock.patch.object(self.col, "update_boost_flags", return_value=0), \
+             mock.patch.object(self.col, "run_rugcheck_t0", return_value=0):
+            self.col.collect_cycle(self.conn)
+            self.assertTrue(self.col._ws_state["stalled"])
+            self.assertTrue(self.col._ws_state["stall_alert_sent"])
+            self.assertIn("silenzioso (&gt;1200s)", notify.call_args.args[0])
+            self.assertNotIn("502/disconnesso", notify.call_args.args[0])
+            # Recovery sends green alert because warning was sent
+            self.col._note_migration("MintRecover1111111111111111111111111111111")
+            self.assertEqual(notify.call_count, 2)
+            self.assertIn("ripristinato", notify.call_args.args[0])
+
+            # 2) Second stall within 7200s cooldown: still activates fallback, but suppresses both ⚠️ and 🟢 TG alerts
+            self.col._ws_state.update(
+                connected=True, stalled=False, fallback_active=False,
+                connected_since=now - 1300, last_migration_ts=now - 1300,
+            )
+            self.col.collect_cycle(self.conn)
+            self.assertTrue(self.col._ws_state["stalled"] and self.col._ws_state["fallback_active"])
+            self.assertFalse(self.col._ws_state["stall_alert_sent"])
+            self.assertEqual(notify.call_count, 2)  # suppressed
+            self.col._note_migration("MintRecover2222222222222222222222222222222")
+            self.assertEqual(notify.call_count, 2)  # no orphan recovery alert
+
+            # 3) Real disconnect/502 bypasses the silence cooldown and notifies immediately
+            self.col._ws_state.update(
+                connected=False, stalled=False, fallback_active=False,
+                down_since=now - 120,
+            )
+            self.col.collect_cycle(self.conn)
+            self.assertEqual(notify.call_count, 3)
+            self.assertIn("502/disconnesso", notify.call_args.args[0])
+        while not self.col.migration_queue.empty():
+            self.col.migration_queue.get_nowait()
 
 
 class TestPaperTraderOps(unittest.TestCase):

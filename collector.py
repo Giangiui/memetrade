@@ -40,7 +40,10 @@ GECKO_FALLBACK_SOURCE = "gecko_fallback_pumpswap"
 GECKO_FB_MIN_INTERVAL_SEC = 40
 GECKO_FB_ERR_BACKOFF_MAX_SEC = 120
 WS_FALLBACK_AFTER_SEC = 60
-WS_STALL_SEC = 600                  # connesso ma 0 migrazioni per 10 minuti -> WS considerato bloccato
+WS_STALL_SEC = 900                  # soglia base silenzio WS: 15 minuti
+WS_STALL_LOW_ACTIVITY_SEC = 1200    # soglia ore morte/festive (<20 pumpfun_grad/h): 20 minuti
+WS_LOW_ACTIVITY_GRADS_1H = 20
+WS_STALL_ALERT_COOLDOWN_SEC = 7200  # cooldown 2h per alert Telegram di solo silenzio WS
 DEX_MISS_DEAD = 3                   # token >= 30m assente da DexScreener per 3 snapshot consecutivi -> dead
 SKIP_MINTS = {
     "So11111111111111111111111111111111111111112",
@@ -54,8 +57,28 @@ migration_queue = queue.Queue()
 _ws_state = {
     "connected": False, "down_since": time.time(), "fallback_active": False,
     "connected_since": 0.0, "last_migration_ts": 0.0, "stalled": False, "app": None,
+    "stall_alert_sent": False, "last_stall_alert_ts": 0.0, "stall_threshold_sec": WS_STALL_SEC,
 }
 _gecko_fb_state = {"next_ts": 0.0, "fails": 0}
+
+
+def _recent_grads_1h(conn, now_ts: float) -> int | None:
+    if conn is None:
+        return None
+    try:
+        lo_iso = datetime.fromtimestamp(now_ts - 3600.0, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        return int(conn.execute(
+            "SELECT COUNT(*) FROM tokens WHERE source = 'pumpfun_grad' AND first_seen_utc >= ?",
+            (lo_iso,),
+        ).fetchone()[0])
+    except Exception:
+        return None
+
+
+def _effective_ws_stall_sec(grads_1h: int | None) -> int:
+    if grads_1h is not None and grads_1h < WS_LOW_ACTIVITY_GRADS_1H:
+        return WS_STALL_LOW_ACTIVITY_SEC
+    return WS_STALL_SEC
 
 
 def _note_migration(mint: str) -> None:
@@ -63,21 +86,30 @@ def _note_migration(mint: str) -> None:
     migration_queue.put((mint, "pumpfun_grad"))
     _ws_state["last_migration_ts"] = time.time()
     if _ws_state["stalled"]:
+        was_alerted = bool(_ws_state.get("stall_alert_sent"))
         _ws_state["stalled"] = False
         _ws_state["fallback_active"] = False
+        _ws_state["stall_alert_sent"] = False
         _gecko_fb_state.update(next_ts=0.0, fails=0)
-        _notify_tg("🟢 <b>PumpPortal WS ripristinato</b>: migrazioni di nuovo in arrivo.\nFallback GeckoTerminal disattivato.")
+        if was_alerted:
+            _notify_tg("🟢 <b>PumpPortal WS ripristinato</b>: migrazioni di nuovo in arrivo.\nFallback GeckoTerminal disattivato.")
 
 
-def _check_ws_stall(now: float) -> None:
-    """Connected but silent for WS_STALL_SEC: force a reconnect and use the fallback meanwhile."""
+def _check_ws_stall(now: float, grads_1h: int | None = None) -> None:
+    """Connected but silent for effective stall threshold (900s base, 1200s if <20 grads/h):
+    force a reconnect and use the fallback meanwhile."""
     if not _ws_state["connected"]:
         return
+    thresh = _effective_ws_stall_sec(grads_1h)
     quiet_sec = now - max(_ws_state["last_migration_ts"], _ws_state["connected_since"])
-    if quiet_sec < WS_STALL_SEC:
+    if quiet_sec < thresh:
         return
-    logging.warning("PumpPortal WS connesso ma muto da %ds: riconnessione forzata + fallback", int(quiet_sec))
+    logging.warning(
+        "PumpPortal WS connesso ma muto da %ds (soglia=%ds, grads_1h=%s): riconnessione forzata + fallback",
+        int(quiet_sec), thresh, grads_1h,
+    )
     _ws_state["stalled"] = True
+    _ws_state["stall_threshold_sec"] = thresh
     _ws_state["connected"] = False
     _ws_state["down_since"] = now - WS_FALLBACK_AFTER_SEC
     app = _ws_state.get("app")
@@ -163,7 +195,7 @@ def parse_geckoterminal_pumpswap_mints(payload: dict | None) -> list[str]:
         base_id = ((rel.get("base_token") or {}).get("data") or {}).get("id") or ""
         if base_id.startswith("solana_"):
             mint = base_id[len("solana_"):]
-            if len(mint) >= 32 and mint not in SKIP_MINTS and mint not in seen:
+            if len(mint) >= 32 and mint not in SKIP_MINTS and not mint.lower().endswith("bonk") and mint not in seen:
                 seen.add(mint)
                 mints.append(mint)
     return mints
@@ -784,17 +816,24 @@ def collect_cycle(conn):
     now_ts = int(now_dt.timestamp())
 
     # 1. Controllo stato PumpPortal WS + fallback GeckoTerminal + alert immediato
-    _check_ws_stall(time.time())
+    now_wall = time.time()
+    _check_ws_stall(now_wall, grads_1h=_recent_grads_1h(conn, now_wall))
     if not _ws_state["connected"] or _ws_state["stalled"]:
-        down_sec = time.time() - _ws_state["down_since"]
+        down_sec = now_wall - _ws_state["down_since"]
         if down_sec >= WS_FALLBACK_AFTER_SEC:
             if not _ws_state["fallback_active"]:
                 _ws_state["fallback_active"] = True
                 if _ws_state["stalled"]:
-                    _notify_tg(
-                        f"⚠️ <b>PumpPortal WS silenzioso (&gt;{WS_STALL_SEC}s)</b>: connesso ma 0 migrazioni.\n"
-                        "Riconnessione forzata + fallback automatico <b>GeckoTerminal (PumpSwap)</b>."
-                    )
+                    if (now_wall - float(_ws_state.get("last_stall_alert_ts") or 0.0)) >= WS_STALL_ALERT_COOLDOWN_SEC:
+                        _ws_state["last_stall_alert_ts"] = now_wall
+                        _ws_state["stall_alert_sent"] = True
+                        thresh = int(_ws_state.get("stall_threshold_sec") or WS_STALL_SEC)
+                        _notify_tg(
+                            f"⚠️ <b>PumpPortal WS silenzioso (&gt;{thresh}s)</b>: connesso ma 0 migrazioni.\n"
+                            "Riconnessione forzata + fallback automatico <b>GeckoTerminal (PumpSwap)</b>."
+                        )
+                    else:
+                        _ws_state["stall_alert_sent"] = False
                 else:
                     _notify_tg(
                         "⚠️ <b>PumpPortal WS down</b> (502/disconnesso).\n"
