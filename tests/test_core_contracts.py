@@ -474,7 +474,19 @@ class TestAlphaRacesAndExits(unittest.TestCase):
         return apw, pconn
 
     def test_veritas_call_waits_for_metadata(self) -> None:
+        from datetime import datetime, timezone
         apw, pconn = self._paper()
+        now_ts = time.time()
+        meme_db = os.path.join(os.path.dirname(apw.CALLS_DB), "meme_ver_meta.db")
+        mconn = sqlite3.connect(meme_db)
+        mconn.execute("CREATE TABLE tokens (token_address TEXT PRIMARY KEY, source TEXT, first_seen_utc TEXT, curve_duration_sec REAL)")
+        mconn.execute(
+            "INSERT INTO tokens VALUES ('MintV', 'pumpfun_grad', ?, 120.0)",
+            (datetime.fromtimestamp(now_ts - 60.0, tz=timezone.utc).isoformat(),),
+        )
+        mconn.commit()
+        mconn.close()
+
         cconn = sqlite3.connect(apw.CALLS_DB)
         cconn.execute(
             "CREATE TABLE calls (id INTEGER PRIMARY KEY, call_ts REAL, sender_id INTEGER, sender_username TEXT, "
@@ -484,23 +496,25 @@ class TestAlphaRacesAndExits(unittest.TestCase):
         )
         cconn.execute(
             "INSERT INTO calls VALUES (1, ?, 7, 'veritas', 0, 'MintV', 'V', 'pumpswap', 1, 1000, 1.0, 15000, 30000, 5, "
-            "NULL, NULL, NULL, 0)", (time.time(),)
+            "NULL, NULL, NULL, 0)", (now_ts,)
         )
         cconn.commit()
         apw.set_meta(pconn, "last_call_id", "0")
 
-        apw.poll_new_calls(pconn)
-        self.assertEqual(apw.get_meta(pconn, "last_call_id"), "0")
-        self.assertEqual(pconn.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 0)
+        with mock.patch.object(apw, "MEMECOINS_DB", meme_db), \
+             mock.patch.object(apw, "fetch_live_vl", return_value=1.5):
+            apw.poll_new_calls(pconn)
+            self.assertEqual(apw.get_meta(pconn, "last_call_id"), "0")
+            self.assertEqual(pconn.execute("SELECT COUNT(*) FROM positions").fetchone()[0], 0)
 
-        # Veritas' edit lands: the call qualifies for PTP and the clean wallets
-        cconn.execute("UPDATE calls SET ver_top10=10, ver_bundler=5, ver_dev_linked=0 WHERE id=1")
-        cconn.commit()
-        cconn.close()
-        apw.poll_new_calls(pconn)
+            # Veritas' edit lands: only W_VERITAS_V3 opens (old Veritas wallets are archived)
+            cconn.execute("UPDATE calls SET ver_top10=10, ver_bundler=5, ver_dev_linked=0 WHERE id=1")
+            cconn.commit()
+            cconn.close()
+            apw.poll_new_calls(pconn)
         self.assertEqual(apw.get_meta(pconn, "last_call_id"), "1")
         wallets = {r[0] for r in pconn.execute("SELECT wallet FROM positions")}
-        self.assertEqual(wallets, {"W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"})
+        self.assertEqual(wallets, {"W_VERITAS_V3"})
 
     def _open_snow(self, pconn, age_sec: float, last_mult: float) -> int:
         cur = pconn.execute(

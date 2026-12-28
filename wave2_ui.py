@@ -168,7 +168,7 @@ def build_w2_wallet_message() -> str:
     r_arc, p_arc = _fmt_group(arc_w)
 
     lines = [
-        "💼 <b>PORTAFOGLI [🌊 3.4]</b>",
+        "💼 <b>PORTAFOGLI [🌊 v4]</b>",
         "",
         f"💎 <b>BREAKOUT (30m · age≤8.5m)</b> · <b>{p_brk:+.2f}€</b>",
         *r_brk,
@@ -203,10 +203,10 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
     now_hms = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%H:%M:%S")
     if not by_tok:
         if only_moonbag:
-            lines = ["🌙 <b>Nessuna Moonbag aperta [🌊 3.4]</b>", f"🕒 <i>{now_hms}</i>"]
+            lines = ["🌙 <b>Nessuna Moonbag aperta [🌊 v4]</b>", f"🕒 <i>{now_hms}</i>"]
             kb = [[{"text": "⏳ Tutte", "callback_data": "refresh_open"}, {"text": "🔄 Aggiorna", "callback_data": "open_moonbag"}]]
         else:
-            lines = ["⏳ <b>Nessuna posizione aperta [🌊 3.4]</b>", f"🕒 <i>{now_hms}</i>"]
+            lines = ["⏳ <b>Nessuna posizione aperta [🌊 v4]</b>", f"🕒 <i>{now_hms}</i>"]
             mb_lbl = f"🌙 Moonbag ({mb_count})" if mb_count > 0 else "🌙 Moonbag"
             kb = [[{"text": mb_lbl, "callback_data": "open_moonbag"}, {"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}]]
         return NL.join(lines), {"inline_keyboard": kb}
@@ -248,7 +248,8 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
 
             wk = w["key"]
             if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
-                extra = f" (SL-25% {w.get('be_tag', 'BE_50')})"
+                sh_tag = " · Shadow" if w.get("shadow_delay") else ""
+                extra = f" (SL-25% {w.get('be_tag', 'BE_50')}{sh_tag})"
             elif w.get("moonbag"):
                 mb_s = "TR35@200% 6h" if w.get("mb_trail") else "6h"
                 extra = f" [MB75✓ inc {real_eur:.2f}€] ({mb_s})" if p.get("t1_done") else " (SL-20% TR25 MB+)"
@@ -276,7 +277,7 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
         ]
         tok_blocks.append(blk)
 
-    hdr_lbl = "🌙 <b>MOONBAG APERTE [🌊 3.4]</b>" if only_moonbag else "⏳ <b>APERTE [🌊 3.4]</b>"
+    hdr_lbl = "🌙 <b>MOONBAG APERTE [🌊 v4]</b>" if only_moonbag else "⏳ <b>APERTE [🌊 v4]</b>"
     lines = [f"{hdr_lbl} · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
     for blk in tok_blocks:
         lines.extend(blk)
@@ -319,12 +320,12 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         d_lbl = datetime.strptime(day_filter, "%Y-%m-%d").strftime("%d/%m")
         now_hm = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%H:%M")
         if day_filter == today_str:
-            title = f"📊 <b>OGGI {d_lbl} [🌊 3.4]</b> · {now_hm}"
+            title = f"📊 <b>OGGI {d_lbl} [🌊 v4]</b> · {now_hm}"
         else:
-            title = f"📊 <b>GIORNO {d_lbl} [🌊 3.4]</b>"
+            title = f"📊 <b>GIORNO {d_lbl} [🌊 v4]</b>"
     else:
         d_start = d_end = None
-        title = f"📊 <b>STATISTICHE [🌊 3.4]</b> · {now_str}"
+        title = f"📊 <b>STATISTICHE [🌊 v4]</b> · {now_str}"
 
     families = [
         ("breakout", "📈 <b>Breakout</b>"),
@@ -511,8 +512,9 @@ def _match_pair_trades(cl_a: list[dict], cl_b: list[dict], max_dt_sec: float = 1
 
 _CMP_TAGS = {
     "B1": "Core", "B2": "Clean", "B3": "BE35", "B4": "Core No-AM", "B5": "Clean No-AM", "B6": "VarSize",
-    "C1": "Conf+3m", "K1": "Young", "K2": "Combo DP+B",
-    "F1": "3.4 15m", "F2": "3.4 NoAge", "F3": "3.4 MB35", "F4": "3.4 NoVer",
+    "B5_REAL": "Shadow Cap3%",
+    "C1": "Conf+3m", "K1": "Young", "K2": "Combo DP+B", "K2_CURVE120": "Curve≥120s",
+    "F1": "3.4 15m", "F2": "3.4 NoAge", "F2_V4": "V4 15m", "F3": "3.4 MB35", "F4": "3.4 NoVer",
 }
 
 
@@ -538,13 +540,13 @@ def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
     wdata = {w["key"]: _load_wallet_data(w["db"]) for w in WALLETS}
     now_hm = datetime.fromtimestamp(time.time(), tz=ROME_TZ).strftime("%H:%M")
 
-    lines = [f"⚖️ <b>CONFRONTO A/B [🌊 3.4]</b> · {now_hm}"]
+    lines = [f"⚖️ <b>CONFRONTO A/B [🌊 v4]</b> · {now_hm}"]
 
-    # 1. BREAKOUT
+    # 1. BREAKOUT (attivi)
     lines.append("")
     lines.append("💎 <b>BREAKOUT</b> · 30m (age≤8.5m)")
-    for wk in ("B1", "B2", "B3", "B4", "B5", "B6"):
-        if wk in wmap:
+    for wk in ("B1", "B2", "B5", "B6", "B5_REAL"):
+        if wk in wmap and wmap[wk].get("active", True):
             lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
     if "B1" in wdata and "B2" in wdata:
         p12 = _match_pair_trades(wdata["B1"]["closed"], wdata["B2"]["closed"])
@@ -552,48 +554,36 @@ def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
             d12 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in p12)
             only_b1 = [p for p in wdata["B1"]["closed"] if p["id"] not in {a["id"] for a, _ in p12}]
             lines.append(f"↳ <i>B2 vs B1</i> ({len(p12)}t): <b>Δ {d12:+.2f}€</b> · scartati {len(only_b1)}t ({sum(p['pnl_eur'] for p in only_b1):+.2f}€)")
-    if "B2" in wdata and "B3" in wdata:
-        p23 = _match_pair_trades(wdata["B2"]["closed"], wdata["B3"]["closed"])
-        if p23:
-            d23 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in p23)
-            lines.append(f"↳ <i>B3 vs B2</i> ({len(p23)}t): <b>Δ B3 {d23:+.2f}€</b>")
+    if "B5" in wdata and "B5_REAL" in wdata:
+        p5r = _match_pair_trades(wdata["B5"]["closed"], wdata["B5_REAL"]["closed"])
+        if p5r:
+            d5r = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in p5r)
+            lines.append(f"↳ <i>B5_REAL vs B5</i> ({len(p5r)}t): <b>Δ {d5r:+.2f}€</b>")
 
-    # 2. CONFIRM
-    if "C1" in wmap:
-        lines.append("")
-        lines.append("🔎 <b>CONFIRM</b> · 30m (conf +3m)")
-        lines.append(_wallet_summary_line(wmap["C1"], wdata["C1"]))
-        if "B2" in wdata:
-            p2c = _match_pair_trades(wdata["B2"]["closed"], wdata["C1"]["closed"], max_dt_sec=360.0)
-            if p2c:
-                d2c = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in p2c)
-                lines.append(f"↳ <i>C1 vs B2</i> ({len(p2c)}t): <b>Δ C1 {d2c:+.2f}€</b>")
-
-    # 2b. BOOST
-    if any(k in wmap for k in ("K1", "K2")):
+    # 2. BOOST (attivi)
+    if any(k in wmap and wmap[k].get("active", True) for k in ("K1", "K2", "K2_CURVE120")):
         lines.append("")
         lines.append("🚀 <b>BOOST</b> · 30m (Young / Combo)")
-        for wk in ("K1", "K2"):
-            if wk in wmap:
+        for wk in ("K1", "K2", "K2_CURVE120"):
+            if wk in wmap and wmap[wk].get("active", True):
                 lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
+        if "K2" in wdata and "K2_CURVE120" in wdata:
+            pk2 = _match_pair_trades(wdata["K2"]["closed"], wdata["K2_CURVE120"]["closed"])
+            if pk2:
+                dk2 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in pk2)
+                lines.append(f"↳ <i>K2_CURVE120 vs K2</i> ({len(pk2)}t): <b>Δ {dk2:+.2f}€</b>")
 
-    # 3. FRENZY
+    # 3. FRENZY (attivi)
     lines.append("")
     lines.append("🔥 <b>FRENZY</b> · 15m / MB 6h")
-    for wk in ("F1", "F3", "F4", "F2"):
-        if wk in wmap:
+    for wk in ("F2", "F2_V4"):
+        if wk in wmap and wmap[wk].get("active", True):
             lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
-    if "F1" in wdata and "F3" in wdata:
-        p13 = _match_pair_trades(wdata["F1"]["closed"], wdata["F3"]["closed"])
-        if p13:
-            t1 = sum(a["pnl_eur"] for a, _ in p13)
-            t3 = sum(b["pnl_eur"] for _, b in p13)
-            lines.append(f"↳ <i>F3 vs F1</i> ({len(p13)}t): <b>Δ F3 {t3 - t1:+.2f}€</b> ({t3:+.2f}€ vs {t1:+.2f}€)")
-    if "F3" in wdata and "F4" in wdata:
-        p34 = _match_pair_trades(wdata["F3"]["closed"], wdata["F4"]["closed"])
-        if p34:
-            d34 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in p34)
-            lines.append(f"↳ <i>F4 vs F3</i> ({len(p34)}t): <b>Δ F4 {d34:+.2f}€</b>")
+    if "F2" in wdata and "F2_V4" in wdata:
+        pf2 = _match_pair_trades(wdata["F2"]["closed"], wdata["F2_V4"]["closed"])
+        if pf2:
+            df2 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in pf2)
+            lines.append(f"↳ <i>F2_V4 vs F2</i> ({len(pf2)}t): <b>Δ {df2:+.2f}€</b>")
 
     # 4. Archivio compatto
     arc_parts = []

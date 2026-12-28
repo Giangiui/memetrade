@@ -29,7 +29,9 @@ VER_META_WAIT_SEC = 60.0  # wait this long after the call for Veritas' edit with
 TIME_EXIT_GRACE_SEC = 600.0
 LOOP_SLEEP_SEC = 4.0  # per-position gaps (12s fast poll, 60-120s otherwise) decide when a quote is due  # time exits retry a failed quote this long before using last_mult
 
-WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF", "W_VERITAS", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST")
+EXCLUDED_MEME_SOURCES = frozenset(("gecko_fallback_pumpswap", "gecko_fallback_polluted"))
+
+WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF", "W_VERITAS", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_VERITAS_V3")
 
 
 def log(msg: str):
@@ -116,6 +118,44 @@ def get_grads_1h(ts_sec: float):
     except Exception as exc:
         log(f"ERR get_grads_1h: {exc}")
         return None
+
+
+def get_token_pit_curve(mint: str, call_ts: float) -> tuple[bool, float | None]:
+    """Point-in-time check in memecoins.db.tokens (strictly read-only):
+    True iff mint is present with source not in GeckoTerminal fallbacks and first_seen_utc <= call_ts,
+    plus its curve_duration_sec (or None)."""
+    if not mint or not os.path.exists(MEMECOINS_DB):
+        return False, None
+    mc: sqlite3.Connection | None = None
+    try:
+        mc = sqlite3.connect(f"file:{MEMECOINS_DB}?mode=ro", uri=True, timeout=3)
+        mc.execute("PRAGMA query_only = ON")
+        cols = {r[1] for r in mc.execute("PRAGMA table_info(tokens)").fetchall()}
+        curve_sel = "curve_duration_sec" if "curve_duration_sec" in cols else "NULL AS curve_duration_sec"
+        row = mc.execute(
+            f"SELECT first_seen_utc, source, {curve_sel} FROM tokens WHERE token_address = ? LIMIT 1",
+            (mint,),
+        ).fetchone()
+        if not row:
+            return False, None
+        first_seen_utc, src, curve_dur = row
+        if str(src or "") in EXCLUDED_MEME_SOURCES:
+            return False, None
+        if not first_seen_utc:
+            return False, None
+        f_ts = pt.parse_ts(first_seen_utc)
+        if f_ts <= 0.0 or f_ts > float(call_ts):
+            return False, None
+        return True, (float(curve_dur) if curve_dur is not None else None)
+    except Exception as exc:
+        log(f"ERR get_token_pit_curve {mint[:8]}: {exc}")
+        return False, None
+    finally:
+        if mc is not None:
+            try:
+                mc.close()
+            except Exception:
+                pass
 
 
 def calc_jup_rt_spread_pct(mint: str, tok_raw: int):
@@ -315,6 +355,7 @@ def poll_new_calls(pconn: sqlite3.Connection):
         if (
             r["sender_username"] == "veritas"
             and ((r["ver_top10"] if "ver_top10" in r.keys() else None) is None
+                 or (r["ver_bundler"] if "ver_bundler" in r.keys() else None) is None
                  or (r["ver_dev_linked"] if "ver_dev_linked" in r.keys() else None) is None)
             and (time.time() - float(r["call_ts"])) < VER_META_WAIT_SEC
         ):
@@ -379,27 +420,23 @@ def poll_new_calls(pconn: sqlite3.Connection):
                 continue
             target_wallets = tuple(tw)
         elif is_veritas:
-            vt10 = r["ver_top10"] if "ver_top10" in r.keys() else None
+            # W_VERITAS_PTP / CLEAN / BE / FAST archiviati; unico wallet attivo: W_VERITAS_V3
             vbnd = r["ver_bundler"] if "ver_bundler" in r.keys() else None
-            vdvl = r["ver_dev_linked"] if "ver_dev_linked" in r.keys() else None
-            vtax = r["ver_tax"] if "ver_tax" in r.keys() else 0
-            vdex = (r["dex"] or "").lower()
-            if vtax == 1 or liq < 10000.0 or not (20000.0 <= mc <= 100000.0):
-                continue
             if imp is None or float(imp) <= 0.0 or float(imp) > 3.0:
                 if imp is not None and 3.0 < float(imp) <= 5.0:
                     _record_alpha_near_miss("VERITAS", "IMP_3_TO_5", r, grads_1h=get_grads_1h(float(r["call_ts"])))
                 continue
-            if (vt10 is not None and float(vt10) > 25.0) or (vdvl is not None and float(vdvl) > 5.0):
+            if vbnd is None or float(vbnd) > 20.0:
                 continue
-            is_ver_clean = (
-                vdex == "pumpswap"
-                and liq < 25000.0
-                and vt10 is not None and float(vt10) <= 25.0
-                and vbnd is not None and float(vbnd) <= 20.0
-                and vdvl is not None and float(vdvl) == 0.0
-            )
-            target_wallets = ("W_VERITAS_PTP",) + (("W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST") if is_ver_clean else ())
+            in_db, curve_sec = get_token_pit_curve(r["mint"], float(r["call_ts"]))
+            if not in_db or curve_sec is None or curve_sec < 90.0:
+                continue
+            entry_vl = fetch_live_vl(r["mint"])
+            if entry_vl is None and "entry_vol5" in r.keys() and r["entry_vol5"] is not None and liq > 0.0:
+                entry_vl = round(float(r["entry_vol5"]) / liq, 4)
+            if entry_vl is None or float(entry_vl) >= 4.0:
+                continue
+            target_wallets = ("W_VERITAS_V3",)
         else:
             if imp is None or float(imp) <= 0.0 or float(imp) > MAX_IMPACT_PCT:
                 continue
@@ -476,10 +513,15 @@ def check_open_positions(pconn: sqlite3.Connection):
             _tp_t, _hlim = (2.5 if _tp2d else (2.0 if _tp1d else 1.5)), 7200
         elif _w in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"):
             _tp_t, _hlim = (4.0 if _tp1d else 2.0), 14400
+        elif _w == "W_VERITAS_V3":
+            _tp_t, _hlim = 2.0, (21600 if _tp1d else 1800)
         else:
             _tp_t, _hlim = TP_MULT, MAX_HOLD_SEC
         _near = ((_lm or 0.0) >= (_tp_t * 0.8))
-        _gap = 12.0 if (_be_armed or _near or _tp1d or _tp2d) else (60.0 if _age < 10800 else 120.0)
+        if _w == "W_VERITAS_V3":
+            _gap = 12.0 if (_near or _tp1d) else 30.0
+        else:
+            _gap = 12.0 if (_be_armed or _near or _tp1d or _tp2d) else (60.0 if _age < 10800 else 120.0)
         if _age >= _hlim or (now_ts - (_lchk or 0.0)) >= _gap:
             due_keys.add((_mint, int(_traw)))
 
@@ -491,6 +533,7 @@ def check_open_positions(pconn: sqlite3.Connection):
         is_snow_pro25 = (wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"))
         is_ver_base = (wallet == "W_VERITAS")
         is_ver_ptp = (wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"))
+        is_ver_v3 = (wallet == "W_VERITAS_V3")
         be_armed = (wallet in ("W_ALPHA_BE", "W_SNOW_BE") and (peak_m or 1.0) >= BE_ARM_MULT)
         if is_snow_w or is_ver_base:
             tp_target = 2.5
@@ -507,6 +550,9 @@ def check_open_positions(pconn: sqlite3.Connection):
         elif is_ver_ptp:
             tp_target = 4.0 if tp1_done else 2.0
             hold_limit = 14400
+        elif is_ver_v3:
+            tp_target = 2.0
+            hold_limit = 21600 if tp1_done else 1800
         else:
             tp_target = TP_MULT
             hold_limit = MAX_HOLD_SEC
@@ -664,6 +710,29 @@ def check_open_positions(pconn: sqlite3.Connection):
             elif age_sec >= 14400:
                 exit_reason = "TP1_TIME4H" if tp1_done else "TIME_4H"
                 exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - hold_limit)
+        elif wallet == "W_VERITAS_V3":
+            # NO SL_25: 100% TIME_30M se non tocca >=2.0x entro 30m;
+            # se tocca >=2.0x entro 30m: vendi 55% (TP1_HM_2X) e porta 45% in TRAIL_30 (-30% dal picco) fino a TIME_6H.
+            if not tp1_done and mult is not None and mult >= 2.0 and age_sec <= 1800:
+                tp1_done = 1
+                tp1_mult = round(mult, 4)
+                realized_eur = round((mult - 1.0) * (SIZE_EUR * 0.55), 2)
+                pconn.execute(
+                    "UPDATE positions SET tp1_done=1, tp1_mult=?, realized_eur=?, peak_mult=?, trough_mult=?, last_mult=?, last_check_ts=? WHERE id=?",
+                    (tp1_mult, realized_eur, round(peak_m, 4), round(trough_m, 4), round(mult, 4), now_ts, pid),
+                )
+                pconn.commit()
+                log(f"PARTIAL TP1_HM_2X W_VERITAS_V3 | {sym} | 55% @ {mult:.2f}x (realized {realized_eur:+.2f}€)")
+                continue
+            elif not tp1_done and age_sec >= 1800:
+                exit_reason = "TIME_30M"
+                exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - 1800)
+            elif tp1_done and mult is not None and peak_m > 0 and mult <= peak_m * 0.70:
+                exit_reason = "TP1_HM_TRAIL_30"
+                exit_mult = mult
+            elif tp1_done and age_sec >= 21600:
+                exit_reason = "TP1_HM_TIME_6H"
+                exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - 21600)
         else:
             if mult is not None and mult >= TP_MULT:
                 exit_reason = "TP_5X"
@@ -679,7 +748,9 @@ def check_open_positions(pconn: sqlite3.Connection):
             exit_reason = None  # time exit without a usable quote yet: retry at the next check
 
         if exit_reason:
-            if wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_SNOW_PTP") and tp1_done:
+            if wallet == "W_VERITAS_V3" and tp1_done:
+                pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * 0.45)
+            elif wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_SNOW_PTP") and tp1_done:
                 pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * 0.5)
             elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
                 rem_frac = 0.3 if tp2_done else (0.6 if tp1_done else 1.0)
@@ -718,7 +789,7 @@ def check_open_positions(pconn: sqlite3.Connection):
 
 def main():
     pconn = init_paper_db()
-    log("Alpha Paper Wallets avviati: W_SNOW (S70_20/25/GH25, T18_GH25/CONF) + W_VERITAS (PTP/CLEAN/BE/FAST) | 10€")
+    log("Alpha Paper Wallets avviati: W_SNOW (S70_20/25/GH25, T18_GH25/CONF) + W_VERITAS_V3 (V3_TIME30 + Curve>=90s) | 10€")
     while True:
         for step in (poll_new_calls, check_open_positions):
             try:

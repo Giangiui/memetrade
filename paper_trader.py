@@ -1923,7 +1923,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     f"• alpha_paper_wallet.py: {_proc_status('alpha_paper_wallet.py')}{_proc_uptime('alpha_paper_wallet.py')}\n"
                     f"──────────\n"
                     f"🗄️ <b>Database</b>\n"
-                    f"• <b>🌊 3.4</b>: {_wave2_dbs_info()}\n"
+                    f"• <b>🌊 v4</b>: {_wave2_dbs_info()}\n"
                     f"• <b>Tick 🌊 3.4</b>: {_ticks_db_info()}\n"
                     f"• <b>Alpha Calls</b>: {alpha_db_str}\n"
                     f"• <b>memecoins.db</b>: {_last_snap_info(SOURCE_DB, schema)}\n"
@@ -1954,7 +1954,34 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram("📦 Creazione backup di codici e database in corso...")
                 threading.Thread(target=run_backup_task, kwargs={"is_auto": False}, daemon=True).start()
             elif text in ("/help", "help", "/aiuto", "aiuto"):
-                help_msg = chr(10).join(['<b>🌊 3.4 — STRATEGIE IN USO</b>', '──────────', '<b>🛡️ Base comune (10€ fissi · Latenza 3s)</b>', '• Round-trip anti-honeypot + conferma Jupiter sugli stop', '• Capitale iniziale: 1000€/wallet (B6 size variabile)', '', '<b>💎 Breakout (30m · Age ≤ 8.5m · M/F OK · Liq $25k–$60k · AvgTx ≤ $300 · SL -25% · BE +50%→+5%)</b>', '💎 <b>B1 [Core]</b> — N1 + filtri base', '🛡️ <b>B2 [Clean]</b> — B1 + VL ≥ 1x · BuyR ≤ 85%', '⚡ <b>B3 [BE35]</b> — B2 · BE +35%→+10%', '🌌 <b>B4 [Core No-AM]</b> — B1 · stop 06–12 IT', '🦉 <b>B5 [Clean No-AM]</b> — B2 · stop 06–12 IT', '⚖️ <b>B6 [VarSize]</b> — B2 · 5€ (06–12 IT) · 10€ (VL&lt;2x) · 15€ (VL≥2x)', '', '<b>🔎 Confirm &amp; 🚀 Boost (30m · SL -25% · BE +50%→+5%)</b>', '🔎 <b>C1 [Conf +3m]</b> — Da B2, entra a +3m se Px ≥ +5% · Liq ≥ $25k · BR 60–85%', '🚀 <b>K1 [Boost Young]</b> — Boost ≤ 2m · M/F · Age ≤ 15m · Liq ≥ $20k · BR ≥ 55%', '💥 <b>K2 [Combo DP+Boost]</b> — DP + Boost ≤ 3m · M/F · Liq ≥ $20k · BR ≥ 55%', '', '<b>🔥 Frenzy 3.4 (15m / MB 6h · SL -20% · Liq ≥ $15k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $30–$120 · BR 55–75% · MC ≤ $100k · Px↑ · RC ≤ 15 strict)</b>', '🔥 <b>F1 [3.4 15m]</b> — Veritas (T10 ≤ 25%, Ins ≤ 5%) + Age 10–30m | TR -25%@+35%', '☄️ <b>F3 [3.4 MB35]</b> — F1 | 75% + 25% MB (TR -35%@+200%, 6h)', '🎯 <b>F2 [3.4 NoAge]</b> — F3 senza pavimento Age (≤ 30m)', '🧬 <b>F4 [3.4 NoVer]</b> — F3 senza filtro Veritas', '', '📦 <i>Archivio (pausa): F5 (Raw) · F6 (Moonbag 6h)</i>'])
+                help_msg = chr(10).join([
+                    '<b>🌊 v4 — STRATEGIE IN USO</b>',
+                    '──────────',
+                    '<b>🛡️ Base comune (10€ fissi · Latenza 3s)</b>',
+                    '• Round-trip anti-honeypot + conferma Jupiter sugli stop',
+                    '• Capitale iniziale: 1000€/wallet (B6 size variabile)',
+                    '',
+                    '<b>💎 Breakout (30m · Age ≤ 8.5m · M/F OK · Liq $25k–$60k · AvgTx ≤ $300 · SL -25% · BE +50%→+5%)</b>',
+                    '💎 <b>B1 [Core]</b> — N1 + filtri base',
+                    '🛡️ <b>B2 [Clean]</b> — B1 + VL ≥ 1x · BuyR ≤ 85%',
+                    '🦉 <b>B5 [Clean No-AM]</b> — B2 · stop 06–12 IT',
+                    '⚖️ <b>B6 [VarSize]</b> — B2 · 5€ (06–12 IT) · 10€ (VL&lt;2x) · 15€ (VL≥2x)',
+                    '🧪 <b>B5_REAL [Shadow]</b> — B5 · delayed quote ~2.7s + slippage cap +3.0%',
+                    '',
+                    '<b>🚀 Boost &amp; Combo (30m · SL -25% · BE +50%→+5%)</b>',
+                    '🚀 <b>K1 [Boost Young]</b> — Boost ≤ 2m · M/F · Age ≤ 15m · Liq ≥ $20k · BR ≥ 55%',
+                    '💥 <b>K2 [Combo DP+Boost]</b> — DP + Boost ≤ 3m · M/F · Liq ≥ $20k · BR ≥ 55%',
+                    '🧭 <b>K2_CURVE120</b> — K2 + curve_duration_sec ≥ 120s (no fallback)',
+                    '',
+                    '<b>🔥 Frenzy v4 (SL -20% · Liq ≥ $15k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $30–$120 · BR 55–75% · MC ≤ $100k · Px↑ · RC ≤ 15 strict · Veritas)</b>',
+                    '🎯 <b>F2 [NoAge]</b> — Age ≤ 30m | 75% + 25% MB (TR -35%@+200%, 6h)',
+                    '🔱 <b>F2_V4</b> — F2 · 100% TIME_15M (no MB) · 0 &lt; Imp &lt; 4% · NO SNOW_DNG ≤ 30m',
+                    '',
+                    '<b>🟣 Veritas v3 (/alpha veritas)</b>',
+                    '🟣 <b>W_VERITAS_V3</b> — in_DB PIT · Curve ≥ 90s · Bnd ≤ 20% · VL &lt; 4 · Imp ≤ 3% · No SL25 · TIME_30M o HM 55%@2x + 45% TRAIL_30 / 6h',
+                    '',
+                    '📦 <i>Archivio Wave2: B3 · B4 · C1 · F1 · F3 · F4 · F5 · F6</i>',
+                ])
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui
