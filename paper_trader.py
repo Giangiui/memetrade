@@ -1816,6 +1816,12 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         answer_callback_query(cb_id, f"Statistiche {d_arg}")
                         st_txt, st_mk = wave2_ui.build_w2_stats_message(d_arg)
                         edit_telegram_message(cb_chat_id, int(cb_msg_id), st_txt, reply_markup=st_mk)
+                    elif cb_data in ("w2_wallet:active", "w2_wallet:arch"):
+                        import wave2_ui
+                        is_arch = (cb_data == "w2_wallet:arch")
+                        answer_callback_query(cb_id, "Archivio" if is_arch else "Portafogli attivi")
+                        w_txt, w_mk = wave2_ui.build_w2_wallet_view(show_archived=is_arch)
+                        edit_telegram_message(cb_chat_id, int(cb_msg_id), w_txt, reply_markup=w_mk)
                     elif cb_data == "restart:confirm":
                         # restart_expired_60s
                         cb_msg_date = int((cb.get('message') or {}).get('date') or 0)
@@ -1933,7 +1939,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 )
             elif text in ("/wallet", "wallet", "/wallets", "wallets", "/portafogli", "portafogli"):
                 import wave2_ui
-                send_telegram(wave2_ui.build_w2_wallet_message())
+                w_txt, w_mk = wave2_ui.build_w2_wallet_view(show_archived=False)
+                send_telegram(w_txt, reply_markup=w_mk)
             elif text in ("/storico", "storico") or text.startswith(("/storico ", "storico ")):
                 import wave2_ui
                 parts = text.split(maxsplit=1)

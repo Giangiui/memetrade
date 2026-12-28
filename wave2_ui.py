@@ -122,7 +122,7 @@ def _short_label(label: str) -> str:
     return label.split()[0]
 
 
-def build_w2_wallet_message() -> str:
+def build_w2_wallet_message(show_archived: bool = False) -> str:
     now_ts = time.time()
     t_start, t_end, _ = _today_bounds(now_ts)
     tot_open = 0
@@ -156,16 +156,27 @@ def build_w2_wallet_message() -> str:
             out.append(f"{w['icon']} <b>{w['key']}</b> · <b>{tp:+.2f}€</b> | {n}t · WR {wr:.0f}% · PF {pf}{op_tag}")
         return out, g_pnl
 
+    if show_archived:
+        arc_w = [w for w in WALLETS if not w.get("active", True)]
+        r_arc, p_arc = _fmt_group(arc_w)
+        lines = [
+            f"📦 <b>ARCHIVIO PORTAFOGLI [🌊 v4]</b> · <b>{p_arc:+.2f}€</b>",
+            "<i>In pausa · solo storico (nessun nuovo ingresso)</i>",
+            "",
+            *(r_arc if r_arc else ["Nessun portafoglio archiviato."]),
+            "",
+            f"📌 Wallet archiviati: {len(arc_w)} | Open residui: {tot_open}",
+        ]
+        return NL.join(lines)
+
     brk_w = [w for w in WALLETS if w.get("category") == "BREAKOUT" and w.get("active", True)]
     cnf_w = [w for w in WALLETS if w.get("category") == "CONFIRM" and w.get("active", True)]
     bst_w = [w for w in WALLETS if w.get("category") == "BOOST" and w.get("active", True)]
     frz_w = [w for w in WALLETS if w.get("category") == "FRENZY" and w.get("active", True)]
-    arc_w = [w for w in WALLETS if not w.get("active", True)]
     r_brk, p_brk = _fmt_group(brk_w)
     r_cnf, p_cnf = _fmt_group(cnf_w)
     r_bst, p_bst = _fmt_group(bst_w)
     r_frz, p_frz = _fmt_group(frz_w)
-    r_arc, p_arc = _fmt_group(arc_w)
 
     lines = [
         "💼 <b>PORTAFOGLI [🌊 v4]</b>",
@@ -177,11 +188,28 @@ def build_w2_wallet_message() -> str:
         *([f"🚀 <b>BOOST (30m)</b> · <b>{p_bst:+.2f}€</b>", *r_bst, ""] if r_bst else []),
         f"🔥 <b>FRENZY (15m / 6h)</b> · <b>{p_frz:+.2f}€</b>",
         *r_frz,
+        "",
+        f"📌 Open: {tot_open} | Oggi: <b>{tot_today:+.2f}€</b> | Attivi: <b>{tot_active:+.2f}€</b>",
     ]
-    if r_arc:
-        lines.extend(["", f"📦 <b>ARCHIVIO (in pausa)</b> · <i>{p_arc:+.2f}€</i>", *r_arc])
-    lines.extend(["", f"📌 Open: {tot_open} | Oggi: <b>{tot_today:+.2f}€</b> | Attivi: <b>{tot_active:+.2f}€</b>"])
     return NL.join(lines)
+
+
+def build_w2_wallet_view(show_archived: bool = False) -> tuple[str, dict]:
+    txt = build_w2_wallet_message(show_archived=show_archived)
+    n_arch = sum(1 for w in WALLETS if not w.get("active", True))
+    if show_archived:
+        row = [
+            {"text": "💼 Attivi", "callback_data": "w2_wallet:active"},
+            {"text": "🔄 Aggiorna", "callback_data": "w2_wallet:arch"},
+        ]
+    elif n_arch > 0:
+        row = [
+            {"text": f"📦 Archivio ({n_arch})", "callback_data": "w2_wallet:arch"},
+            {"text": "🔄 Aggiorna", "callback_data": "w2_wallet:active"},
+        ]
+    else:
+        row = [{"text": "🔄 Aggiorna", "callback_data": "w2_wallet:active"}]
+    return txt, {"inline_keyboard": [row]}
 
 
 def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:

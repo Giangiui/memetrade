@@ -55,6 +55,27 @@ class TestWave2V4Transition(unittest.TestCase):
             if w["category"] == "BREAKOUT":
                 self.assertNotIn("min_curve_sec", w)
 
+    def test_wallet_view_hides_archived_behind_button(self) -> None:
+        import wave2_ui
+
+        empty = {"exists": True, "cash": 1000.0, "open": [], "closed": [], "first_ts": time.time()}
+        with mock.patch.object(wave2_ui, "_load_wallet_data", return_value=empty):
+            txt_act, mk_act = wave2_ui.build_w2_wallet_view(show_archived=False)
+            txt_arc, mk_arc = wave2_ui.build_w2_wallet_view(show_archived=True)
+
+        self.assertIn("B5_REAL", txt_act)
+        self.assertIn("K2_REAL", txt_act)
+        self.assertNotIn("ARCHIVIO", txt_act)
+        self.assertNotIn("<b>B3</b>", txt_act)
+        cbs_act = [b["callback_data"] for row in mk_act["inline_keyboard"] for b in row]
+        self.assertIn("w2_wallet:arch", cbs_act)
+
+        self.assertIn("ARCHIVIO PORTAFOGLI", txt_arc)
+        self.assertIn("<b>B3</b>", txt_arc)
+        self.assertNotIn("B5_REAL", txt_arc)
+        cbs_arc = [b["callback_data"] for row in mk_arc["inline_keyboard"] for b in row]
+        self.assertIn("w2_wallet:active", cbs_arc)
+
     def test_b5_real_non_blocking_accept_2_8_and_block_3_2(self) -> None:
         w2 = self.w2
         import wallets_config as wc
