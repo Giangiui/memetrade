@@ -714,10 +714,155 @@ def _build_since_last_block(section: str, active_rows: list, tag_map: dict, has_
     return out
 
 
+SNOW_CHANNEL_V3_CUTOVER_TS = int(datetime(2026, 12, 27, 14, 18, 41, tzinfo=timezone.utc).timestamp())  # 1798381121 (15:18:41 IT)
+SNOW_CHANNEL_V3_MIN_MSG_ID = 3701
+SNOW_CHANNEL_V3_MORNING_SHIFT_TS = int(datetime(2026, 12, 27, 6, 31, 52, tzinfo=timezone.utc).timestamp())  # 1798353112 (msg 3635)
+
 SNOW_V3_WALLETS = frozenset((
     "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20",
-    "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF",
+    "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF",
 ))
+
+ALPHA_PAPER_DB = os.path.join(BASE_DIR, "alpha_paper.db")
+ALPHA_CALLS_DB = os.path.join(BASE_DIR, "alpha_calls.db")
+
+
+def classify_snow_note(snow_note: str | None, raw_text: str | None = None) -> str:
+    """Classify Sn0wiper passive note into still_quiet / watching / pullback / other."""
+    txt = f"{snow_note or ''} {raw_text or ''}".lower()
+    if "still quiet" in txt or "keeping an eye" in txt:
+        return "still_quiet"
+    if "interesting: watching" in txt or "watching" in txt:
+        return "watching"
+    if "pullback" in txt:
+        return "pullback"
+    return "other"
+
+
+def _snow_post_cutover_stats(w_rows: list, cutover_ts: float = SNOW_CHANNEL_V3_CUTOVER_TS) -> dict:
+    cl = [
+        r for r in w_rows
+        if r["status"] == "CLOSED" and float(r["entry_ts"] or 0.0) >= float(cutover_ts)
+    ]
+    n = len(cl)
+    mints = {r["mint"] for r in cl if r["mint"]}
+    n_uniq = len(mints)
+    if n == 0:
+        return {"n": 0, "n_uniq": 0, "pnl": 0.0, "wr": 0.0, "pf": "0.00", "ex2": 0.0, "tp": 0}
+    pnls = [float(r["pnl_eur"] or 0.0) for r in cl]
+    tot = sum(pnls)
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p <= 0]
+    wr = (len(wins) / n) * 100.0
+    gw, gl = sum(wins), abs(sum(losses))
+    pf = f"{gw / gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
+    ex2 = tot - sum(sorted(pnls, reverse=True)[:2]) if n > 2 else 0.0
+    tp_n = sum(1 for r in cl if r["exit_reason"] in SNOW_TP_REASONS)
+    return {"n": n, "n_uniq": n_uniq, "pnl": tot, "wr": wr, "pf": pf, "ex2": ex2, "tp": tp_n}
+
+
+def _snow_post_cutover_line(w_rows: list) -> str:
+    st = _snow_post_cutover_stats(w_rows)
+    if st["n"] == 0:
+        return "  └ <i>Dal 27/12 15:18 IT (PRO S 3.0 · msg≥3701): 0 tok</i>"
+    return (
+        f"  └ Dal 27/12 15:18 IT (PRO S 3.0 · msg≥3701): <b>{st['n_uniq']}</b> tok | "
+        f"<b>{st['pnl']:+.2f}€</b> · WR <b>{st['wr']:.0f}%</b> · PF <b>{st['pf']}</b> · "
+        f"Ex2 <b>{st['ex2']:+.2f}€</b> · TP2.5x <b>{st['tp']}/{st['n']}</b>"
+    )
+
+
+def _build_snow_note_telemetry_lines(active_closed_rows: list, calls_db_path: str | None = None) -> list[str]:
+    """Passive telemetry by snow_note (deduplicated per unique mint across active W_SNOW wallets)
+    + post-cutover-only CALL vs DANGEROUS split (never mixing pre/post 27/12)."""
+    if not active_closed_rows:
+        return []
+    cdb = calls_db_path or ALPHA_CALLS_DB
+    calls_map: dict[int, dict] = {}
+    if os.path.exists(cdb):
+        cconn = None
+        try:
+            cconn = sqlite3.connect(f"file:{cdb}?mode=ro", uri=True, timeout=3)
+            cconn.execute("PRAGMA query_only = ON")
+            cconn.row_factory = sqlite3.Row
+            ccols = {r[1] for r in cconn.execute("PRAGMA table_info(calls)").fetchall()}
+            cids = sorted({int(r["call_id"]) for r in active_closed_rows if r["call_id"] is not None})
+            if cids:
+                sel_parts = ["id"]
+                for col in ("snow_note", "raw_text", "call_type", "snow_call_type", "snow_is_dangerous"):
+                    sel_parts.append(col if col in ccols else f"NULL AS {col}")
+                ph = ",".join("?" for _ in cids)
+                for cr in cconn.execute(f"SELECT {', '.join(sel_parts)} FROM calls WHERE id IN ({ph})", cids).fetchall():
+                    calls_map[int(cr["id"])] = dict(cr)
+        except Exception:
+            calls_map = {}
+        finally:
+            if cconn is not None:
+                try:
+                    cconn.close()
+                except Exception:
+                    pass
+
+    # Deduplicate per unique mint across active wallets (prefer W_SNOW_S70_25 PnL if present, else mean)
+    by_mint: dict[str, list] = {}
+    for r in active_closed_rows:
+        m = str(r["mint"] or "")
+        if m:
+            by_mint.setdefault(m, []).append(r)
+
+    by_cat: dict[str, list[tuple[float, bool]]] = {k: [] for k in ("still_quiet", "watching", "pullback", "other")}
+    post_ct: dict[str, list[tuple[float, bool]]] = {"CALL": [], "DANGEROUS": []}
+
+    for mint, mrows in by_mint.items():
+        # Representative call metadata
+        cmeta = None
+        for mr in mrows:
+            cid = mr["call_id"]
+            if cid is not None and int(cid) in calls_map:
+                cmeta = calls_map[int(cid)]
+                break
+        cat = classify_snow_note(
+            cmeta.get("snow_note") if cmeta else None,
+            cmeta.get("raw_text") if cmeta else None,
+        )
+        s25 = [float(x["pnl_eur"] or 0.0) for x in mrows if x["wallet"] == "W_SNOW_S70_25"]
+        pnl_u = s25[0] if s25 else (sum(float(x["pnl_eur"] or 0.0) for x in mrows) / len(mrows))
+        hit_tp = any(x["exit_reason"] in SNOW_TP_REASONS for x in mrows)
+        by_cat[cat].append((pnl_u, hit_tp))
+
+        # Post-cutover-only CALL / DANGEROUS split
+        if any(float(x["entry_ts"] or 0.0) >= SNOW_CHANNEL_V3_CUTOVER_TS for x in mrows) and cmeta:
+            ct = str(cmeta.get("call_type") or cmeta.get("snow_call_type") or "").upper()
+            if not ct and cmeta.get("snow_is_dangerous") == 1:
+                ct = "DANGEROUS"
+            if ct in post_ct:
+                post_ct[ct].append((pnl_u, hit_tp))
+
+    def _fmt_bucket(items: list[tuple[float, bool]]) -> str:
+        n = len(items)
+        pnls = [p for p, _ in items]
+        tot = sum(pnls)
+        wins = [p for p in pnls if p > 0]
+        losses = [p for p in pnls if p <= 0]
+        wr = (len(wins) / n) * 100.0
+        gw, gl = sum(wins), abs(sum(losses))
+        pf = f"{gw / gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
+        tp_n = sum(1 for _, h in items if h)
+        return f"{n} tok | <b>{tot:+.2f}€</b> · WR {wr:.0f}% · PF {pf} · TP2.5x {tp_n}/{n}"
+
+    out = ["📝 <b>Telemetria snow_note (passiva · token unici attivi)</b>"]
+    has_any = False
+    for cat in ("still_quiet", "watching", "pullback", "other"):
+        items = by_cat[cat]
+        if items:
+            has_any = True
+            out.append(f"• <code>{cat}</code>: {_fmt_bucket(items)}")
+    if not has_any:
+        return []
+    ct_parts = [f"{k} {_fmt_bucket(v)}" for k, v in post_ct.items() if v]
+    if ct_parts:
+        out.append("• <i>Post-cutover 3.0 tipo:</i> " + " | ".join(ct_parts))
+    return out
 
 
 def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp1_wallets: set, now_ts: float) -> list[str]:
@@ -759,11 +904,12 @@ def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp
 
 
 def build_alpha_snow_message() -> str:
-    db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
+    db_path = ALPHA_PAPER_DB
     if not os.path.exists(db_path):
-        return "❄️ <b>SN0WIPER — A/B TEST v3</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+        return "❄️ <b>SN0WIPER — PRO S 3.0</b>" + NL + "<i>Database non ancora inizializzato.</i>"
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    conn.execute("PRAGMA query_only = ON")
     conn.row_factory = sqlite3.Row
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
@@ -776,63 +922,82 @@ def build_alpha_snow_message() -> str:
         conn.close()
 
     snow_tags = {
-        "W_SNOW_S70_20": "S70_20",
         "W_SNOW_S70_25": "S70_25",
+        "W_SNOW_S70_GH25_VL2": "S70_GH25_VL2",
+        "W_SNOW_T18_CONF": "T18_CONF",
+        "W_SNOW_S70_20": "S70_20",
         "W_SNOW_S70_GH25": "S70_GH25",
         "W_SNOW_T18_GH25": "T18_GH25",
-        "W_SNOW_T18_CONF": "T18_CONF",
         "W_SNOW_T18": "T18",
         "W_SNOW_T18_SW": "T18_SW",
     }
-    s20_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_20"]
     s25_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_25"]
-    sgh_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_GH25"]
-    tgh_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18_GH25"]
+    sghvl_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_GH25_VL2"]
     tcf_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_T18_CONF"]
-    active_rows = sorted(s20_rows + s25_rows + sgh_rows + tgh_rows + tcf_rows, key=lambda r: int(r["id"]), reverse=True)
-    open_rows_all = sorted([r for r in all_rows if (r["wallet"] if has_w else "") in snow_tags and r["status"] == "OPEN"], key=lambda r: int(r["id"]), reverse=True)
+    active_rows = sorted(s25_rows + sghvl_rows + tcf_rows, key=lambda r: int(r["id"]), reverse=True)
+    active_closed = [r for r in active_rows if r["status"] == "CLOSED"]
+    open_rows_all = sorted(
+        [r for r in all_rows if (r["wallet"] if has_w else "") in snow_tags and r["status"] == "OPEN"],
+        key=lambda r: int(r["id"]), reverse=True,
+    )
 
-    c_s20, map_s20 = _alpha_wallet_card(s20_rows, "🧪 S70_20 (Imp≤2%)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
-    c_s25, map_s25 = _alpha_wallet_card(s25_rows, "🎯 S70_25 (Imp≤2.5%)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
-    c_sgh, _ = _alpha_wallet_card(sgh_rows, "🌊 S70_GH25 (Imp≤2.5% + GH≥25)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
-    c_tgh, _ = _alpha_wallet_card(tgh_rows, "📈 T18_GH25 (Imp≤2.5% + GH≥25)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
-    c_tcf, _ = _alpha_wallet_card(tcf_rows, "🔗 T18_CONF (Imp≤2% + VL&lt;2 + GH≥25)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
+    c_s25, map_s25 = _alpha_wallet_card(s25_rows, "🎯 S70_25 (SC≥70 · Imp≤2.5%)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
+    c_sghvl, map_sghvl = _alpha_wallet_card(sghvl_rows, "🧪 S70_GH25_VL2 (SC≥70 · GH≥25 · VL&lt;2)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
+    c_tcf, map_tcf = _alpha_wallet_card(tcf_rows, "🔗 T18_CONF (Imp≤2% · GH≥25 · VL&lt;2)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
 
     now_ts = time.time()
     delta_lines = _build_since_last_block("snow", active_rows, snow_tags, has_exit_ts, now_ts)
 
     lines = [
-        "❄️ <b>SN0WIPER — A/B TEST v3</b>",
+        "❄️ <b>SN0WIPER — PRO S 3.0</b>",
         *delta_lines,
         "",
-        *c_s20,
-        "",
         *c_s25,
+        _snow_post_cutover_line(s25_rows),
         "",
-        *c_sgh,
-        "",
-        *c_tgh,
+        *c_sghvl,
+        _snow_post_cutover_line(sghvl_rows),
         "",
         *c_tcf,
+        _snow_post_cutover_line(tcf_rows),
         "",
     ]
-    c_25_s = set(map_s20) & set(map_s25)
-    if c_25_s:
-        d_25 = sum(map_s25[c] - map_s20[c] for c in c_25_s)
-        lines.append(f"⚖️ <b>Δ vs S70_20:</b> S70_25 {d_25:+.2f}€ ({len(c_25_s)}t)")
+
+    deltas = []
+    for _lbl, _mp in (("S70_GH25_VL2", map_sghvl), ("T18_CONF", map_tcf)):
+        _com = set(map_s25) & set(_mp)
+        if _com:
+            _dc = sum(_mp[c] - map_s25[c] for c in _com)
+            deltas.append(f"{_lbl} {_dc:+.2f}€ ({len(_com)}t)")
+    if deltas:
+        lines.append("⚖️ <b>Δ vs S70_25:</b> " + " · ".join(deltas))
+
+    note_lines = _build_snow_note_telemetry_lines(active_closed, ALPHA_CALLS_DB)
+    if note_lines:
+        lines.extend(["", *note_lines, ""])
 
     lines.extend(_render_open_only(open_rows_all, snow_tags, has_tr, has_tp1, set(snow_tags.keys()), now_ts))
 
     arch_parts = []
-    for wk, lbl in (("W_SNOW", "BASE"), ("W_SNOW_BE", "BE"), ("W_SNOW_PTP", "PTP"), ("W_SNOW_PRO", "PRO"), ("W_SNOW_PRO25", "PRO25"), ("W_SNOW_T18", "T18"), ("W_SNOW_T18_SW", "T18_SW")):
+    for wk, lbl in (
+        ("W_SNOW_S70_20", "S70_20"),
+        ("W_SNOW_S70_GH25", "S70_GH25"),
+        ("W_SNOW_T18_GH25", "T18_GH25"),
+        ("W_SNOW", "BASE"),
+        ("W_SNOW_BE", "BE"),
+        ("W_SNOW_PTP", "PTP"),
+        ("W_SNOW_PRO", "PRO"),
+        ("W_SNOW_PRO25", "PRO25"),
+        ("W_SNOW_T18", "T18"),
+        ("W_SNOW_T18_SW", "T18_SW"),
+    ):
         w_cl = [r for r in all_rows if (r["wallet"] if has_w else "") == wk and r["status"] == "CLOSED"]
         if w_cl:
             w_pnl = sum(float(r["pnl_eur"] or 0.0) for r in w_cl)
             arch_parts.append(f"{lbl} {w_pnl:+.2f}€")
     if arch_parts:
-        lines.append(f"📦 <i>Archiviati: {' · '.join(arch_parts)} · 🕒 {_alpha_now_hms()}</i>")
-    else:
-        lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
+        lines.append(f"📦 <i>Archiviati: {' · '.join(arch_parts)}</i>")
+    lines.append(f"<i>ℹ️ Transizione 27/12 06:31Z (msg 3635) esclusa da PRO S 3.0 · 🕒 {_alpha_now_hms()}</i>")
     return NL.join(lines)
 
 

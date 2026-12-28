@@ -31,7 +31,7 @@ LOOP_SLEEP_SEC = 4.0  # per-position gaps (12s fast poll, 60-120s otherwise) dec
 
 EXCLUDED_MEME_SOURCES = frozenset(("gecko_fallback_pumpswap", "gecko_fallback_polluted"))
 
-WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF", "W_VERITAS", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_VERITAS_V3")
+WALLETS = ("W_ALPHA", "W_ALPHA_BE", "W_SNOW", "W_SNOW_BE", "W_SNOW_PTP", "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF", "W_VERITAS", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_VERITAS_V3")
 
 
 def log(msg: str):
@@ -400,15 +400,14 @@ def poll_new_calls(pconn: sqlite3.Connection):
                 _record_alpha_near_miss("SNOW", "SCORE_60_69", r, grads_1h=grads_1h_pre)
             if grads_1h_pre is not None and grads_1h_pre < 25:
                 _record_alpha_near_miss("SNOW", "GRAD_H_LT_25", r, grads_1h=grads_1h_pre)
+            # W_SNOW_S70_20, W_SNOW_S70_GH25, W_SNOW_T18_GH25 archiviati;
+            # Nessun filtro su snow_note o snow_call_type (telemetria passiva).
             tw = []
             if sc_ok:
-                if float(imp) <= 2.0:
-                    tw.append("W_SNOW_S70_20")
                 tw.append("W_SNOW_S70_25")
-                if gh_ok:
-                    tw.append("W_SNOW_S70_GH25")
+                if gh_ok and entry_vl is not None and entry_vl < 2.0:
+                    tw.append("W_SNOW_S70_GH25_VL2")
             if gh_ok:
-                tw.append("W_SNOW_T18_GH25")
                 if float(imp) <= 2.0:
                     if entry_vl is not None and entry_vl < 2.0:
                         tw.append("W_SNOW_T18_CONF")
@@ -509,7 +508,7 @@ def check_open_positions(pconn: sqlite3.Connection):
             _tp_t, _hlim = (3.5 if _tp1d else 2.0), 7200
         elif _w == "W_SNOW_PRO":
             _tp_t, _hlim = (3.5 if _tp2d else (2.0 if _tp1d else 1.5)), 7200
-        elif _w in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
+        elif _w in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
             _tp_t, _hlim = (2.5 if _tp2d else (2.0 if _tp1d else 1.5)), 7200
         elif _w in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"):
             _tp_t, _hlim = (4.0 if _tp1d else 2.0), 14400
@@ -530,7 +529,7 @@ def check_open_positions(pconn: sqlite3.Connection):
         is_snow_w = wallet in ("W_SNOW", "W_SNOW_BE")
         is_snow_ptp = (wallet == "W_SNOW_PTP")
         is_snow_pro = (wallet == "W_SNOW_PRO")
-        is_snow_pro25 = (wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"))
+        is_snow_pro25 = (wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"))
         is_ver_base = (wallet == "W_VERITAS")
         is_ver_ptp = (wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"))
         is_ver_v3 = (wallet == "W_VERITAS_V3")
@@ -620,10 +619,10 @@ def check_open_positions(pconn: sqlite3.Connection):
             elif age_sec >= 7200:
                 exit_reason = "TP1_TIME2H" if tp1_done else "TIME_2H"
                 exit_mult = _time_exit_mult(mint, mult, q_err, last_m, age_sec - hold_limit)
-        elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
-            _ftp = 2.5 if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else 3.5
-            _ftag = "TP2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else "TP3_5X"
-            _rtag = "TP_2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else "TP_3_5X"
+        elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
+            _ftp = 2.5 if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else 3.5
+            _ftag = "TP2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else "TP3_5X"
+            _rtag = "TP_2_5X" if wallet in ("W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF") else "TP_3_5X"
             if not tp1_done and mult is not None and mult >= _ftp:
                 exit_reason = _rtag
                 exit_mult = mult
@@ -752,7 +751,7 @@ def check_open_positions(pconn: sqlite3.Connection):
                 pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * 0.45)
             elif wallet in ("W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST", "W_SNOW_PTP") and tp1_done:
                 pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * 0.5)
-            elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
+            elif wallet in ("W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
                 rem_frac = 0.3 if tp2_done else (0.6 if tp1_done else 1.0)
                 pnl = realized_eur + (exit_mult - 1.0) * (SIZE_EUR * rem_frac)
             else:
@@ -789,7 +788,7 @@ def check_open_positions(pconn: sqlite3.Connection):
 
 def main():
     pconn = init_paper_db()
-    log("Alpha Paper Wallets avviati: W_SNOW (S70_20/25/GH25, T18_GH25/CONF) + W_VERITAS_V3 (V3_TIME30 + Curve>=90s) | 10€")
+    log("Alpha Paper Wallets avviati: W_SNOW (S70_25, S70_GH25_VL2, T18_CONF) + W_VERITAS_V3 (V3_TIME30 + Curve>=90s) | 10€")
     while True:
         for step in (poll_new_calls, check_open_positions):
             try:

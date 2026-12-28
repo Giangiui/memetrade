@@ -8,6 +8,7 @@ import sys
 import time
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 
@@ -58,6 +59,8 @@ _TASKS: set = set()
 # Veritas edits received before handle_mint has inserted the call: (chat_id, msg_id) -> (ts, ver_meta)
 _PENDING_VER_EDITS: dict[tuple[int, int], tuple[float, dict]] = {}
 PENDING_VER_EDIT_TTL_SEC = 3600.0
+# Last observed channel title per chat_id for [TITLE CHANGE] logging
+_LAST_CHANNEL_TITLE: dict[int, str] = {}
 
 
 def log(msg: str):
@@ -159,6 +162,7 @@ def init_db() -> sqlite3.Connection:
         ("ver_smart", "INTEGER"),
         ("ver_tax", "INTEGER"),
         ("ver_img_copies", "INTEGER"),
+        ("channel_title", "TEXT"),
     ]:
         if col not in existing:
             conn.execute(f"ALTER TABLE calls ADD COLUMN {col} {col_def};")
@@ -166,6 +170,17 @@ def init_db() -> sqlite3.Connection:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_status ON calls(status);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_calls_tg_msg_id ON calls(tg_msg_id);")
     conn.execute("UPDATE calls SET tg_msg_id = msg_id WHERE tg_msg_id IS NULL;")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS channel_titles (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            chat_id INTEGER NOT NULL,
+            ts REAL NOT NULL,
+            old_title TEXT,
+            new_title TEXT NOT NULL,
+            source TEXT DEFAULT 'event'
+        )
+    """)
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_channel_titles_chat_ts ON channel_titles(chat_id, ts);")
     conn.execute("""
         CREATE TABLE IF NOT EXISTS call_events (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -528,6 +543,136 @@ def parse_veritas_meta(text: str) -> tuple[str | None, dict]:
     }
 
 
+def _utc_iso(ts: float | None = None) -> str:
+    return datetime.fromtimestamp(ts if ts is not None else time.time(), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def record_channel_title(
+    conn: sqlite3.Connection | None,
+    chat_id: int,
+    title: str | None,
+    source: str = "event",
+    now_ts: float | None = None,
+) -> str | None:
+    """Track latest channel title per chat_id, log [TITLE CHANGE] on changes, and persist history safely."""
+    if title is None:
+        return None
+    clean = str(title).strip()
+    if not clean:
+        return None
+    ts = float(now_ts) if now_ts is not None else time.time()
+    prev = _LAST_CHANNEL_TITLE.get(chat_id)
+    if prev is None and conn is not None:
+        try:
+            row = conn.execute(
+                "SELECT new_title FROM channel_titles WHERE chat_id=? ORDER BY id DESC LIMIT 1",
+                (chat_id,),
+            ).fetchone()
+            if row and row[0]:
+                prev = str(row[0]).strip()
+        except sqlite3.Error:
+            prev = None
+
+    if prev is not None and prev != clean:
+        log(f"[TITLE CHANGE] {prev} -> {clean} (chat_id={chat_id}, utc={_utc_iso(ts)})")
+        if conn is not None:
+            try:
+                conn.execute(
+                    "INSERT INTO channel_titles (chat_id, ts, old_title, new_title, source) VALUES (?, ?, ?, ?, ?)",
+                    (chat_id, ts, prev, clean, source),
+                )
+                conn.commit()
+            except sqlite3.Error as exc:
+                log(f"ERR record_channel_title insert: {exc}")
+    elif prev is None:
+        log(f"[CHANNEL TITLE] {clean} (chat_id={chat_id}, utc={_utc_iso(ts)}, source={source})")
+        if conn is not None:
+            try:
+                conn.execute(
+                    "INSERT INTO channel_titles (chat_id, ts, old_title, new_title, source) VALUES (?, ?, ?, ?, ?)",
+                    (chat_id, ts, None, clean, source),
+                )
+                conn.commit()
+            except sqlite3.Error as exc:
+                log(f"ERR record_channel_title init: {exc}")
+    elif source == "startup":
+        log(f"[CHANNEL TITLE] {clean} (chat_id={chat_id}, utc={_utc_iso(ts)}, source=startup)")
+
+    _LAST_CHANNEL_TITLE[chat_id] = clean
+    return clean
+
+
+def extract_event_chat_title(event) -> str | None:
+    """Return chat.title or MessageActionChatEditTitle.title from a Telethon event, or None safely."""
+    try:
+        msg = getattr(event, "message", None)
+        action = getattr(msg, "action", None) if msg is not None else None
+        if action is not None and type(action).__name__ == "MessageActionChatEditTitle":
+            atitle = getattr(action, "title", None)
+            if atitle:
+                return str(atitle).strip() or None
+        new_title = getattr(event, "new_title", None)
+        if new_title:
+            return str(new_title).strip() or None
+        chat = getattr(event, "chat", None)
+        title = getattr(chat, "title", None) if chat is not None else None
+        return str(title).strip() or None if title else None
+    except Exception:
+        return None
+
+
+async def get_event_chat_title(event) -> str | None:
+    """Best-effort async title resolution from event (never raises, returns None if unavailable)."""
+    title = extract_event_chat_title(event)
+    if title:
+        return title
+    get_chat = getattr(event, "get_chat", None)
+    if callable(get_chat):
+        try:
+            chat = await get_chat()
+            t = getattr(chat, "title", None) if chat is not None else None
+            return str(t).strip() or None if t else None
+        except Exception:
+            return None
+    return None
+
+
+def observe_snow_chat_action(
+    conn: sqlite3.Connection | None,
+    chat_id: int,
+    action,
+    chat_title: str | None = None,
+    now_ts: float | None = None,
+) -> str | None:
+    """Observation-only handler for MessageActionChatEditTitle on snow_chat_id (zero calls/trades)."""
+    if action is None:
+        return None
+    if type(action).__name__ != "MessageActionChatEditTitle":
+        return None
+    new_title = getattr(action, "title", None) or chat_title
+    ts = float(now_ts) if now_ts is not None else time.time()
+    recorded = record_channel_title(conn, chat_id, new_title, source="edit_title", now_ts=ts)
+    if recorded is None:
+        log(f"[SNOW ACTION OBS] MessageActionChatEditTitle senza titolo (chat_id={chat_id}, utc={_utc_iso(ts)})")
+    return recorded
+
+
+def observe_snow_edit(
+    conn: sqlite3.Connection | None,
+    chat_id: int,
+    msg_id: int | None,
+    raw_text: str | None,
+    chat_title: str | None = None,
+    now_ts: float | None = None,
+) -> None:
+    """Observation-only logger for MessageEdited on snow_chat_id (never inserts/updates calls or replies)."""
+    ts = float(now_ts) if now_ts is not None else time.time()
+    if chat_title:
+        record_channel_title(conn, chat_id, chat_title, source="message_edited", now_ts=ts)
+    preview = re.sub(r"\s+", " ", (raw_text or "")).strip()[:100]
+    log(f"[SNOW EDIT OBS] utc={_utc_iso(ts)} msg={msg_id} len={len(raw_text or '')} preview={preview}")
+
+
 def _spawn(coro) -> asyncio.Task:
     """create_task keeping a reference until done (the loop keeps only weak references)."""
     task = asyncio.create_task(coro)
@@ -536,7 +681,7 @@ def _spawn(coro) -> asyncio.Task:
     return task
 
 
-async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float, snow_meta: dict = None, ver_meta: dict = None, raw_text: str | None = None):
+async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float, snow_meta: dict = None, ver_meta: dict = None, raw_text: str | None = None, channel_title: str | None = None):
     # A second message with the same mint while the first is still being quoted is a duplicate:
     # check and mark before the first await (the dedup on `calls` sees the row only after the insert).
     key = (chat_id, mint)
@@ -544,12 +689,12 @@ async def handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sende
         return
     _INFLIGHT.add(key)
     try:
-        await _handle_mint(conn, chat_id, msg_id, sender_id, sender_user, mint, call_ts, snow_meta, ver_meta, raw_text=raw_text)
+        await _handle_mint(conn, chat_id, msg_id, sender_id, sender_user, mint, call_ts, snow_meta, ver_meta, raw_text=raw_text, channel_title=channel_title)
     finally:
         _INFLIGHT.discard(key)
 
 
-async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float, snow_meta: dict = None, ver_meta: dict = None, raw_text: str | None = None):
+async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, sender_id: int, sender_user: str, mint: str, call_ts: float, snow_meta: dict = None, ver_meta: dict = None, raw_text: str | None = None, channel_title: str | None = None):
 
     await asyncio.sleep(LATENCY_DELAY_SEC)
 
@@ -593,8 +738,9 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
             snow_score, snow_is_bc, snow_top10, snow_dev, snow_sw,
             snow_call_type, snow_is_top, snow_is_pack, snow_is_dangerous, snow_note,
             call_type, radar_score, is_top_call, top_call_ts, top_call_reasons,
-            ver_top10, ver_bundler, ver_bot, ver_fresh, ver_dev_linked, ver_smart, ver_tax, ver_img_copies
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ver_top10, ver_bundler, ver_bot, ver_fresh, ver_dev_linked, ver_smart, ver_tax, ver_img_copies,
+            channel_title
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1.0, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         call_ts, chat_id, msg_id, msg_id, raw_text, sender_id, label_user, is_top,
         mint, dex.get("symbol", ""), dex.get("dex", ""), jup_ok, tok_raw, price_impact,
@@ -605,6 +751,7 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
         call_type, radar_score, is_top_call, top_call_ts, sm.get("snow_top_reasons"),
         vm.get("ver_top10"), vm.get("ver_bundler"), vm.get("ver_bot"), vm.get("ver_fresh"),
         vm.get("ver_dev_linked"), vm.get("ver_smart"), vm.get("ver_tax"), vm.get("ver_img_copies"),
+        channel_title,
     ))
     conn.commit()
 
@@ -820,11 +967,24 @@ async def main():
     me = await client.get_me()
     log(f"Alpha Listener v1.4 (24h + TG + Sn0wiper + Veritas Rich) avviato come {me.username or me.id} | Chats: {target_chats}")
 
+    if snow_chat_id:
+        try:
+            snow_ent = await client.get_entity(snow_chat_id)
+            record_channel_title(conn, snow_chat_id, getattr(snow_ent, "title", None), source="startup")
+        except Exception as exc:
+            log(f"ERR startup get_entity snow_chat_id={snow_chat_id}: {exc}")
+
     @client.on(events.NewMessage(chats=target_chats))
     async def on_new_msg(event):
         try:
             raw_txt = extract_event_text(event)
             if snow_chat_id and event.chat_id == snow_chat_id:
+                msg_action = getattr(getattr(event, "message", None), "action", None)
+                chat_title = await get_event_chat_title(event)
+                if msg_action is not None and type(msg_action).__name__ == "MessageActionChatEditTitle":
+                    observe_snow_chat_action(conn, event.chat_id, msg_action, chat_title=chat_title)
+                    return
+                recorded_title = record_channel_title(conn, event.chat_id, chat_title, source="new_msg")
                 reply_to_id = getattr(event, "reply_to_msg_id", None)
                 if event.is_reply or reply_to_id is not None:
                     cid, rinfo = record_call_reply(
@@ -848,6 +1008,7 @@ async def main():
                     conn, event.chat_id, event.id,
                     snow_chat_id, "sn0wiper",
                     mints[0], time.time(), snow_meta=sm, raw_text=raw_txt,
+                    channel_title=recorded_title or _LAST_CHANNEL_TITLE.get(snow_chat_id),
                 ))
                 return
 
@@ -938,6 +1099,29 @@ async def main():
                     log(f"EDIT VERITAS | msg={event.id} | {v_mint[:8]} | call non ancora salvata: metadati in attesa")
             except Exception as exc:
                 log(f"ERR on_edit_veritas: {exc}")
+
+    if snow_chat_id:
+        @client.on(events.ChatAction(chats=[snow_chat_id]))
+        async def on_snow_chat_action(event):
+            try:
+                action = getattr(getattr(event, "action_message", None), "action", None)
+                new_t = getattr(event, "new_title", None)
+                chat_title = new_t or await get_event_chat_title(event)
+                if action is not None and type(action).__name__ == "MessageActionChatEditTitle":
+                    observe_snow_chat_action(conn, event.chat_id, action, chat_title=chat_title)
+                elif new_t:
+                    record_channel_title(conn, event.chat_id, new_t, source="edit_title")
+            except Exception as exc:
+                log(f"ERR on_snow_chat_action: {exc}")
+
+        @client.on(events.MessageEdited(chats=[snow_chat_id]))
+        async def on_edit_snow(event):
+            try:
+                raw_txt = extract_event_text(event)
+                chat_title = await get_event_chat_title(event)
+                observe_snow_edit(conn, event.chat_id, getattr(event, "id", None), raw_txt, chat_title=chat_title)
+            except Exception as exc:
+                log(f"ERR on_edit_snow: {exc}")
 
     _spawn(tracker_loop(conn))
     await client.run_until_disconnected()

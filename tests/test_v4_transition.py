@@ -578,14 +578,14 @@ class TestVeritasV3AndSnowUnchanged(unittest.TestCase):
 
         expected_snow = {
             "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW",
-            "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25",
+            "W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2",
             "W_SNOW_T18_GH25", "W_SNOW_T18_CONF",
         }
         self.assertEqual(sys_commands.SNOW_V3_WALLETS, frozenset(expected_snow))
-        for wk in ("W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"):
+        for wk in ("W_SNOW_S70_25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_CONF"):
             self.assertIn(wk, apw.WALLETS)
 
-        # Valid Sn0wiper call opens all 5 active W_SNOW_* wallets identically to pre-v4
+        # Valid Sn0wiper call opens the 3 active W_SNOW_* wallets (S70_20, S70_GH25, T18_GH25 archived)
         now_ts = time.time()
         cc = sqlite3.connect(self.calls_db)
         cc.execute(
@@ -601,7 +601,7 @@ class TestVeritasV3AndSnowUnchanged(unittest.TestCase):
         opened_snow = {r[0] for r in self.pconn.execute("SELECT wallet FROM positions WHERE call_id=50")}
         self.assertEqual(
             opened_snow,
-            {"W_SNOW_S70_20", "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF"},
+            {"W_SNOW_S70_25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_CONF"},
         )
 
         # Verify /alpha veritas UI shows W_VERITAS_V3 with N/30t and archives old Veritas + W_ALPHA/BE
