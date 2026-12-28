@@ -61,6 +61,9 @@ CLOSE_NOROUTE_CONFIRM_ATTEMPTS = 2
 CLOSE_NOROUTE_MAX_SEC = 120.0
 ROME_TZ = ZoneInfo("Europe/Rome")
 
+SHADOW_FEE_BASE_SOL = 0.0015
+SHADOW_FEE_STRESS_SOL = 0.0030 + 0.002039  # 0.005039 SOL (priority+Jito + ATA rent)
+
 _PENDING_CLOSES: list[dict] = []
 _CLOSE_RETRY_STATE: dict[tuple[str, int], dict] = {}
 _DEX_STATUS_CACHE: dict[str, tuple[float, tuple[str, float, float]]] = {}
@@ -68,6 +71,7 @@ _PEAK_PX: dict[tuple[str, int], float] = {}
 _PENDING_CONFIRM: dict[str, dict] = {}
 _SHADOW_LOCK = threading.Lock()
 _PENDING_SHADOW_KEYS: set[tuple[str, str]] = set()
+_ACTIVE_SHADOW_BATCHES: dict[tuple[str, int], dict] = {}
 _SHADOW_RESULTS: list[dict] = []
 _NM_DEDUP: dict[tuple[str, str, str], float] = {}
 _TOK_DEC_CACHE: dict[str, int] = {}
@@ -272,7 +276,14 @@ def init_wallet_db(path: str) -> sqlite3.Connection:
         "exit_reason TEXT DEFAULT '')"
     )
     pcols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-    for col, col_type in (("jup_rt_spread_pct", "REAL"), ("tok_dec", "INTEGER"), ("peak_px", "REAL"), ("shadow_slip_pct", "REAL")):
+    for col, col_type in (
+        ("jup_rt_spread_pct", "REAL"),
+        ("tok_dec", "INTEGER"),
+        ("peak_px", "REAL"),
+        ("shadow_slip_pct", "REAL"),
+        ("shadow_fee_base_eur", "REAL"),
+        ("shadow_fee_stress_eur", "REAL"),
+    ):
         if col not in pcols:
             conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {col_type}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_token ON positions(token)")
@@ -592,6 +603,8 @@ def _open_position_atomic(
     rt_spread_pct: float | None = None,
     tok_dec: int | None = None,
     shadow_slip_pct: float | None = None,
+    shadow_fee_base_eur: float | None = None,
+    shadow_fee_stress_eur: float | None = None,
 ) -> int | None:
     if sz <= 0 or tok_raw <= 0:
         return None
@@ -606,12 +619,14 @@ def _open_position_atomic(
         cur = conn.execute(
             "INSERT INTO positions(token,symbol,status,entry_ts,exit_due_ts,size_eur,entry_px,"
             "token_amount_raw,rem_token_raw,liq_usd,vol5_usd,avg_trade,buy_ratio,age_min,"
-            "entry_impact_pct,grads_1h,avg_vol5_1h,jup_rt_spread_pct,tok_dec,shadow_slip_pct) "
-            "VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            "entry_impact_pct,grads_1h,avg_vol5_1h,jup_rt_spread_pct,tok_dec,"
+            "shadow_slip_pct,shadow_fee_base_eur,shadow_fee_stress_eur) "
+            "VALUES(?,?,'OPEN',?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (
                 addr, sym, now_ts, exit_due_ts, sz, entry_px_jup,
                 tok_raw, tok_raw, liq, vol5, avg_trade,
-                buy_ratio, age, imp, grads_1h, avg_vol5_1h, rt_spread_pct, tok_dec, shadow_slip_pct,
+                buy_ratio, age, imp, grads_1h, avg_vol5_1h, rt_spread_pct, tok_dec,
+                shadow_slip_pct, shadow_fee_base_eur, shadow_fee_stress_eur,
             ),
         )
         if cur.rowcount != 1 or not cur.lastrowid:
@@ -1526,6 +1541,40 @@ def _has_recent_snow_dangerous(mint: str, now_ts: float, window_sec: float = 180
                 pass
 
 
+def _get_sol_eur_from_market_context() -> float | None:
+    """Latest SOL/EUR from memecoins.db.market_context (strictly read-only), or None if unavailable."""
+    if not os.path.exists(SRC_DB) or EUR_USD <= 0:
+        return None
+    conn: sqlite3.Connection | None = None
+    try:
+        conn = sqlite3.connect(f"file:{SRC_DB}?mode=ro", uri=True, timeout=1.5)
+        conn.execute("PRAGMA query_only = ON;")
+        row = conn.execute(
+            "SELECT sol_usd FROM market_context WHERE sol_usd IS NOT NULL AND sol_usd > 0 ORDER BY ts_sec DESC LIMIT 1"
+        ).fetchone()
+        if row and row[0]:
+            return float(row[0]) / EUR_USD
+    except Exception:
+        return None
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return None
+
+
+def _calc_shadow_fee_telemetry(sol_eur: float | None) -> tuple[float | None, float | None]:
+    """Estimated live round-trip execution cost in EUR for telemetry (Base vs Stress)."""
+    if sol_eur is None or sol_eur <= 0:
+        return None, None
+    return (
+        round(SHADOW_FEE_BASE_SOL * sol_eur, 4),
+        round(SHADOW_FEE_STRESS_SOL * sol_eur, 4),
+    )
+
+
 def _schedule_shadow_delayed_entry(
     w: dict,
     addr: str,
@@ -1544,41 +1593,58 @@ def _schedule_shadow_delayed_entry(
     rt_spread_pct: float | None,
     tok_dec: int,
 ) -> bool:
-    """Non-blocking delayed re-quote for shadow pre-live wallets (e.g. B5_REAL).
-    Waits delay_sec off the main loop thread, fetches q_delayed from Jupiter, and enqueues the
-    result so the main thread applies the slippage cap and opens/skips on its own SQLite connection."""
+    """Non-blocking delayed re-quote for shadow pre-live wallets (B5_REAL / K2_REAL).
+    Shares ONE single delayed Jupiter quote per (addr, usdc_raw) if multiple shadow wallets
+    trigger on the same token before the delay elapses, then enqueues results for the main thread."""
     wk = w["key"]
     pkey = (wk, addr)
+    bkey = (addr, int(usdc_raw_w))
+    entry_req = {
+        "w": w, "addr": addr, "sym": sym, "sig": dict(sig), "last": dict(last),
+        "trigger_ts": now_ts, "hold_sec": hold_sec,
+        "grads_1h": grads_1h, "avg_vol5_1h": avg_vol5_1h, "sz": sz,
+        "usdc_raw": int(usdc_raw_w), "tok_raw_q0": tok_raw_q0, "px_q0": px_q0,
+        "imp_q0": imp_q0, "rt_spread_pct": rt_spread_pct, "tok_dec": tok_dec,
+    }
     with _SHADOW_LOCK:
         if pkey in _PENDING_SHADOW_KEYS:
             return False
         _PENDING_SHADOW_KEYS.add(pkey)
+        existing_batch = _ACTIVE_SHADOW_BATCHES.get(bkey)
+        if existing_batch is not None and not existing_batch["dispatched"]:
+            existing_batch["entries"].append(entry_req)
+            return True
+        batch = {"entries": [entry_req], "dispatched": False}
+        _ACTIVE_SHADOW_BATCHES[bkey] = batch
 
     delay_sec = float(w.get("shadow_delay_sec", 2.7))
-    sig_copy = dict(sig)
-    last_copy = dict(last)
 
     def _worker() -> None:
+        if _STOP_EVENT.wait(delay_sec):
+            with _SHADOW_LOCK:
+                batch["dispatched"] = True
+                if _ACTIVE_SHADOW_BATCHES.get(bkey) is batch:
+                    _ACTIVE_SHADOW_BATCHES.pop(bkey, None)
+                for e in batch["entries"]:
+                    _PENDING_SHADOW_KEYS.discard((e["w"]["key"], addr))
+            return
+        with _SHADOW_LOCK:
+            batch["dispatched"] = True
+            if _ACTIVE_SHADOW_BATCHES.get(bkey) is batch:
+                _ACTIVE_SHADOW_BATCHES.pop(bkey, None)
+            entries = list(batch["entries"])
         q_delayed = None
         try:
-            if _STOP_EVENT.wait(delay_sec):
-                with _SHADOW_LOCK:
-                    _PENDING_SHADOW_KEYS.discard(pkey)
-                return
-            q_delayed = pt.jupiter_quote(pt.USDC_MINT, addr, usdc_raw_w, use_cache=False)
+            q_delayed = pt.jupiter_quote(pt.USDC_MINT, addr, int(usdc_raw_w), use_cache=False)
         except Exception as exc:
-            log(f"{wk} shadow_delay quote err {sym}: {exc}")
+            log(f"SHADOW_DELAY quote err {sym}: {exc}")
             q_delayed = None
-        payload = {
-            "w": w, "addr": addr, "sym": sym, "sig": sig_copy, "last": last_copy,
-            "trigger_ts": now_ts, "delayed_ts": time.time(), "hold_sec": hold_sec,
-            "grads_1h": grads_1h, "avg_vol5_1h": avg_vol5_1h, "sz": sz,
-            "usdc_raw": usdc_raw_w, "tok_raw_q0": tok_raw_q0, "px_q0": px_q0,
-            "imp_q0": imp_q0, "rt_spread_pct": rt_spread_pct, "tok_dec": tok_dec,
-            "q_delayed": q_delayed,
-        }
+        delayed_ts = time.time()
         with _SHADOW_LOCK:
-            _SHADOW_RESULTS.append(payload)
+            for e in entries:
+                e["q_delayed"] = q_delayed
+                e["delayed_ts"] = delayed_ts
+                _SHADOW_RESULTS.append(e)
 
     threading.Thread(target=_worker, daemon=True).start()
     return True
@@ -1595,6 +1661,8 @@ def _process_shadow_delayed_entries(
         batch = list(_SHADOW_RESULTS)
         _SHADOW_RESULTS.clear()
 
+    sol_eur = _get_sol_eur_from_market_context()
+    fee_base_eur, fee_stress_eur = _calc_shadow_fee_telemetry(sol_eur)
     opened_all: list[dict] = []
     for item in batch:
         w = item["w"]
@@ -1651,12 +1719,18 @@ def _process_shadow_delayed_entries(
             tok_raw_d, sig["liq"], last["vol5"], sig["avg_trade"],
             sig["buy_ratio"], last.get("age"), imp_d, grads_1h, avg_vol5_1h,
             rt_spread_pct=rt_spread_pct, tok_dec=tok_dec, shadow_slip_pct=round(slip_pct, 3),
+            shadow_fee_base_eur=fee_base_eur, shadow_fee_stress_eur=fee_stress_eur,
         )
         if pos_id is None:
             continue
+        fee_s = (
+            f" fee_base={fee_base_eur:.3f}e fee_stress={fee_stress_eur:.3f}e"
+            if fee_base_eur is not None and fee_stress_eur is not None
+            else ""
+        )
         log(
             f"{wk} OPEN #{pos_id} {sym} sz={sz:.0f}e px={px_d:.8f} (q0={px_q0:.8f} slip={slip_pct:+.2f}%) "
-            f"imp={imp_d:.2f}% rt={rt_spread_pct if rt_spread_pct is not None else -1:.2f}% age={last.get('age')}"
+            f"imp={imp_d:.2f}% rt={rt_spread_pct if rt_spread_pct is not None else -1:.2f}% age={last.get('age')}{fee_s}"
         )
         entry_info = {"wk": wk, "id": pos_id, "sz": sz, "shadow_slip_pct": slip_pct}
         opened_all.append(entry_info)
@@ -1937,7 +2011,7 @@ def main() -> None:
         except Exception:
             last_recap_day = datetime.now(tz=ROME_TZ).strftime("%Y-%m-%d")
 
-        log("Avvio 🌊 v4 Engine (Breakout B1/B2/B5/B6/B5_REAL | Boost K1/K2/K2_CURVE120 | Frenzy F2/F2_V4 | Latency 3s)")
+        log("Avvio 🌊 v4 Engine (Breakout B1/B2/B5/B6/B5_REAL | Boost K1/K2/K2_CURVE120/K2_REAL | Frenzy F2/F2_V4 | Latency 3s)")
         def _eq_now(wk: str) -> float:
             c = conns[wk]
             # Cost basis still held: a moonbag that sold 75% keeps 25% of size_eur (the 75% is already in cash).
@@ -2199,6 +2273,10 @@ def main() -> None:
                                             min_curve = w.get("min_curve_sec")
                                             if min_curve is not None and not _passes_curve_filter(tmeta, float(min_curve)):
                                                 continue
+                                            if w.get("shadow_delay"):
+                                                with _SHADOW_LOCK:
+                                                    if (w["key"], addr) in _PENDING_SHADOW_KEYS:
+                                                        continue
                                             ck2 = conns[w["key"]]
                                             if not ck2.execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (addr,)).fetchone() and get_cash(ck2) >= 10.0:
                                                 elig_k2.append(w)

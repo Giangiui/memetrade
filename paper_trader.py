@@ -1972,6 +1972,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     '🚀 <b>K1 [Boost Young]</b> — Boost ≤ 2m · M/F · Age ≤ 15m · Liq ≥ $20k · BR ≥ 55%',
                     '💥 <b>K2 [Combo DP+Boost]</b> — DP + Boost ≤ 3m · M/F · Liq ≥ $20k · BR ≥ 55%',
                     '🧭 <b>K2_CURVE120</b> — K2 + curve_duration_sec ≥ 120s (no fallback)',
+                    '🛰️ <b>K2_REAL [Shadow]</b> — K2 · delayed quote ~2.7s + slippage cap +3.0%',
                     '',
                     '<b>🔥 Frenzy v4 (SL -20% · Liq ≥ $15k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $30–$120 · BR 55–75% · MC ≤ $100k · Px↑ · RC ≤ 15 strict · Veritas)</b>',
                     '🎯 <b>F2 [NoAge]</b> — Age ≤ 30m | 75% + 25% MB (TR -35%@+200%, 6h)',

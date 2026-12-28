@@ -513,7 +513,7 @@ def _match_pair_trades(cl_a: list[dict], cl_b: list[dict], max_dt_sec: float = 1
 _CMP_TAGS = {
     "B1": "Core", "B2": "Clean", "B3": "BE35", "B4": "Core No-AM", "B5": "Clean No-AM", "B6": "VarSize",
     "B5_REAL": "Shadow Cap3%",
-    "C1": "Conf+3m", "K1": "Young", "K2": "Combo DP+B", "K2_CURVE120": "Curve≥120s",
+    "C1": "Conf+3m", "K1": "Young", "K2": "Combo DP+B", "K2_CURVE120": "Curve≥120s", "K2_REAL": "Shadow Cap3%",
     "F1": "3.4 15m", "F2": "3.4 NoAge", "F2_V4": "V4 15m", "F3": "3.4 MB35", "F4": "3.4 NoVer",
 }
 
@@ -561,10 +561,10 @@ def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
             lines.append(f"↳ <i>B5_REAL vs B5</i> ({len(p5r)}t): <b>Δ {d5r:+.2f}€</b>")
 
     # 2. BOOST (attivi)
-    if any(k in wmap and wmap[k].get("active", True) for k in ("K1", "K2", "K2_CURVE120")):
+    if any(k in wmap and wmap[k].get("active", True) for k in ("K1", "K2", "K2_CURVE120", "K2_REAL")):
         lines.append("")
         lines.append("🚀 <b>BOOST</b> · 30m (Young / Combo)")
-        for wk in ("K1", "K2", "K2_CURVE120"):
+        for wk in ("K1", "K2", "K2_CURVE120", "K2_REAL"):
             if wk in wmap and wmap[wk].get("active", True):
                 lines.append(_wallet_summary_line(wmap[wk], wdata[wk]))
         if "K2" in wdata and "K2_CURVE120" in wdata:
@@ -572,6 +572,11 @@ def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
             if pk2:
                 dk2 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in pk2)
                 lines.append(f"↳ <i>K2_CURVE120 vs K2</i> ({len(pk2)}t): <b>Δ {dk2:+.2f}€</b>")
+        if "K2" in wdata and "K2_REAL" in wdata:
+            pk2r = _match_pair_trades(wdata["K2"]["closed"], wdata["K2_REAL"]["closed"])
+            if pk2r:
+                dk2r = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in pk2r)
+                lines.append(f"↳ <i>K2_REAL vs K2</i> ({len(pk2r)}t): <b>Δ {dk2r:+.2f}€</b>")
 
     # 3. FRENZY (attivi)
     lines.append("")

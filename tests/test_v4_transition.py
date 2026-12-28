@@ -27,12 +27,14 @@ class TestWave2V4Transition(unittest.TestCase):
         w2._PEAK_PX.clear()
         with w2._SHADOW_LOCK:
             w2._PENDING_SHADOW_KEYS.clear()
+            w2._ACTIVE_SHADOW_BATCHES.clear()
             w2._SHADOW_RESULTS.clear()
 
     def tearDown(self) -> None:
         self.w2._close_aux_conns()
         with self.w2._SHADOW_LOCK:
             self.w2._PENDING_SHADOW_KEYS.clear()
+            self.w2._ACTIVE_SHADOW_BATCHES.clear()
             self.w2._SHADOW_RESULTS.clear()
 
     def test_wallets_config_active_and_archived_set(self) -> None:
@@ -42,7 +44,7 @@ class TestWave2V4Transition(unittest.TestCase):
         archived_keys = {w["key"] for w in wc.WALLETS if not w.get("active", True)}
         self.assertEqual(
             active_keys,
-            {"B1", "B2", "B5", "B6", "B5_REAL", "K1", "K2", "K2_CURVE120", "F2", "F2_V4"},
+            {"B1", "B2", "B5", "B6", "B5_REAL", "K1", "K2", "K2_CURVE120", "K2_REAL", "F2", "F2_V4"},
         )
         self.assertEqual(
             archived_keys,
@@ -161,6 +163,91 @@ class TestWave2V4Transition(unittest.TestCase):
         ).fetchone()
         tconn.close()
         self.assertEqual(nm, ("BREAKOUT", "SLIPPAGE_CAP_3PCT", "MintBad32"))
+
+    def test_b5_real_and_k2_real_share_single_delayed_quote_and_record_fee_telemetry(self) -> None:
+        w2 = self.w2
+        import wallets_config as wc
+
+        b5_real = dict(next(w for w in wc.WALLETS if w["key"] == "B5_REAL"))
+        k2_real = dict(next(w for w in wc.WALLETS if w["key"] == "K2_REAL"))
+        b5_real["shadow_delay_sec"] = 0.25
+        k2_real["shadow_delay_sec"] = 0.25
+
+        # Create mock memecoins.db with market_context SOL=$216.0 -> SOL/EUR = 216 / 1.08 = 200.0 EUR
+        meme_db = os.path.join(self.tmp, "meme_mc.db")
+        mc = sqlite3.connect(meme_db)
+        mc.execute("CREATE TABLE market_context (id INTEGER PRIMARY KEY, ts_sec REAL, sol_usd REAL)")
+        mc.execute("INSERT INTO market_context VALUES (1, ?, 216.0)", (time.time(),))
+        mc.commit()
+        mc.close()
+
+        conn_b5 = w2.init_wallet_db(os.path.join(self.tmp, "b5r_sh.db"))
+        conn_k2 = w2.init_wallet_db(os.path.join(self.tmp, "k2r_sh.db"))
+        lat_conn = w2.init_latency_db(os.path.join(self.tmp, "lat_sh.db"))
+        ticks_db = os.path.join(self.tmp, "ticks_sh.db")
+        self.addCleanup(conn_b5.close)
+        self.addCleanup(conn_k2.close)
+        self.addCleanup(lat_conn.close)
+
+        now_ts = time.time()
+        sig = {"liq": 35000.0, "avg_trade": 100.0, "buy_ratio": 0.70}
+        last = {"px": 0.01, "vol5": 40000.0, "age": 4.0}
+        conns = {"B5_REAL": conn_b5, "K2_REAL": conn_k2}
+
+        tok_q0 = 1_000_000_000
+        tok_d_ok = int(round(tok_q0 / 1.028))  # +2.8% price slippage
+        base_usdc_raw = int(round(10.0 * w2.EUR_USD * 1e6))
+        delayed_calls = []
+
+        def fake_quote(in_m, out_m, amt, use_cache=False):
+            if in_m == w2.pt.USDC_MINT:
+                delayed_calls.append((out_m, amt))
+                return {"outAmount": str(tok_d_ok), "priceImpactPct": "0.012"}
+            return {"outAmount": str(int(base_usdc_raw * 0.98)), "priceImpactPct": "0.01"}
+
+        with mock.patch.object(w2, "SRC_DB", meme_db), \
+             mock.patch.object(w2, "EUR_USD", 1.08), \
+             mock.patch.object(w2, "TICKS_DB", ticks_db), \
+             mock.patch.object(w2.pt, "jupiter_quote", side_effect=fake_quote), \
+             mock.patch.object(w2.pt, "send_telegram"):
+            px_q0 = (10.0 * 1.08) / (tok_q0 / 1e6)
+            t0 = time.monotonic()
+            # Both B5_REAL (BREAKOUT) and K2_REAL (BOOST) trigger on the same token in the same cycle
+            ok1 = w2._schedule_shadow_delayed_entry(
+                b5_real, "MintShared", "SHR", sig, last, now_ts, w2.HOLD_SECONDS_BREAKOUT,
+                30, 15000.0, 10.0, base_usdc_raw, tok_q0, px_q0, 1.0, 2.0, 6,
+            )
+            ok2 = w2._schedule_shadow_delayed_entry(
+                k2_real, "MintShared", "SHR", sig, last, now_ts, w2.HOLD_SECONDS_BREAKOUT,
+                30, 15000.0, 10.0, base_usdc_raw, tok_q0, px_q0, 1.0, 2.0, 6,
+            )
+            self.assertLess(time.monotonic() - t0, 0.10)
+            self.assertTrue(ok1 and ok2)
+
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                with w2._SHADOW_LOCK:
+                    ready = len(w2._SHADOW_RESULTS)
+                if ready >= 2:
+                    break
+                time.sleep(0.02)
+
+            # Exactly ONE delayed Jupiter quote call served both B5_REAL and K2_REAL!
+            self.assertEqual(len(delayed_calls), 1)
+
+            opened = w2._process_shadow_delayed_entries(conns, lat_conn)
+            self.assertEqual({x["wk"] for x in opened}, {"B5_REAL", "K2_REAL"})
+
+        # Verify identical entry_px_delayed & exact Base/Stress fee telemetry on both wallets
+        # SOL/EUR = 200.0 -> Base = 0.0015 * 200 = 0.3000€, Stress = 0.005039 * 200 = 1.0078€
+        for c in (conn_b5, conn_k2):
+            row = c.execute(
+                "SELECT entry_px, shadow_slip_pct, shadow_fee_base_eur, shadow_fee_stress_eur FROM positions WHERE token='MintShared'"
+            ).fetchone()
+            self.assertIsNotNone(row)
+            self.assertAlmostEqual(row[1], 2.8, delta=0.05)
+            self.assertAlmostEqual(row[2], 0.3000, places=4)
+            self.assertAlmostEqual(row[3], 1.0078, places=4)
 
     def test_k2_curve120_filter_boundaries_and_fallback_exclusion(self) -> None:
         w2 = self.w2
