@@ -903,33 +903,151 @@ def _render_open_only(rows: list, tag_map: dict, has_tr: bool, has_tp1: bool, tp
     return out
 
 
-def build_alpha_snow_message() -> str:
-    db_path = ALPHA_PAPER_DB
-    if not os.path.exists(db_path):
-        return "❄️ <b>SN0WIPER — PRO S 3.0</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+SNOW_ARCHIVED_SPEC = (
+    ("W_SNOW_S70_20", "S70_20"),
+    ("W_SNOW_S70_GH25", "S70_GH25"),
+    ("W_SNOW_T18_GH25", "T18_GH25"),
+    ("W_SNOW", "BASE"),
+    ("W_SNOW_BE", "BE"),
+    ("W_SNOW_PTP", "PTP"),
+    ("W_SNOW_PRO", "PRO"),
+    ("W_SNOW_PRO25", "PRO25"),
+    ("W_SNOW_T18", "T18"),
+    ("W_SNOW_T18_SW", "T18_SW"),
+)
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+VERITAS_ARCHIVED_SPEC = (
+    ("W_VERITAS_PTP", "PTP"),
+    ("W_VERITAS_CLEAN", "CLEAN"),
+    ("W_VERITAS_BE", "BE"),
+    ("W_VERITAS_FAST", "FAST"),
+    ("W_VERITAS", "BASE"),
+    ("W_ALPHA", "ALPHA"),
+    ("W_ALPHA_BE", "ALPHA_BE"),
+)
+
+
+def _load_alpha_paper_rows(db_path: str | None = None) -> tuple[bool, list, dict]:
+    p = db_path or ALPHA_PAPER_DB
+    if not os.path.exists(p):
+        return False, [], {"has_w": False, "has_tr": False, "has_tp1": False, "has_exit_ts": False}
+    conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=10)
     conn.execute("PRAGMA query_only = ON")
     conn.row_factory = sqlite3.Row
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-        has_w = "wallet" in cols
-        has_tr = "trough_mult" in cols
-        has_tp1 = "tp1_done" in cols
-        has_exit_ts = "exit_ts" in cols
-        all_rows = conn.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
+        flags = {
+            "has_w": "wallet" in cols,
+            "has_tr": "trough_mult" in cols,
+            "has_tp1": "tp1_done" in cols,
+            "has_exit_ts": "exit_ts" in cols,
+        }
+        rows = conn.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
+        return True, rows, flags
     finally:
         conn.close()
 
+
+def _fmt_radar_card(
+    w_rows: list,
+    name: str,
+    subtitle: str,
+    tp_reasons: str | tuple,
+    tp_label: str,
+    count_unit: str = "tok",
+    target: int = 0,
+    min_entry_ts: float | None = None,
+) -> tuple[list[str], dict[int, float]]:
+    """Unified Opzione A card for both /snow and /veritas."""
+    op = [r for r in w_rows if r["status"] == "OPEN"]
+    cl = [
+        r for r in w_rows
+        if r["status"] == "CLOSED"
+        and (min_entry_ts is None or float(r["entry_ts"] or 0.0) >= float(min_entry_ts))
+    ]
+    n = len(cl)
+    n_uniq = len({r["mint"] for r in cl if r["mint"]})
+    closed_by_cid = {int(r["call_id"]): float(r["pnl_eur"] or 0.0) for r in cl if r["call_id"] is not None}
+    op_s = f" · {len(op)}⏳" if op else ""
+    if target > 0:
+        cnt_lbl = f"{n}/{target}t"
+    elif count_unit == "tok":
+        cnt_lbl = f"{n_uniq} tok"
+    else:
+        cnt_lbl = f"{n}t"
+
+    if n == 0:
+        return [
+            f"⚪ <b>{name}</b> · <b>0.00€</b> | {cnt_lbl}{op_s}",
+            f"   <i>{subtitle}</i>",
+        ], closed_by_cid
+
+    pnls = [float(r["pnl_eur"] or 0.0) for r in cl]
+    tot = sum(pnls)
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p <= 0]
+    wr = (len(wins) / n) * 100.0
+    gw, gl = sum(wins), abs(sum(losses))
+    pf = f"{gw / gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
+    tp_set = {tp_reasons} if isinstance(tp_reasons, str) else set(tp_reasons)
+    tp_n = sum(1 for r in cl if r["exit_reason"] in tp_set)
+    dot = "🟢" if tot > 0 else ("🔴" if tot < 0 else "⚪")
+    if n >= 4:
+        ex2 = tot - sum(sorted(pnls, reverse=True)[:2])
+        tail_s = f" · Ex2 <b>{ex2:+.2f}€</b>"
+    else:
+        avg_w = (gw / len(wins)) if wins else 0.0
+        avg_l = (sum(losses) / len(losses)) if losses else 0.0
+        tail_s = f" · Avg +{avg_w:.1f}/{avg_l:.1f}€"
+    return [
+        f"{dot} <b>{name}</b> · <b>{tot:+.2f}€</b> | {cnt_lbl}{op_s}",
+        f"   WR <b>{wr:.0f}%</b> · PF <b>{pf}</b> · {tp_label} <b>{tp_n}/{n}</b>{tail_s}",
+    ], closed_by_cid
+
+
+def _fmt_radar_archive_lines(title: str, all_rows: list, has_w: bool, spec_list: tuple[tuple[str, str], ...]) -> list[str]:
+    lines = [
+        f"📦 <b>{title}</b>",
+        "<i>In pausa · solo storico (nessun nuovo ingresso)</i>",
+        "",
+    ]
+    shown = 0
+    tot_arch = 0.0
+    for wk, lbl in spec_list:
+        w_cl = [r for r in all_rows if (r["wallet"] if has_w else "") == wk and r["status"] == "CLOSED"]
+        if not w_cl:
+            continue
+        shown += 1
+        pnls = [float(r["pnl_eur"] or 0.0) for r in w_cl]
+        tot = sum(pnls)
+        tot_arch += tot
+        wins = [p for p in pnls if p > 0]
+        losses = [p for p in pnls if p <= 0]
+        wr = (len(wins) / len(w_cl)) * 100.0
+        gw, gl = sum(wins), abs(sum(losses))
+        pf = f"{gw / gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
+        dot = "🟢" if tot > 0 else ("🔴" if tot < 0 else "⚪")
+        lines.append(f"{dot} <b>{lbl}</b> · <b>{tot:+.2f}€</b> | {len(w_cl)}t · WR {wr:.0f}% · PF {pf}")
+    if shown == 0:
+        lines.append("Nessun trade archiviato finora.")
+    else:
+        lines.extend(["", f"📌 Archivio ({shown} wallet): <b>{tot_arch:+.2f}€</b>"])
+    lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
+    return lines
+
+
+def build_alpha_snow_message(tab: str = "main") -> str:
+    t = (tab or "main").strip().lower()
+    ok, all_rows, flags = _load_alpha_paper_rows(ALPHA_PAPER_DB)
+    if not ok:
+        return "❄️ <b>SN0WIPER · PRO S 3.0</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+
+    has_w, has_tr, has_tp1, has_exit_ts = flags["has_w"], flags["has_tr"], flags["has_tp1"], flags["has_exit_ts"]
     snow_tags = {
         "W_SNOW_S70_25": "S70_25",
         "W_SNOW_S70_GH25_VL2": "S70_GH25_VL2",
         "W_SNOW_T18_CONF": "T18_CONF",
-        "W_SNOW_S70_20": "S70_20",
-        "W_SNOW_S70_GH25": "S70_GH25",
-        "W_SNOW_T18_GH25": "T18_GH25",
-        "W_SNOW_T18": "T18",
-        "W_SNOW_T18_SW": "T18_SW",
+        **{wk: lbl for wk, lbl in SNOW_ARCHIVED_SPEC},
     }
     s25_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_25"]
     sghvl_rows = [r for r in all_rows if (r["wallet"] if has_w else "") == "W_SNOW_S70_GH25_VL2"]
@@ -940,84 +1058,101 @@ def build_alpha_snow_message() -> str:
         [r for r in all_rows if (r["wallet"] if has_w else "") in snow_tags and r["status"] == "OPEN"],
         key=lambda r: int(r["id"]), reverse=True,
     )
-
-    c_s25, map_s25 = _alpha_wallet_card(s25_rows, "🎯 S70_25 (SC≥70 · Imp≤2.5%)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
-    c_sghvl, map_sghvl = _alpha_wallet_card(sghvl_rows, "🧪 S70_GH25_VL2 (SC≥70 · GH≥25 · VL&lt;2)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
-    c_tcf, map_tcf = _alpha_wallet_card(tcf_rows, "🔗 T18_CONF (Imp≤2% · GH≥25 · VL&lt;2)", SNOW_TP_REASONS, "TP2.5x", show_be=False)
-
     now_ts = time.time()
+
+    if t == "arch":
+        return NL.join(_fmt_radar_archive_lines("SN0WIPER · ARCHIVIO", all_rows, has_w, SNOW_ARCHIVED_SPEC))
+
+    if t == "notes":
+        note_lines = _build_snow_note_telemetry_lines(active_closed, ALPHA_CALLS_DB)
+        lines = [
+            "📝 <b>SN0WIPER · NOTE &amp; TIPO</b>",
+            "<i>Telemetria passiva · token unici dei wallet attivi</i>",
+            "",
+            *(note_lines[1:] if len(note_lines) > 1 else ["Nessun trade chiuso con metadati disponibili."]),
+            "",
+            f"<i>ℹ️ Transizione 27/12 06:31Z (msg 3635) esclusa da post-cutover 3.0 · 🕒 {_alpha_now_hms()}</i>",
+        ]
+        return NL.join(lines)
+
+    if t == "all":
+        c_s25, map_s25 = _fmt_radar_card(s25_rows, "S70_25", "SC≥70 · Imp≤2.5%", SNOW_TP_REASONS, "TP2.5", count_unit="t")
+        c_sghvl, map_sghvl = _fmt_radar_card(sghvl_rows, "S70_GH25_VL2", "SC≥70 · GH≥25 · VL&lt;2", SNOW_TP_REASONS, "TP2.5", count_unit="t")
+        c_tcf, map_tcf = _fmt_radar_card(tcf_rows, "T18_CONF", "Imp≤2% · GH≥25 · VL&lt;2", SNOW_TP_REASONS, "TP2.5", count_unit="t")
+        lines = [
+            "📊 <b>SN0WIPER · STORICO COMPLETO</b>",
+            "<i>Cumulato 2.0 + 3.0 · solo wallet attivi</i>",
+            "",
+            *c_s25,
+            "",
+            *c_sghvl,
+            "",
+            *c_tcf,
+        ]
+        deltas = []
+        for _lbl, _mp in (("S70_GH25_VL2", map_sghvl), ("T18_CONF", map_tcf)):
+            _com = set(map_s25) & set(_mp)
+            if _com:
+                _dc = sum(_mp[c] - map_s25[c] for c in _com)
+                deltas.append(f"{_lbl} {_dc:+.2f}€ ({len(_com)}t)")
+        if deltas:
+            lines.extend(["", "⚖️ <b>Δ vs S70_25:</b> " + " · ".join(deltas)])
+        lines.extend([
+            "",
+            f"<i>ℹ️ Cutover 3.0: 27/12 15:18 IT (msg≥3701) · transizione 06:31Z (msg 3635) · 🕒 {_alpha_now_hms()}</i>",
+        ])
+        return NL.join(lines)
+
+    # Default tab == "main": clean Opzione A focus on PRO S 3.0 (post-cutover)
+    c_s25, _ = _fmt_radar_card(s25_rows, "S70_25", "SC≥70 · Imp≤2.5%", SNOW_TP_REASONS, "TP2.5", count_unit="tok", min_entry_ts=SNOW_CHANNEL_V3_CUTOVER_TS)
+    c_sghvl, _ = _fmt_radar_card(sghvl_rows, "S70_GH25_VL2", "SC≥70 · GH≥25 · VL&lt;2", SNOW_TP_REASONS, "TP2.5", count_unit="tok", min_entry_ts=SNOW_CHANNEL_V3_CUTOVER_TS)
+    c_tcf, _ = _fmt_radar_card(tcf_rows, "T18_CONF", "Imp≤2% · GH≥25 · VL&lt;2", SNOW_TP_REASONS, "TP2.5", count_unit="tok", min_entry_ts=SNOW_CHANNEL_V3_CUTOVER_TS)
     delta_lines = _build_since_last_block("snow", active_rows, snow_tags, has_exit_ts, now_ts)
 
     lines = [
-        "❄️ <b>SN0WIPER — PRO S 3.0</b>",
-        *delta_lines,
+        "❄️ <b>SN0WIPER · PRO S 3.0</b>",
+        "<i>Dal 27/12 15:18 IT · msg≥3701</i>",
         "",
         *c_s25,
-        _snow_post_cutover_line(s25_rows),
         "",
         *c_sghvl,
-        _snow_post_cutover_line(sghvl_rows),
         "",
         *c_tcf,
-        _snow_post_cutover_line(tcf_rows),
         "",
+        *_render_open_only(open_rows_all, snow_tags, has_tr, has_tp1, set(snow_tags.keys()), now_ts),
+        *delta_lines,
+        f"🕒 <i>{_alpha_now_hms()}</i>",
     ]
-
-    deltas = []
-    for _lbl, _mp in (("S70_GH25_VL2", map_sghvl), ("T18_CONF", map_tcf)):
-        _com = set(map_s25) & set(_mp)
-        if _com:
-            _dc = sum(_mp[c] - map_s25[c] for c in _com)
-            deltas.append(f"{_lbl} {_dc:+.2f}€ ({len(_com)}t)")
-    if deltas:
-        lines.append("⚖️ <b>Δ vs S70_25:</b> " + " · ".join(deltas))
-
-    note_lines = _build_snow_note_telemetry_lines(active_closed, ALPHA_CALLS_DB)
-    if note_lines:
-        lines.extend(["", *note_lines, ""])
-
-    lines.extend(_render_open_only(open_rows_all, snow_tags, has_tr, has_tp1, set(snow_tags.keys()), now_ts))
-
-    arch_parts = []
-    for wk, lbl in (
-        ("W_SNOW_S70_20", "S70_20"),
-        ("W_SNOW_S70_GH25", "S70_GH25"),
-        ("W_SNOW_T18_GH25", "T18_GH25"),
-        ("W_SNOW", "BASE"),
-        ("W_SNOW_BE", "BE"),
-        ("W_SNOW_PTP", "PTP"),
-        ("W_SNOW_PRO", "PRO"),
-        ("W_SNOW_PRO25", "PRO25"),
-        ("W_SNOW_T18", "T18"),
-        ("W_SNOW_T18_SW", "T18_SW"),
-    ):
-        w_cl = [r for r in all_rows if (r["wallet"] if has_w else "") == wk and r["status"] == "CLOSED"]
-        if w_cl:
-            w_pnl = sum(float(r["pnl_eur"] or 0.0) for r in w_cl)
-            arch_parts.append(f"{lbl} {w_pnl:+.2f}€")
-    if arch_parts:
-        lines.append(f"📦 <i>Archiviati: {' · '.join(arch_parts)}</i>")
-    lines.append(f"<i>ℹ️ Transizione 27/12 06:31Z (msg 3635) esclusa da PRO S 3.0 · 🕒 {_alpha_now_hms()}</i>")
     return NL.join(lines)
 
 
-def build_alpha_veritas_message() -> str:
-    db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
-    if not os.path.exists(db_path):
-        return "🟣 <b>VERITAS — v3 (Gate 30t)</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+def build_snow_view(tab: str = "main") -> tuple[str, dict]:
+    t = (tab or "main").strip().lower()
+    if t not in ("main", "all", "notes", "arch"):
+        t = "main"
+    txt = build_alpha_snow_message(t)
+    def _btn(key: str, lbl: str) -> dict:
+        return {"text": ("• " + lbl if t == key else lbl), "callback_data": f"snow:{key}"}
+    row1 = [
+        _btn("main", "❄️ 3.0"),
+        _btn("all", "📊 Storico"),
+        _btn("notes", "📝 Note"),
+        _btn("arch", f"📦 Arch ({len(SNOW_ARCHIVED_SPEC)})"),
+    ]
+    row2 = [
+        {"text": "🔄 Aggiorna", "callback_data": f"snow:{t}"},
+        {"text": "🟣 Veritas", "callback_data": "veritas:main"},
+    ]
+    return txt, {"inline_keyboard": [row1, row2]}
 
-    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
-    conn.row_factory = sqlite3.Row
-    try:
-        cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
-        has_w = "wallet" in cols
-        has_tr = "trough_mult" in cols
-        has_tp1 = "tp1_done" in cols
-        has_exit_ts = "exit_ts" in cols
-        all_rows = conn.execute("SELECT * FROM positions ORDER BY id DESC").fetchall()
-    finally:
-        conn.close()
 
+def build_alpha_veritas_message(tab: str = "main") -> str:
+    t = (tab or "main").strip().lower()
+    ok, all_rows, flags = _load_alpha_paper_rows(ALPHA_PAPER_DB)
+    if not ok:
+        return "🟣 <b>VERITAS · v3 (Gate 30t)</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+
+    has_w, has_tr, has_tp1, has_exit_ts = flags["has_w"], flags["has_tr"], flags["has_tp1"], flags["has_exit_ts"]
     ver_tags = {
         "W_VERITAS_V3": "V3",
         "W_VERITAS": "BASE",
@@ -1031,56 +1166,81 @@ def build_alpha_veritas_message() -> str:
         [r for r in all_rows if (r["wallet"] if has_w else "") in ver_tags and r["status"] == "OPEN"],
         key=lambda r: int(r["id"]), reverse=True,
     )
+    now_ts = time.time()
 
-    c_v3, _ = _alpha_wallet_card(
+    if t == "arch":
+        return NL.join(_fmt_radar_archive_lines("VERITAS &amp; ALPHA · ARCHIVIO", all_rows, has_w, VERITAS_ARCHIVED_SPEC))
+
+    if t == "recent":
+        cl_v3 = [r for r in v3_rows if r["status"] == "CLOSED"]
+        lines = [
+            "📜 <b>VERITAS · ULTIMI CHIUSI (V3)</b>",
+            f"<i>Totale chiusi: {len(cl_v3)}/30t</i>",
+            "",
+        ]
+        if not cl_v3:
+            lines.append("Nessun trade chiuso finora su W_VERITAS_V3.")
+        else:
+            for r in cl_v3[:10]:
+                sym = html.escape(r["symbol"] or r["mint"][:6])
+                em = float(r["exit_mult"] or 0.0)
+                pm = float(r["peak_mult"] or 1.0)
+                pnl = float(r["pnl_eur"] or 0.0)
+                rsn = r["exit_reason"] or "?"
+                ic = "🚀" if pnl > 0 else ("🛡️" if "TP1_" in rsn else "🔴")
+                lines.append(f"{ic} <b>{sym}</b> [{rsn}] · {em:.2f}x (pk {pm:.2f}x) · <b>{pnl:+.2f}€</b>")
+        lines.extend(["", f"🕒 <i>{_alpha_now_hms()}</i>"])
+        return NL.join(lines)
+
+    # Default tab == "main": clean Opzione A focus on W_VERITAS_V3 (Gate 30t)
+    c_v3, _ = _fmt_radar_card(
         v3_rows,
-        "🟣 W_VERITAS_V3 (Curve≥90s · HM 55%@2x · T30/6h)",
+        "W_VERITAS_V3",
+        "No SL25 · TIME_30M o HM 55%@2x + TRAIL_30/6h",
         VERITAS_V3_HM_REASONS,
         "HM2x",
-        show_be=False,
+        count_unit="t",
         target=30,
     )
-
-    now_ts = time.time()
     delta_lines = _build_since_last_block("veritas", v3_rows, ver_tags, has_exit_ts, now_ts)
 
     lines = [
-        "🟣 <b>VERITAS — v3 (Gate 30t)</b>",
-        "<i>in_DB PIT · Curve ≥ 90s · Bnd ≤ 20% · VL &lt; 4 · Imp ≤ 3% · Tutti i DEX · No SL25</i>",
-        *delta_lines,
+        "🟣 <b>VERITAS · v3 (Gate 30t)</b>",
+        "<i>in_DB PIT · Curve≥90s · Bnd≤20% · VL&lt;4 · Imp≤3%</i>",
         "",
         *c_v3,
         "",
+        *_render_open_only(
+            open_rows_all,
+            ver_tags,
+            has_tr,
+            has_tp1,
+            {"W_VERITAS_V3", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"},
+            now_ts,
+        ),
+        *delta_lines,
+        f"🕒 <i>{_alpha_now_hms()}</i>",
     ]
-
-    lines.extend(_render_open_only(
-        open_rows_all,
-        ver_tags,
-        has_tr,
-        has_tp1,
-        {"W_VERITAS_V3", "W_VERITAS_PTP", "W_VERITAS_CLEAN", "W_VERITAS_BE", "W_VERITAS_FAST"},
-        now_ts,
-    ))
-
-    arch_parts = []
-    for wk, lbl in (
-        ("W_VERITAS_PTP", "PTP"),
-        ("W_VERITAS_CLEAN", "CLEAN"),
-        ("W_VERITAS_BE", "BE"),
-        ("W_VERITAS_FAST", "FAST"),
-        ("W_VERITAS", "BASE"),
-        ("W_ALPHA", "ALPHA"),
-        ("W_ALPHA_BE", "ALPHA_BE"),
-    ):
-        w_cl = [r for r in all_rows if (r["wallet"] if has_w else "") == wk and r["status"] == "CLOSED"]
-        if w_cl:
-            w_pnl = sum(float(r["pnl_eur"] or 0.0) for r in w_cl)
-            arch_parts.append(f"{lbl} {w_pnl:+.2f}€ ({len(w_cl)}t)")
-    if arch_parts:
-        lines.append(f"📦 <i>Archiviati: {' · '.join(arch_parts)} · 🕒 {_alpha_now_hms()}</i>")
-    else:
-        lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
     return NL.join(lines)
+
+
+def build_veritas_view(tab: str = "main") -> tuple[str, dict]:
+    t = (tab or "main").strip().lower()
+    if t not in ("main", "recent", "arch"):
+        t = "main"
+    txt = build_alpha_veritas_message(t)
+    def _btn(key: str, lbl: str) -> dict:
+        return {"text": ("• " + lbl if t == key else lbl), "callback_data": f"veritas:{key}"}
+    row1 = [
+        _btn("main", "🟣 V3"),
+        _btn("recent", "📜 Ultimi"),
+        _btn("arch", f"📦 Arch ({len(VERITAS_ARCHIVED_SPEC)})"),
+    ]
+    row2 = [
+        {"text": "🔄 Aggiorna", "callback_data": f"veritas:{t}"},
+        {"text": "❄️ Snow", "callback_data": "snow:main"},
+    ]
+    return txt, {"inline_keyboard": [row1, row2]}
 
 def build_alpha_trades_message() -> str:
     db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
@@ -1182,13 +1342,9 @@ def build_alpha_view(mode: str = "group", arg: str = ""):
         active = "trades"
         refresh_cb = "alpha:trades:"
     elif m == "snow":
-        txt = build_alpha_snow_message()
-        active = "snow"
-        refresh_cb = "alpha:snow:"
+        return build_snow_view(al if al in ("main", "all", "notes", "arch") else "main")
     elif m == "veritas":
-        txt = build_alpha_veritas_message()
-        active = "veritas"
-        refresh_cb = "alpha:veritas:"
+        return build_veritas_view(al if al in ("main", "recent", "arch") else "main")
     elif m == "top":
         txt = build_alpha_top_message()
         active = "top"
@@ -1200,7 +1356,7 @@ def build_alpha_view(mode: str = "group", arg: str = ""):
     def _tb(key: str, label: str, cb: str) -> dict:
         return {"text": ("• " + label if active == key else label), "callback_data": cb}
     row1 = [_tb("group", "📡 Feed", "alpha:group:"), _tb("top", "🏆 Top", "alpha:top:"), _tb("trades", "🎯 Alpha", "alpha:trades:")]
-    row2 = [_tb("snow", "❄️ Snow", "alpha:snow:"), _tb("veritas", "🟣 Veritas", "alpha:veritas:"), {"text": "🔄 Aggiorna", "callback_data": refresh_cb}]
+    row2 = [{"text": "❄️ Snow", "callback_data": "snow:main"}, {"text": "🟣 Veritas", "callback_data": "veritas:main"}, {"text": "🔄 Aggiorna", "callback_data": refresh_cb}]
     mk = {"inline_keyboard": [row1, row2]}
     return txt, mk
 

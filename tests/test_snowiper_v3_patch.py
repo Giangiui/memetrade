@@ -322,18 +322,28 @@ class TestSnowiperV3CutoverWalletAndTelemetry(unittest.TestCase):
         with mock.patch.object(sc, "ALPHA_PAPER_DB", self.paper_db), \
              mock.patch.object(sc, "ALPHA_CALLS_DB", self.calls_db), \
              mock.patch.object(sc, "LAST_SEEN_FILE", os.path.join(self.tmp, "ls.json")):
-            msg = sc.build_alpha_snow_message()
+            msg_main, mk_main = sc.build_snow_view("main")
+            msg_all, _ = sc.build_snow_view("all")
+            msg_notes, _ = sc.build_snow_view("notes")
+            msg_arch, _ = sc.build_snow_view("arch")
 
-        self.assertIn("S70_GH25_VL2", msg)
-        self.assertIn("Dal 27/12 15:18 IT (PRO S 3.0 · msg≥3701)", msg)
-        self.assertIn("still_quiet", msg)
-        self.assertIn("watching", msg)
-        self.assertIn("pullback", msg)
-        self.assertIn("other", msg)
-        self.assertIn("Archiviati:", msg)
-        self.assertIn("S70_20", msg)
+        self.assertIn("S70_GH25_VL2", msg_main)
+        self.assertIn("Dal 27/12 15:18 IT · msg≥3701", msg_main)
+        cbs_main = [b["callback_data"] for row in mk_main["inline_keyboard"] for b in row]
+        self.assertIn("snow:all", cbs_main)
+        self.assertIn("snow:notes", cbs_main)
+        self.assertIn("snow:arch", cbs_main)
+        self.assertIn("veritas:main", cbs_main)
+
+        self.assertIn("STORICO COMPLETO", msg_all)
+        self.assertIn("still_quiet", msg_notes)
+        self.assertIn("watching", msg_notes)
+        self.assertIn("pullback", msg_notes)
+        self.assertIn("other", msg_notes)
         # Ensure dedup: M_SQ counted as 1 tok under still_quiet, not 2
-        self.assertIn("<code>still_quiet</code>: 1 tok", msg)
+        self.assertIn("<code>still_quiet</code>: 1 tok", msg_notes)
+        self.assertIn("ARCHIVIO", msg_arch)
+        self.assertIn("S70_20", msg_arch)
 
     def test_regression_veritas_v3_and_archives_intact(self) -> None:
         apw = self.apw

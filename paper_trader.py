@@ -1770,6 +1770,18 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         answer_callback_query(cb_id, "Aggiornato")
                         a_txt, a_mk = sys_commands.build_alpha_view(a_mode, a_arg)
                         edit_telegram_message(cb_chat_id, int(cb_msg_id), a_txt, reply_markup=a_mk)
+                    elif cb_data.startswith("snow:"):
+                        import sys_commands
+                        s_tab = cb_data.split(":", 1)[1].strip() or "main"
+                        answer_callback_query(cb_id, "Aggiornato")
+                        s_txt, s_mk = sys_commands.build_snow_view(s_tab)
+                        edit_telegram_message(cb_chat_id, int(cb_msg_id), s_txt, reply_markup=s_mk)
+                    elif cb_data.startswith("veritas:"):
+                        import sys_commands
+                        v_tab = cb_data.split(":", 1)[1].strip() or "main"
+                        answer_callback_query(cb_id, "Aggiornato")
+                        v_txt, v_mk = sys_commands.build_veritas_view(v_tab)
+                        edit_telegram_message(cb_chat_id, int(cb_msg_id), v_txt, reply_markup=v_mk)
                     elif cb_data.startswith("daily_coin:"):
                         coin_arg = cb_data.split(":", 1)[1].strip()
                         answer_callback_query(cb_id, "Apro TRACK COIN...")
@@ -1985,8 +1997,9 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     '🎯 <b>F2 [NoAge]</b> — Age ≤ 30m | 75% + 25% MB (TR -35%@+200%, 6h)',
                     '🔱 <b>F2_V4</b> — F2 · 100% TIME_15M (no MB) · 0 &lt; Imp &lt; 4% · NO SNOW_DNG ≤ 30m',
                     '',
-                    '<b>🟣 Veritas v3 (/alpha veritas)</b>',
-                    '🟣 <b>W_VERITAS_V3</b> — in_DB PIT · Curve ≥ 90s · Bnd ≤ 20% · VL &lt; 4 · Imp ≤ 3% · No SL25 · TIME_30M o HM 55%@2x + 45% TRAIL_30 / 6h',
+                    '<b>❄️ Sn0wiper (/snow) &amp; 🟣 Veritas v3 (/veritas)</b>',
+                    '❄️ <b>/snow</b> — PRO S 3.0 (S70_25 · S70_GH25_VL2 · T18_CONF) + tab Storico / Note / Archivio',
+                    '🟣 <b>/veritas</b> — W_VERITAS_V3 (Gate 30t · Curve ≥ 90s · HM 55%@2x + TRAIL_30/6h) + tab Ultimi / Archivio',
                     '',
                     '📦 <i>Archivio Wave2: B3 · B4 · C1 · F1 · F3 · F4 · F5 · F6</i>',
                 ])
@@ -2015,6 +2028,20 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram(coin_msg, reply_markup=coin_refresh_markup(coin_msg))
             elif text in ("/smart", "smart"):
                 send_telegram(build_smart_status_message())
+            elif text in ("/snow", "snow", "/sn0w", "/sn0wiper") or text.startswith(("/snow ", "snow ")):
+                import sys_commands
+                parts = text.split(maxsplit=1)
+                al = (parts[1].strip().lower() if len(parts) > 1 else "main")
+                s_tab = "all" if al in ("all", "storico", "tot") else ("notes" if al in ("note", "notes", "tipo") else ("arch" if al in ("arch", "archivio") else "main"))
+                s_txt, s_mk = sys_commands.build_snow_view(s_tab)
+                send_telegram(s_txt, reply_markup=s_mk)
+            elif text in ("/veritas", "veritas", "/ver") or text.startswith(("/veritas ", "veritas ")):
+                import sys_commands
+                parts = text.split(maxsplit=1)
+                al = (parts[1].strip().lower() if len(parts) > 1 else "main")
+                v_tab = "recent" if al in ("recent", "ultimi", "storico") else ("arch" if al in ("arch", "archivio") else "main")
+                v_txt, v_mk = sys_commands.build_veritas_view(v_tab)
+                send_telegram(v_txt, reply_markup=v_mk)
             elif text in ("/alpha", "alpha") or text.startswith(("/alpha ", "alpha ")):
                 import sys_commands
                 parts = text.split(maxsplit=1)

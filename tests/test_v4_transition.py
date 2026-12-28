@@ -639,29 +639,19 @@ class TestVeritasV3AndSnowUnchanged(unittest.TestCase):
             )
         self.pconn.commit()
 
-        # Patch alpha_paper.db path in sys_commands via monkeypatching sqlite3.connect or temp symlink?
-        # build_alpha_veritas_message uses hardcoded path; test via sqlite3.connect redirect + os.path.exists
-        real_exists = sys_commands.os.path.exists
-        real_connect = sys_commands.sqlite3.connect
-
-        def fake_exists(p):
-            return True if p.endswith("alpha_paper.db") else real_exists(p)
-
-        def fake_connect(dsn, *a, **kw):
-            if "alpha_paper.db" in str(dsn):
-                return real_connect(f"file:{self.paper_db}?mode=ro", uri=True, timeout=5)
-            return real_connect(dsn, *a, **kw)
-
-        with mock.patch.object(sys_commands.os.path, "exists", side_effect=fake_exists), \
-             mock.patch.object(sys_commands.sqlite3, "connect", side_effect=fake_connect), \
+        with mock.patch.object(sys_commands, "ALPHA_PAPER_DB", self.paper_db), \
              mock.patch.object(sys_commands, "LAST_SEEN_FILE", os.path.join(self.tmp, "ls.json")):
-            msg = sys_commands.build_alpha_veritas_message()
+            msg_main, mk_main = sys_commands.build_veritas_view("main")
+            msg_arch, mk_arch = sys_commands.build_veritas_view("arch")
 
-        self.assertIn("W_VERITAS_V3", msg)
-        self.assertIn("1/30t", msg)
+        self.assertIn("W_VERITAS_V3", msg_main)
+        self.assertIn("1/30t", msg_main)
+        cbs_main = [b["callback_data"] for row in mk_main["inline_keyboard"] for b in row]
+        self.assertIn("veritas:arch", cbs_main)
+        self.assertIn("snow:main", cbs_main)
         for lbl in ("PTP", "CLEAN", "BE", "FAST", "ALPHA", "ALPHA_BE"):
-            self.assertIn(lbl, msg)
-        self.assertIn("Archiviati:", msg)
+            self.assertIn(lbl, msg_arch)
+        self.assertIn("ARCHIVIO", msg_arch)
 
 
 if __name__ == "__main__":
