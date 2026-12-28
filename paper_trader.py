@@ -14,6 +14,7 @@ from zoneinfo import ZoneInfo
 from read_smart_dev_info import format_smart_dev_line
 from wallets_config import WALLETS
 from read_smart_dev_info import build_smart_status_message
+import http_client
 
 LOCAL_TZ = ZoneInfo('Europe/Rome')
 
@@ -139,7 +140,7 @@ def _tg_post_with_html_fallback(url: str, data: dict, tag: str) -> None:
     for attempt in range(3):
         req = urllib.request.Request(url, data=urllib.parse.urlencode(data).encode("utf-8"), method="POST")
         try:
-            with urllib.request.urlopen(req, timeout=8) as resp:
+            with http_client.open_url(req, timeout=8) as resp:
                 resp.read()
             return
         except Exception as exc:
@@ -206,18 +207,50 @@ def answer_callback_query(callback_id: str, text: str = "") -> None:
     payload = urllib.parse.urlencode(data).encode("utf-8")
     req = urllib.request.Request(url, data=payload, method="POST")
     try:
-        with urllib.request.urlopen(req, timeout=5) as resp:
+        with http_client.open_url(req, timeout=5) as resp:
             resp.read()
     except Exception as exc:
         log(f"[TG CB ERROR] {exc}")
 
 JUP_CACHE_DB = "/dev/shm/jup_cache.db"
 JUP_CACHE_TTL_DEFAULT = 6.0
-_JUP_CLEANUP_CTR = 0
+JUP_METRICS_FLUSH_SEC = 15.0
+JUP_METRICS_FLUSH_BATCH = 20
+JUP_CLEANUP_INTERVAL_SEC = 60.0
+_JUP_LOCAL = threading.local()
+
+
+def _close_jup_cache_conn() -> None:
+    conn = getattr(_JUP_LOCAL, "conn", None)
+    if conn is not None:
+        try:
+            _flush_jup_metrics(conn)
+        except Exception:
+            pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _JUP_LOCAL.conn = None
+    _JUP_LOCAL.path = None
+    _JUP_LOCAL.inode = None
+
+
+def _is_persistent_jup_conn(conn: sqlite3.Connection | None) -> bool:
+    return conn is not None and conn is getattr(_JUP_LOCAL, "conn", None)
 
 
 def _jup_cache_conn() -> sqlite3.Connection | None:
     try:
+        existing = getattr(_JUP_LOCAL, "conn", None)
+        if existing is not None and getattr(_JUP_LOCAL, "path", None) == JUP_CACHE_DB:
+            cur_inode = os.stat(JUP_CACHE_DB).st_ino if os.path.exists(JUP_CACHE_DB) else None
+            if cur_inode is not None and cur_inode == getattr(_JUP_LOCAL, "inode", None):
+                return existing
+            _close_jup_cache_conn()
+        elif existing is not None:
+            _close_jup_cache_conn()
+
         conn = sqlite3.connect(JUP_CACHE_DB, timeout=2.0)
         conn.execute("PRAGMA journal_mode=WAL;")
         conn.execute("PRAGMA synchronous=OFF;")
@@ -233,31 +266,73 @@ def _jup_cache_conn() -> sqlite3.Connection | None:
         conn.execute(
             "CREATE TABLE IF NOT EXISTS quote_metrics (ts REAL, event TEXT)"
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_qm_ts ON quote_metrics(ts)"
+        )
+        conn.commit()
         for p in (JUP_CACHE_DB, JUP_CACHE_DB + "-wal", JUP_CACHE_DB + "-shm"):
             if os.path.exists(p):
                 try:
                     os.chmod(p, 0o666)
                 except Exception:
                     pass
+        _JUP_LOCAL.conn = conn
+        _JUP_LOCAL.path = JUP_CACHE_DB
+        _JUP_LOCAL.inode = os.stat(JUP_CACHE_DB).st_ino if os.path.exists(JUP_CACHE_DB) else None
+        if not hasattr(_JUP_LOCAL, "metrics_buf"):
+            _JUP_LOCAL.metrics_buf = []
+        if not hasattr(_JUP_LOCAL, "last_flush_ts"):
+            _JUP_LOCAL.last_flush_ts = time.time()
+        if not hasattr(_JUP_LOCAL, "last_cleanup_ts"):
+            _JUP_LOCAL.last_cleanup_ts = 0.0
         return conn
     except Exception:
         return None
 
 
-def _jup_log_metric(conn: sqlite3.Connection | None, event: str, now_ts: float) -> None:
-    global _JUP_CLEANUP_CTR
-    if conn is None:
+def _flush_jup_metrics(conn: sqlite3.Connection | None = None, now_ts: float | None = None) -> None:
+    target = conn if conn is not None else getattr(_JUP_LOCAL, "conn", None)
+    buf = getattr(_JUP_LOCAL, "metrics_buf", None)
+    if target is None:
         return
+    ts_v = now_ts if now_ts is not None else time.time()
+    wrote = False
     try:
-        conn.execute("INSERT INTO quote_metrics(ts, event) VALUES(?, ?)", (now_ts, event))
-        _JUP_CLEANUP_CTR += 1
-        if _JUP_CLEANUP_CTR >= 50:
-            _JUP_CLEANUP_CTR = 0
-            conn.execute("DELETE FROM quote_cache WHERE ts < ?", (now_ts - 60.0,))
-            conn.execute("DELETE FROM quote_metrics WHERE ts < ?", (now_ts - 86400.0,))
-        conn.commit()
+        if buf:
+            target.executemany("INSERT INTO quote_metrics(ts, event) VALUES(?, ?)", buf)
+            buf.clear()
+            wrote = True
+        last_clean = float(getattr(_JUP_LOCAL, "last_cleanup_ts", 0.0))
+        if (ts_v - last_clean) >= JUP_CLEANUP_INTERVAL_SEC:
+            target.execute("DELETE FROM quote_cache WHERE ts < ?", (ts_v - 60.0,))
+            target.execute("DELETE FROM quote_metrics WHERE ts < ?", (ts_v - 86400.0,))
+            _JUP_LOCAL.last_cleanup_ts = ts_v
+            wrote = True
+        if wrote:
+            target.commit()
+            _JUP_LOCAL.last_flush_ts = ts_v
     except Exception:
         pass
+
+
+def _jup_log_metric(conn: sqlite3.Connection | None, event: str, now_ts: float) -> None:
+    if conn is None:
+        return
+    if not _is_persistent_jup_conn(conn):
+        try:
+            conn.execute("INSERT INTO quote_metrics(ts, event) VALUES(?, ?)", (now_ts, event))
+            conn.commit()
+        except Exception:
+            pass
+        return
+    buf = getattr(_JUP_LOCAL, "metrics_buf", None)
+    if buf is None:
+        buf = []
+        _JUP_LOCAL.metrics_buf = buf
+    buf.append((now_ts, event))
+    last_flush = float(getattr(_JUP_LOCAL, "last_flush_ts", 0.0))
+    if len(buf) >= JUP_METRICS_FLUSH_BATCH or (now_ts - last_flush) >= JUP_METRICS_FLUSH_SEC:
+        _flush_jup_metrics(conn, now_ts)
 
 
 def jupiter_quote_ex(
@@ -329,7 +404,7 @@ def jupiter_quote_ex(
             req = urllib.request.Request(url, headers=hdrs)
             for attempt in range(attempts):
                 try:
-                    with urllib.request.urlopen(req, timeout=timeout) as resp:
+                    with http_client.open_url(req, timeout=timeout) as resp:
                         data = json.loads(resp.read().decode("utf-8"))
                         if data.get("outAmount") and int(data["outAmount"]) > 0:
                             if cconn is not None:
@@ -410,7 +485,7 @@ def jupiter_quote_ex(
             last_kind = "transient"
         return None, last_kind, last_detail
     finally:
-        if cconn is not None:
+        if cconn is not None and not _is_persistent_jup_conn(cconn):
             try:
                 cconn.close()
             except Exception:
@@ -1038,17 +1113,25 @@ def _db_entries_approx(src_path: str, schema: dict) -> str:
         return "n/d"
 
 
+_TG_POLL_ERR_STREAK = 0
+_TG_POLL_BACKOFF_STEPS = (2, 5, 15, 30)
+
+
 def _tg_get_updates(offset: int, poll_timeout: int = 0) -> list[dict]:
+    global _TG_POLL_ERR_STREAK
     if not TG_BOT_TOKEN or not TG_CHAT_ID:
         return []
     url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates?timeout={poll_timeout}&offset={offset}"
     try:
-        with urllib.request.urlopen(url, timeout=max(5, poll_timeout + 10)) as resp:
+        with http_client.open_url(url, timeout=max(5, poll_timeout + 10)) as resp:
             data = json.loads(resp.read().decode("utf-8"))
+            _TG_POLL_ERR_STREAK = 0
             return data.get("result", []) if data.get("ok") else []
     except Exception as exc:
-        log(f"[TG POLL ERROR] {exc}")
-        time.sleep(2)  # the long-poll caller would otherwise retry immediately, in a tight loop
+        delay = _TG_POLL_BACKOFF_STEPS[min(_TG_POLL_ERR_STREAK, len(_TG_POLL_BACKOFF_STEPS) - 1)]
+        _TG_POLL_ERR_STREAK += 1
+        log(f"[TG POLL ERROR] {exc} (backoff {delay}s)")
+        time.sleep(delay)  # exponential backoff on consecutive poll failures
         return []
 
 
@@ -1354,54 +1437,22 @@ def _stats_block(
 
 
 def send_telegram_document(file_path: str, caption: str = "") -> tuple[bool, str]:
-    import uuid
     token = globals().get("TG_BOT_TOKEN") or globals().get("BOT_TOKEN")
     chat_id = globals().get("TG_CHAT_ID") or globals().get("CHAT_ID")
-    boundary = f"----BotBackup{uuid.uuid4().hex}"
-    filename = os.path.basename(file_path)
-    with open(file_path, "rb") as f:
-        file_bytes = f.read()
-
-    parts = [
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="chat_id"\r\n\r\n'
-            f"{chat_id}\r\n"
-        ).encode("utf-8")
-    ]
+    fields: dict[str, str] = {"chat_id": str(chat_id)}
     if caption:
-        parts.append(
-            (
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="caption"\r\n\r\n'
-                f"{caption[:1024]}\r\n"
-                f"--{boundary}\r\n"
-                f'Content-Disposition: form-data; name="parse_mode"\r\n\r\n'
-                f"HTML\r\n"
-            ).encode("utf-8")
-        )
-    parts.append(
-        (
-            f"--{boundary}\r\n"
-            f'Content-Disposition: form-data; name="document"; filename="{filename}"\r\n'
-            f"Content-Type: application/zip\r\n\r\n"
-        ).encode("utf-8")
-        + file_bytes
-        + b"\r\n"
-    )
-    parts.append(f"--{boundary}--\r\n".encode("utf-8"))
-    body = b"".join(parts)
-
+        fields["caption"] = caption[:1024]
+        fields["parse_mode"] = "HTML"
     url = f"https://api.telegram.org/bot{token}/sendDocument"
-    req = urllib.request.Request(
-        url,
-        data=body,
-        headers={"Content-Type": f"multipart/form-data; boundary={boundary}"},
-        method="POST",
-    )
     try:
-        with urllib.request.urlopen(req, timeout=90) as resp:
-            resp.read()
+        http_client.post_multipart_file(
+            url=url,
+            fields=fields,
+            file_field="document",
+            file_path=file_path,
+            content_type="application/zip",
+            timeout=90,
+        )
         return True, "OK"
     except Exception as exc:
         return False, str(exc)
@@ -1438,7 +1489,10 @@ def run_backup_task(is_auto: bool = False) -> None:
 
     try:
         os.makedirs(backup_dir, exist_ok=True)
-        tmp_dir = tempfile.mkdtemp(prefix="mc_bkp_")
+        # Keep temp backup files on SSD, never on /tmp (tmpfs in RAM on Azure VM)
+        tmp_parent = os.path.join(backup_dir, ".tmp")
+        os.makedirs(tmp_parent, exist_ok=True)
+        tmp_dir = tempfile.mkdtemp(prefix="mc_bkp_", dir=tmp_parent)
         core_zip = os.path.join(backup_dir, f"backup_core_{ts_str}.zip")
         from wallets_config import WALLET_DB_NAMES
         core_dbs = WALLET_DB_NAMES + ["wave2_latency.db", "wave2_ticks.db", "alpha_calls.db", "alpha_paper.db"]
@@ -1488,7 +1542,10 @@ def run_backup_task(is_auto: bool = False) -> None:
             with zipfile.ZipFile(mc_zip, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
                 zf.write(mc_tmp, arcname="db/memecoins.db")
             mc_mb = os.path.getsize(mc_zip) / (1024 * 1024)
-            if mc_mb <= 45.0:
+            send_mc_tg = (not is_auto) or (os.environ.get("BACKUP_SEND_MEMECOINS_TG", "0") == "1")
+            if not send_mc_tg:
+                log(f"[BACKUP] memecoins.db salvato in locale ({mc_mb:.2f} MB), invio TG saltato per backup automatico")
+            elif mc_mb <= 45.0:
                 ok2, err2 = send_telegram_document(
                     mc_zip,
                     caption=f"🗄️ <b>memecoins.db ({ts_str})</b> — {mc_mb:.2f} MB",
@@ -1564,6 +1621,8 @@ def run_backup_task(is_auto: bool = False) -> None:
 
 
 def maybe_run_daily_backup() -> None:
+    if os.environ.get("DISABLE_INLINE_AUTO_BACKUP", "0") == "1":
+        return
     now = datetime.now(LOCAL_TZ)
     if now.hour == 0 and now.minute < 5:
         return
@@ -1779,7 +1838,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         )
                         try:
                             ack_url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/getUpdates?offset={offset}&timeout=0"
-                            with urllib.request.urlopen(ack_url, timeout=5) as resp:
+                            with http_client.open_url(ack_url, timeout=5) as resp:
                                 resp.read()
                         except Exception:
                             pass

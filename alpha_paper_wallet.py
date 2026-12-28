@@ -8,6 +8,7 @@ BASE_DIR = "/home/azureuser/memecoin_bot"
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import paper_trader as pt
+import http_client
 
 from datetime import datetime, timezone
 CALLS_DB = os.path.join(BASE_DIR, "alpha_calls.db")
@@ -128,18 +129,41 @@ def calc_jup_rt_spread_pct(mint: str, tok_raw: int):
     return None
 
 
+_ALPHA_NM_CONN: sqlite3.Connection | None = None
+_ALPHA_NM_CONN_PATH: str | None = None
+
+
+def _get_alpha_nm_conn() -> sqlite3.Connection:
+    global _ALPHA_NM_CONN, _ALPHA_NM_CONN_PATH
+    if _ALPHA_NM_CONN is not None and _ALPHA_NM_CONN_PATH == TICKS_DB:
+        return _ALPHA_NM_CONN
+    if _ALPHA_NM_CONN is not None:
+        try:
+            _ALPHA_NM_CONN.close()
+        except Exception:
+            pass
+        _ALPHA_NM_CONN = None
+        _ALPHA_NM_CONN_PATH = None
+    tconn = sqlite3.connect(TICKS_DB, timeout=2.0)
+    tconn.execute("PRAGMA journal_mode=WAL")
+    tconn.execute(
+        "CREATE TABLE IF NOT EXISTS near_miss ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts_sec REAL NOT NULL, ts_utc TEXT NOT NULL, "
+        "source TEXT NOT NULL, engine TEXT NOT NULL, block_reason TEXT NOT NULL, "
+        "token TEXT NOT NULL, symbol TEXT DEFAULT '', entry_px REAL, liq_usd REAL, "
+        "vol5_usd REAL, avg_trade REAL, buy_ratio REAL, age_min REAL, grads_1h INTEGER, "
+        "jup_impact_pct REAL, jup_rt_spread_pct REAL)"
+    )
+    tconn.commit()
+    _ALPHA_NM_CONN = tconn
+    _ALPHA_NM_CONN_PATH = TICKS_DB
+    return tconn
+
+
 def _record_alpha_near_miss(engine: str, reason: str, r, grads_1h=None, rt_spread=None):
+    global _ALPHA_NM_CONN, _ALPHA_NM_CONN_PATH
     try:
-        tconn = sqlite3.connect(TICKS_DB, timeout=2.0)
-        tconn.execute("PRAGMA journal_mode=WAL")
-        tconn.execute(
-            "CREATE TABLE IF NOT EXISTS near_miss ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts_sec REAL NOT NULL, ts_utc TEXT NOT NULL, "
-            "source TEXT NOT NULL, engine TEXT NOT NULL, block_reason TEXT NOT NULL, "
-            "token TEXT NOT NULL, symbol TEXT DEFAULT '', entry_px REAL, liq_usd REAL, "
-            "vol5_usd REAL, avg_trade REAL, buy_ratio REAL, age_min REAL, grads_1h INTEGER, "
-            "jup_impact_pct REAL, jup_rt_spread_pct REAL)"
-        )
+        tconn = _get_alpha_nm_conn()
         cts = float(r["call_ts"] or time.time())
         ts_utc = datetime.fromtimestamp(cts, tz=timezone.utc).isoformat()
         imp_v = float(r["entry_price_impact"]) if r["entry_price_impact"] is not None else None
@@ -153,8 +177,14 @@ def _record_alpha_near_miss(engine: str, reason: str, r, grads_1h=None, rt_sprea
              px_v, liq_v, grads_1h, imp_v, rt_spread),
         )
         tconn.commit()
-        tconn.close()
     except Exception as exc:
+        if _ALPHA_NM_CONN is not None:
+            try:
+                _ALPHA_NM_CONN.close()
+            except Exception:
+                pass
+            _ALPHA_NM_CONN = None
+            _ALPHA_NM_CONN_PATH = None
         log(f"ERR near_miss {engine}/{reason}: {exc}")
 
 
@@ -166,7 +196,7 @@ def _dex_pairs(mint: str) -> list[dict] | None:
     req = _ur.Request(url, headers={"User-Agent": "alpha-paper/1.0"})
     for attempt in range(2):
         try:
-            with _ur.urlopen(req, timeout=6) as resp:
+            with http_client.open_url(req, timeout=6) as resp:
                 data = _js.loads(resp.read().decode("utf-8"))
             return [
                 p for p in (data.get("pairs") or [])

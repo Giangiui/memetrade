@@ -3,17 +3,40 @@ import datetime
 import json
 import sqlite3
 import time
+import urllib.error
 import urllib.parse
 import urllib.request
+
+import http_client
 
 DB_PATH = "/home/azureuser/memecoin_bot/memecoins.db"
 TIMEOUT = 10
 
 
-def fetch_json(url: str):
+def fetch_json(url: str, attempts: int = 3):
     req = urllib.request.Request(url, headers={"User-Agent": "memecoin-bot/1.0"})
-    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
-        return json.loads(resp.read().decode("utf-8"))
+    for attempt in range(attempts):
+        try:
+            with http_client.open_url(req, timeout=TIMEOUT) as resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            if exc.code in (429, 500, 502, 503, 504) and attempt + 1 < attempts:
+                delay = 2.0 * (2 ** attempt)
+                if exc.code == 429 and exc.headers:
+                    try:
+                        ra = float(exc.headers.get("Retry-After") or 0)
+                        if ra > 0:
+                            delay = min(30.0, max(1.0, ra))
+                    except (TypeError, ValueError):
+                        pass
+                time.sleep(delay)
+                continue
+            raise
+        except Exception:
+            if attempt + 1 < attempts:
+                time.sleep(1.5 * (attempt + 1))
+                continue
+            raise
 
 
 def get_symbol_metrics(symbol: str):

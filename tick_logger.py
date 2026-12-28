@@ -8,6 +8,7 @@ import urllib.request
 from datetime import datetime, timezone
 
 from wallets_config import PAPER_DBS, WALLETS
+import http_client
 _WALLET_KEY_BY_DB = {w["db"]: w["key"] for w in WALLETS}
 TICKS_DB = "/home/azureuser/memecoin_bot/wave2_ticks.db"
 INTERVAL_SEC = 30.0
@@ -184,7 +185,7 @@ def _fetch_chunk(chunk: list[str]) -> dict:
     req = urllib.request.Request(url, headers={"User-Agent": "paper-tick-logger/1.0"})
     for attempt in range(2):
         try:
-            with urllib.request.urlopen(req, timeout=15) as resp:
+            with http_client.open_url(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             return data if isinstance(data, dict) else {}
         except Exception as exc:

@@ -18,6 +18,7 @@ from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 import paper_trader as pt
+import http_client
 from wallets_config import WALLETS
 
 NL = chr(10)
@@ -72,9 +73,19 @@ RPC_URLS = list(dict.fromkeys(u for u in (
     "https://solana-rpc.publicnode.com",
 ) if u))
 MARKET_WINDOW_SEC = 4 * 3600
+SIGNAL_FALLBACK_SCAN_SEC = 30.0
+CB_SHADOW_INTERVAL_SEC = 60.0
 # Snapshots of the last MARKET_WINDOW_SEC by token, extended incrementally by id (snapshots is append-only).
 _MD_SNAPS: dict[str, list[dict]] = {}
 _MD_LAST_SNAP_ID = 0
+_MD_LAST_TOK_SEEN = ""
+_MD_CACHED_RESULT: tuple[dict[str, list[dict]], dict[str, dict], int, float] | None = None
+_SRC_CONN: sqlite3.Connection | None = None
+_SRC_CONN_PATH: str | None = None
+_SRC_CONN_INODE: int | None = None
+_NM_CONN: sqlite3.Connection | None = None
+_NM_CONN_PATH: str | None = None
+_CB_SHADOW_CACHE: dict[str, tuple[str, int, int, float]] = {}
 TICKS_DB = os.path.join(BASE_DIR, "wave2_ticks.db")
 _STOP_EVENT = threading.Event()
 _W_ICONS = {w["key"]: w["icon"] for w in WALLETS}
@@ -257,10 +268,57 @@ def init_wallet_db(path: str) -> sqlite3.Connection:
             conn.execute(f"ALTER TABLE positions ADD COLUMN {col} {col_type}")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_token ON positions(token)")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_pos_status_exit ON positions(status, exit_ts)")
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS circuit_breaker_events ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, reason TEXT, day_pnl REAL)"
+    )
     if conn.execute("SELECT 1 FROM state WHERE key='cash_eur'").fetchone() is None:
         conn.execute("INSERT INTO state(key, value) VALUES('cash_eur', ?)", (f"{START_CAPITAL:.6f}",))
     conn.commit()
     return conn
+
+
+def _get_nm_conn() -> sqlite3.Connection:
+    global _NM_CONN, _NM_CONN_PATH
+    if _NM_CONN is not None and _NM_CONN_PATH == TICKS_DB:
+        return _NM_CONN
+    if _NM_CONN is not None:
+        try:
+            _NM_CONN.close()
+        except Exception:
+            pass
+        _NM_CONN = None
+        _NM_CONN_PATH = None
+    tconn = sqlite3.connect(TICKS_DB, timeout=2.0)
+    tconn.execute("PRAGMA journal_mode=WAL")
+    tconn.execute(
+        "CREATE TABLE IF NOT EXISTS near_miss ("
+        "id INTEGER PRIMARY KEY AUTOINCREMENT, ts_sec REAL NOT NULL, ts_utc TEXT NOT NULL, "
+        "source TEXT NOT NULL, engine TEXT NOT NULL, block_reason TEXT NOT NULL, "
+        "token TEXT NOT NULL, symbol TEXT DEFAULT '', entry_px REAL, liq_usd REAL, "
+        "vol5_usd REAL, avg_trade REAL, buy_ratio REAL, age_min REAL, grads_1h INTEGER, "
+        "jup_impact_pct REAL, jup_rt_spread_pct REAL)"
+    )
+    tconn.commit()
+    _NM_CONN = tconn
+    _NM_CONN_PATH = TICKS_DB
+    return tconn
+
+
+def _close_aux_conns() -> None:
+    global _SRC_CONN, _SRC_CONN_PATH, _SRC_CONN_INODE, _NM_CONN, _NM_CONN_PATH
+    for ref_name in ("src", "nm"):
+        c = _SRC_CONN if ref_name == "src" else _NM_CONN
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
+    _SRC_CONN = None
+    _SRC_CONN_PATH = None
+    _SRC_CONN_INODE = None
+    _NM_CONN = None
+    _NM_CONN_PATH = None
 
 
 def _record_near_miss(
@@ -285,17 +343,9 @@ def _record_near_miss(
     if len(_NM_DEDUP) > 1000:
         for k in [k for k, ts in _NM_DEDUP.items() if now_ts - ts >= 1800.0]:
             _NM_DEDUP.pop(k, None)
+    global _NM_CONN, _NM_CONN_PATH
     try:
-        tconn = sqlite3.connect(TICKS_DB, timeout=2.0)
-        tconn.execute("PRAGMA journal_mode=WAL")
-        tconn.execute(
-            "CREATE TABLE IF NOT EXISTS near_miss ("
-            "id INTEGER PRIMARY KEY AUTOINCREMENT, ts_sec REAL NOT NULL, ts_utc TEXT NOT NULL, "
-            "source TEXT NOT NULL, engine TEXT NOT NULL, block_reason TEXT NOT NULL, "
-            "token TEXT NOT NULL, symbol TEXT DEFAULT '', entry_px REAL, liq_usd REAL, "
-            "vol5_usd REAL, avg_trade REAL, buy_ratio REAL, age_min REAL, grads_1h INTEGER, "
-            "jup_impact_pct REAL, jup_rt_spread_pct REAL)"
-        )
+        tconn = _get_nm_conn()
         ts_utc = datetime.fromtimestamp(now_ts, tz=timezone.utc).isoformat()
         tconn.execute(
             "INSERT INTO near_miss(ts_sec,ts_utc,source,engine,block_reason,token,symbol,"
@@ -308,9 +358,15 @@ def _record_near_miss(
             ),
         )
         tconn.commit()
-        tconn.close()
         _NM_DEDUP[dkey] = now_ts
     except Exception as exc:
+        if _NM_CONN is not None:
+            try:
+                _NM_CONN.close()
+            except Exception:
+                pass
+            _NM_CONN = None
+            _NM_CONN_PATH = None
         log_throttled("near_miss_db", f"near_miss non salvato ({engine} {block_reason} {token}): {exc}")
 
 
@@ -332,6 +388,8 @@ def init_latency_db(path: str) -> sqlite3.Connection:
         "q3_impact_pct REAL,"
         "slippage_3s_pct REAL)"
     )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_lat_ts ON latency_logs(ts)")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_lat_wallet_pos ON latency_logs(wallet, pos_id)")
     conn.commit()
     return conn
 
@@ -423,7 +481,7 @@ def _fetch_token_decimals(mint: str) -> int | None:
     for idx, url in enumerate(RPC_URLS, 1):
         req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
         try:
-            with urllib.request.urlopen(req, timeout=5) as resp:
+            with http_client.open_url(req, timeout=5) as resp:
                 dec = int(json.loads(resp.read().decode("utf-8"))["result"]["value"]["decimals"])
             break
         except Exception as e:
@@ -715,8 +773,11 @@ def check_circuit_breaker(conn: sqlite3.Connection, now_ts: float) -> tuple[bool
     return False, ""
 
 
-def record_circuit_breaker_shadow(conn: sqlite3.Connection, now_ts: float) -> tuple[bool, str]:
-    _ensure_cb_events_table(conn)
+def record_circuit_breaker_shadow(
+    conn: sqlite3.Connection, now_ts: float, ensure_table: bool = True
+) -> tuple[bool, str]:
+    if ensure_table:
+        _ensure_cb_events_table(conn)
     triggered, reason = check_circuit_breaker(conn, now_ts)
     if not triggered:
         return False, ""
@@ -735,9 +796,62 @@ def record_circuit_breaker_shadow(conn: sqlite3.Connection, now_ts: float) -> tu
     return False, reason
 
 
-def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, dict], int, float]:
-    global _MD_LAST_SNAP_ID
+def _maybe_record_cb_shadow(wk: str, conn: sqlite3.Connection, now_ts: float) -> tuple[bool, str]:
+    day_str = datetime.fromtimestamp(now_ts, tz=ROME_TZ).strftime("%Y-%m-%d")
+    cnt_row = conn.execute(
+        "SELECT COUNT(*), COALESCE(MAX(id), 0) FROM positions WHERE status='CLOSED'"
+    ).fetchone()
+    closed_cnt, max_closed_id = int(cnt_row[0]), int(cnt_row[1])
+    prev = _CB_SHADOW_CACHE.get(wk)
+    if (
+        prev is not None
+        and prev[0] == day_str
+        and prev[1] == closed_cnt
+        and prev[2] == max_closed_id
+        and (now_ts - prev[3]) < CB_SHADOW_INTERVAL_SEC
+    ):
+        return False, ""
+    _CB_SHADOW_CACHE[wk] = (day_str, closed_cnt, max_closed_id, now_ts)
+    return record_circuit_breaker_shadow(conn, now_ts, ensure_table=False)
+
+
+def _get_src_conn() -> sqlite3.Connection:
+    global _SRC_CONN, _SRC_CONN_PATH, _SRC_CONN_INODE
+    cur_inode = os.stat(SRC_DB).st_ino if os.path.exists(SRC_DB) else None
+    if (
+        _SRC_CONN is not None
+        and _SRC_CONN_PATH == SRC_DB
+        and cur_inode is not None
+        and cur_inode == _SRC_CONN_INODE
+    ):
+        return _SRC_CONN
+    if _SRC_CONN is not None:
+        try:
+            _SRC_CONN.close()
+        except Exception:
+            pass
+        _SRC_CONN = None
     conn = sqlite3.connect(f"file:{SRC_DB}?mode=ro", uri=True, timeout=8)
+    conn.execute("PRAGMA query_only = ON;")
+    _SRC_CONN = conn
+    _SRC_CONN_PATH = SRC_DB
+    _SRC_CONN_INODE = cur_inode
+    return conn
+
+
+def market_data_changed() -> bool:
+    """Fast index-only check for new snapshots or token updates in memecoins.db."""
+    if _MD_CACHED_RESULT is None:
+        return True
+    conn = _get_src_conn()
+    max_id = int(conn.execute("SELECT COALESCE(MAX(id), 0) FROM snapshots").fetchone()[0] or 0)
+    max_tok_seen = str(conn.execute("SELECT COALESCE(MAX(last_seen_utc), '') FROM tokens").fetchone()[0] or "")
+    return (max_id != _MD_LAST_SNAP_ID) or (max_tok_seen != _MD_LAST_TOK_SEEN)
+
+
+def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, dict], int, float]:
+    global _MD_LAST_SNAP_ID, _MD_LAST_TOK_SEEN, _MD_CACHED_RESULT
+    conn = _get_src_conn()
     cutoff_ts = now_ts - MARKET_WINDOW_SEC
     cutoff_iso = datetime.fromtimestamp(cutoff_ts, tz=timezone.utc).isoformat()
     snap_cols = (
@@ -786,6 +900,7 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
         "FROM tokens WHERE last_seen_utc >= ?",
         (cutoff_iso,),
     ).fetchall()
+    _MD_LAST_TOK_SEEN = str(conn.execute("SELECT COALESCE(MAX(last_seen_utc), '') FROM tokens").fetchone()[0] or "")
 
     meta: dict[str, dict] = {}
     one_h_ago = now_ts - 3600.0
@@ -809,10 +924,10 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
         if src == "pumpfun_grad" and f_ts >= one_h_ago:
             grad_addrs.append(str(addr))
 
-    conn.close()
     grad_vols = [by_token[a][0]["vol5"] for a in grad_addrs if a in by_token and by_token[a]]
     avg_vol5_1h = (sum(grad_vols) / len(grad_vols)) if grad_vols else 0.0
-    return by_token, meta, len(grad_addrs), avg_vol5_1h
+    _MD_CACHED_RESULT = (by_token, meta, len(grad_addrs), avg_vol5_1h)
+    return _MD_CACHED_RESULT
 
 
 def fetch_dex_prices(tokens: list[str]) -> dict[str, float]:
@@ -824,7 +939,7 @@ def fetch_dex_prices(tokens: list[str]) -> dict[str, float]:
         url = f"https://api.dexscreener.com/latest/dex/tokens/{batch}"
         req = urllib.request.Request(url, headers={"User-Agent": "wave3-trader/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with http_client.open_url(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             best: dict[str, tuple[float, float]] = {}
             for p in data.get("pairs") or []:
@@ -1216,7 +1331,7 @@ def _fetch_dex_token_status(token: str, now_ts: float | None = None) -> tuple[st
     url = f"https://api.dexscreener.com/latest/dex/tokens/{token}"
     req = urllib.request.Request(url, headers={"User-Agent": "wave3-trader/1.0"})
     try:
-        with urllib.request.urlopen(req, timeout=6) as resp:
+        with http_client.open_url(req, timeout=6) as resp:
             data = json.loads(resp.read().decode("utf-8"))
         best_liq, best_px, found = -1.0, 0.0, False
         for p in data.get("pairs") or []:
@@ -1591,6 +1706,7 @@ def main() -> None:
         lat_conn = init_latency_db(LAT_DB)
         _load_peaks(conns)
         last_sig_ts = 0.0
+        last_full_scan_ts = 0.0
         last_dex_ts = 0.0
         last_vm_ts = 0.0
         last_vm_alert = 0.0
@@ -1701,15 +1817,20 @@ def main() -> None:
                             else:
                                 maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)), cycle_sell_quotes=cycle_sell_quotes)
 
-                # 3. Scansione segnali ogni 2s
+                # 3. Scansione segnali (salta il lavoro a vuoto quando memecoins.db non ha nuovi dati)
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:
                     now_ts = time.time()  # steps 1-2 may have spent seconds on quotes
                     last_sig_ts = now_ts
-                    by_token, meta, grads_1h, avg_vol5_1h = fetch_market_data(now_ts)
                     for w in WALLETS:
-                        record_circuit_breaker_shadow(conns[w["key"]], now_ts)
+                        _maybe_record_cb_shadow(w["key"], conns[w["key"]], now_ts)
+                    need_scan = market_data_changed() or (now_ts - last_full_scan_ts >= SIGNAL_FALLBACK_SCAN_SEC)
+                    if need_scan:
+                        by_token, meta, grads_1h, avg_vol5_1h = fetch_market_data(now_ts)
+                        last_full_scan_ts = now_ts
+                    else:
+                        by_token, meta, grads_1h, avg_vol5_1h = _MD_CACHED_RESULT
 
-                    for addr, series in by_token.items():
+                    for addr, series in (by_token.items() if need_scan else ()):
                         if _STOP_EVENT.is_set():
                             break
                         last = series[-1]
@@ -1921,6 +2042,8 @@ def main() -> None:
                     lat_conn.close()
                 except Exception:
                     pass
+        _close_aux_conns()
+        pt._close_jup_cache_conn()
         signal.signal(signal.SIGTERM, prev_sigterm)
         signal.signal(signal.SIGINT, prev_sigint)
         _release_instance_lock(lock_file)

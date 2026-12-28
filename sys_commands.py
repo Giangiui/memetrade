@@ -127,7 +127,8 @@ def build_disk_message() -> str:
     total_db = 0
     paths = sorted(glob.glob(os.path.join(BASE_DIR, "*.db*")))
     for p in paths:
-        if p.endswith("-shm"):
+        bn = os.path.basename(p)
+        if bn.endswith("-shm") or ".bak" in bn or not (bn.endswith(".db") or bn.endswith(".db-wal")):
             continue
         try:
             sz = os.path.getsize(p)

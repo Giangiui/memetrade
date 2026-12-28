@@ -165,7 +165,7 @@ def _notify_tg(msg: str) -> None:
             return
         for attempt in range(1, 4):
             try:
-                resp = requests.post(
+                resp = session.post(
                     f"https://api.telegram.org/bot{token}/sendMessage",
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
                     timeout=10,

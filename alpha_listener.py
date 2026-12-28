@@ -15,6 +15,7 @@ BASE_DIR = "/home/azureuser/memecoin_bot"
 if BASE_DIR not in sys.path:
     sys.path.insert(0, BASE_DIR)
 import paper_trader as pt
+import http_client
 
 NL = chr(10)
 ENV_PATH = os.path.join(BASE_DIR, "alpha.env")
@@ -189,7 +190,7 @@ def init_db() -> sqlite3.Connection:
 def http_get_json(url: str, timeout: int = 8):
     req = urllib.request.Request(url, headers={"User-Agent": "alpha-listener/1.2"})
     try:
-        with urllib.request.urlopen(req, timeout=timeout) as resp:
+        with http_client.open_url(req, timeout=timeout) as resp:
             return json.loads(resp.read().decode("utf-8"))
     except Exception:
         return None
@@ -633,116 +634,166 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
         await notify_tg(NL.join(lines))
 
 
-async def tracker_loop(conn: sqlite3.Connection):
+TRACKER_MAX_CONCURRENCY = 4
+
+
+async def _fetch_tracker_mult(
+    sem: asyncio.Semaphore,
+    mint: str,
+    jup_ok: int,
+    tok_raw: int,
+    entry_px: float | None,
+    entry_dex: str,
+    usdc_in: float,
+) -> float | None:
+    async with sem:
+        mult = None
+        if jup_ok and tok_raw > 0:
+            q = await asyncio.to_thread(jupiter_quote, mint, USDC_MINT, int(tok_raw))
+            if q:
+                usdc_out = int(q["outAmount"]) / 1_000_000.0
+                mult = usdc_out / usdc_in
+
+        if mult is None and entry_px and entry_px > 0:
+            dex = await asyncio.to_thread(fetch_dexscreener, mint)
+            on_curve = (entry_dex or "").lower() in ("", "bonding", "pumpfun")
+            if dex and not on_curve and dex.get("liq", 0) < 500:
+                mult = 0.0  # rugged pool: a price DexScreener still shows is stale
+            elif dex and dex.get("px", 0) > 0:
+                mult = dex["px"] / entry_px
+            elif dex and dex.get("liq", 0) < 500:
+                mult = 0.0
+        return mult
+
+
+async def _tracker_step(
+    conn: sqlite3.Connection,
+    now_ts: float | None = None,
+    max_concurrency: int = TRACKER_MAX_CONCURRENCY,
+) -> int:
     usdc_in = TRADE_SIZE_USDC
+    now_v = now_ts if now_ts is not None else time.time()
+    rows = conn.execute(
+        "SELECT id, call_ts, sender_username, is_top_caller, mint, symbol, "
+        "entry_jup_ok, entry_tok_raw, entry_px_dex, entry_mc, "
+        "m5_mult, m15_mult, m30_mult, m60_mult, h2_mult, h4_mult, h12_mult, h24_mult, "
+        "peak_mult, peak_min, last_check_ts, COALESCE(alerted_mult, 1.0), COALESCE(dex, '') "
+        "FROM calls WHERE status='TRACKING'"
+    ).fetchall()
+
+    due = []
+    for r in rows:
+        call_ts = r[1]
+        last_chk = r[20]
+        age_min = (now_v - call_ts) / 60.0
+        if age_min < 65.0:
+            min_gap = 55.0
+        elif age_min < 365.0:
+            min_gap = 290.0
+        else:
+            min_gap = 890.0
+        if (now_v - (last_chk or 0.0)) >= min_gap:
+            due.append((r, age_min))
+
+    if not due:
+        return 0
+
+    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
+    results = await asyncio.gather(
+        *(
+            _fetch_tracker_mult(sem, r[4], r[6], r[7], r[8], r[22], usdc_in)
+            for r, _ in due
+        ),
+        return_exceptions=True,
+    )
+
+    pending_alerts: list[tuple[str, str]] = []
+    updated = 0
+    for (r, age_min), mult_res in zip(due, results):
+        (
+            cid, call_ts, usr, is_top, mint, sym,
+            jup_ok, tok_raw, entry_px, entry_mc,
+            m5, m15, m30, m60, h2, h4, h12, h24,
+            peak_m, peak_min, last_chk, alerted_m, entry_dex,
+        ) = r
+        mult = None if isinstance(mult_res, Exception) else mult_res
+
+        if mult is not None:
+            if mult > (peak_m or 0.0):
+                peak_m = mult
+                peak_min = round(age_min, 1)
+            if 5.0 <= age_min < 10.0 and m5 is None:
+                m5 = round(mult, 4)
+            if 15.0 <= age_min < 25.0 and m15 is None:
+                m15 = round(mult, 4)
+            if 30.0 <= age_min < 45.0 and m30 is None:
+                m30 = round(mult, 4)
+            if 60.0 <= age_min < 90.0 and m60 is None:
+                m60 = round(mult, 4)
+            if 120.0 <= age_min < 180.0 and h2 is None:
+                h2 = round(mult, 4)
+            if 240.0 <= age_min < 330.0 and h4 is None:
+                h4 = round(mult, 4)
+            if 720.0 <= age_min < 840.0 and h12 is None:
+                h12 = round(mult, 4)
+            if 1440.0 <= age_min < 1500.0 and h24 is None:
+                h24 = round(mult, 4)
+
+            crossed = [m for m in ALERT_MILESTONES if mult >= m and m > (alerted_m or 1.0)]
+            new_alerted = max(crossed) if crossed else (alerted_m or 1.0)
+
+            status = "DONE" if age_min >= (125.0 if usr == "sn0wiper" else (250.0 if usr == "veritas" else 1445.0)) else "TRACKING"
+            conn.execute("""
+                UPDATE calls
+                SET m5_mult=?, m15_mult=?, m30_mult=?, m60_mult=?,
+                    h2_mult=?, h4_mult=?, h12_mult=?, h24_mult=?,
+                    peak_mult=?, peak_min=?, last_mult=?, last_check_ts=?,
+                    alerted_mult=?, status=?
+                WHERE id=?
+            """, (
+                m5, m15, m30, m60, h2, h4, h12, h24,
+                round(peak_m, 4), peak_min, round(mult, 4), now_v,
+                new_alerted, status, cid,
+            ))
+            updated += 1
+
+            if crossed:
+                pct = (mult - 1.0) * 100.0
+                star = "👑" if is_top else "👤"
+                label_sym = html.escape(sym or mint[:8])
+                est_mc = fmt_k((entry_mc or 0) * mult) if entry_mc else "n/d"
+                alert_msg = NL.join([
+                    f"🚀 <b>ALPHA PUMP {new_alerted:.0f}x!</b> — <b>{label_sym}</b>",
+                    f"📈 Ora: <b>+{pct:.0f}% ({mult:.2f}x)</b> in {fmt_elapsed(age_min)} | MC ~{est_mc}",
+                    f"{star} Caller: <b>{html.escape(usr or '?')}</b>",
+                    f"🔑 Mint: <code>{mint}</code>",
+                ])
+                if usr not in ("sn0wiper", "veritas"):
+                    pending_alerts.append((alert_msg, f"ALERT {new_alerted:.0f}x | {sym or mint[:8]} ({mult:.2f}x in {age_min:.1f}m)"))
+                else:
+                    log(f"ALERT {new_alerted:.0f}x | {sym or mint[:8]} ({mult:.2f}x in {age_min:.1f}m)")
+        else:
+            status = "DONE" if age_min >= (130.0 if usr == "sn0wiper" else (255.0 if usr == "veritas" else 1450.0)) else "TRACKING"
+            conn.execute(
+                "UPDATE calls SET last_check_ts=?, status=? WHERE id=?",
+                (now_v, status, cid),
+            )
+            updated += 1
+
+    if updated:
+        conn.commit()
+
+    for alert_msg, log_line in pending_alerts:
+        await notify_tg(alert_msg)
+        log(log_line)
+
+    return updated
+
+
+async def tracker_loop(conn: sqlite3.Connection):
     while True:
         try:
-            now_ts = time.time()
-            rows = conn.execute(
-                "SELECT id, call_ts, sender_username, is_top_caller, mint, symbol, "
-                "entry_jup_ok, entry_tok_raw, entry_px_dex, entry_mc, "
-                "m5_mult, m15_mult, m30_mult, m60_mult, h2_mult, h4_mult, h12_mult, h24_mult, "
-                "peak_mult, peak_min, last_check_ts, COALESCE(alerted_mult, 1.0), COALESCE(dex, '') "
-                "FROM calls WHERE status='TRACKING'"
-            ).fetchall()
-
-            for r in rows:
-                (
-                    cid, call_ts, usr, is_top, mint, sym,
-                    jup_ok, tok_raw, entry_px, entry_mc,
-                    m5, m15, m30, m60, h2, h4, h12, h24,
-                    peak_m, peak_min, last_chk, alerted_m, entry_dex,
-                ) = r
-                age_min = (now_ts - call_ts) / 60.0
-
-                if age_min < 65.0:
-                    min_gap = 55.0
-                elif age_min < 365.0:
-                    min_gap = 290.0
-                else:
-                    min_gap = 890.0
-
-                if (now_ts - (last_chk or 0.0)) < min_gap:
-                    continue
-
-                mult = None
-                if jup_ok and tok_raw > 0:
-                    q = await asyncio.to_thread(jupiter_quote, mint, USDC_MINT, int(tok_raw))
-                    if q:
-                        usdc_out = int(q["outAmount"]) / 1_000_000.0
-                        mult = usdc_out / usdc_in
-
-                if mult is None and entry_px and entry_px > 0:
-                    dex = await asyncio.to_thread(fetch_dexscreener, mint)
-                    on_curve = (entry_dex or "").lower() in ("", "bonding", "pumpfun")
-                    if dex and not on_curve and dex.get("liq", 0) < 500:
-                        mult = 0.0  # rugged pool: a price DexScreener still shows is stale
-                    elif dex and dex.get("px", 0) > 0:
-                        mult = dex["px"] / entry_px
-                    elif dex and dex.get("liq", 0) < 500:
-                        mult = 0.0
-
-                if mult is not None:
-                    if mult > (peak_m or 0.0):
-                        peak_m = mult
-                        peak_min = round(age_min, 1)
-                    if 5.0 <= age_min < 10.0 and m5 is None:
-                        m5 = round(mult, 4)
-                    if 15.0 <= age_min < 25.0 and m15 is None:
-                        m15 = round(mult, 4)
-                    if 30.0 <= age_min < 45.0 and m30 is None:
-                        m30 = round(mult, 4)
-                    if 60.0 <= age_min < 90.0 and m60 is None:
-                        m60 = round(mult, 4)
-                    if 120.0 <= age_min < 180.0 and h2 is None:
-                        h2 = round(mult, 4)
-                    if 240.0 <= age_min < 330.0 and h4 is None:
-                        h4 = round(mult, 4)
-                    if 720.0 <= age_min < 840.0 and h12 is None:
-                        h12 = round(mult, 4)
-                    if 1440.0 <= age_min < 1500.0 and h24 is None:
-                        h24 = round(mult, 4)
-
-                    # Controllo milestone di salita (2x, 3x, 5x, 10x)
-                    crossed = [m for m in ALERT_MILESTONES if mult >= m and m > (alerted_m or 1.0)]
-                    new_alerted = max(crossed) if crossed else (alerted_m or 1.0)
-
-                    status = "DONE" if age_min >= (125.0 if usr == "sn0wiper" else (250.0 if usr == "veritas" else 1445.0)) else "TRACKING"
-                    conn.execute("""
-                        UPDATE calls
-                        SET m5_mult=?, m15_mult=?, m30_mult=?, m60_mult=?,
-                            h2_mult=?, h4_mult=?, h12_mult=?, h24_mult=?,
-                            peak_mult=?, peak_min=?, last_mult=?, last_check_ts=?,
-                            alerted_mult=?, status=?
-                        WHERE id=?
-                    """, (
-                        m5, m15, m30, m60, h2, h4, h12, h24,
-                        round(peak_m, 4), peak_min, round(mult, 4), now_ts,
-                        new_alerted, status, cid,
-                    ))
-                    conn.commit()
-
-                    if crossed:
-                        pct = (mult - 1.0) * 100.0
-                        star = "👑" if is_top else "👤"
-                        label_sym = html.escape(sym or mint[:8])
-                        est_mc = fmt_k((entry_mc or 0) * mult) if entry_mc else "n/d"
-                        alert_msg = NL.join([
-                            f"🚀 <b>ALPHA PUMP {new_alerted:.0f}x!</b> — <b>{label_sym}</b>",
-                            f"📈 Ora: <b>+{pct:.0f}% ({mult:.2f}x)</b> in {fmt_elapsed(age_min)} | MC ~{est_mc}",
-                            f"{star} Caller: <b>{html.escape(usr or '?')}</b>",
-                            f"🔑 Mint: <code>{mint}</code>",
-                        ])
-                        if usr not in ("sn0wiper", "veritas"):
-                            await notify_tg(alert_msg)
-                        log(f"ALERT {new_alerted:.0f}x | {sym or mint[:8]} ({mult:.2f}x in {age_min:.1f}m)")
-                else:
-                    status = "DONE" if age_min >= (130.0 if usr == "sn0wiper" else (255.0 if usr == "veritas" else 1450.0)) else "TRACKING"
-                    conn.execute(
-                        "UPDATE calls SET last_check_ts=?, status=? WHERE id=?",
-                        (now_ts, status, cid),
-                    )
-                    conn.commit()
+            await _tracker_step(conn)
         except Exception as exc:
             log(f"ERR tracker_loop: {exc}")
 

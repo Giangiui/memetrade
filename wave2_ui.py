@@ -10,6 +10,7 @@ from datetime import datetime
 from zoneinfo import ZoneInfo
 
 from wallets_config import WALLETS
+import http_client
 
 BASE_DIR = "/home/azureuser/memecoin_bot"
 EUR_USD = float(os.environ.get("EUR_USD", "1.08"))
@@ -89,7 +90,7 @@ def _fetch_dex_live(tokens: list[str]) -> dict[str, dict]:
         url = f"https://api.dexscreener.com/latest/dex/tokens/{batch}"
         req = urllib.request.Request(url, headers={"User-Agent": "wave3-ui/1.0"})
         try:
-            with urllib.request.urlopen(req, timeout=6) as resp:
+            with http_client.open_url(req, timeout=6) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             for p in data.get("pairs") or []:
                 addr = (p.get("baseToken") or {}).get("address")
