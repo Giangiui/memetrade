@@ -80,7 +80,8 @@ _PENDING_SHADOW_KEYS: set[tuple[str, str]] = set()
 _ACTIVE_SHADOW_BATCHES: dict[tuple[str, int], dict] = {}
 _SHADOW_RESULTS: list[dict] = []
 _NM_DEDUP: dict[tuple[str, str, str], float] = {}
-_WAKE_OUTSIDE_SEEN: set[str] = set()
+WAKE_OUTSIDE_TTL_SEC = 24 * 3600.0
+_WAKE_OUTSIDE_SEEN: dict[str, float] = {}
 _TOK_DEC_CACHE: dict[str, int] = {}
 # getTokenSupply endpoints, tried in order (SOLANA_RPC_URL, if set, first)
 RPC_URLS = list(dict.fromkeys(u for u in (
@@ -1191,6 +1192,14 @@ def check_wake_signal(
     return True, sig_info
 
 
+def prune_wake_outside_seen(now_ts: float) -> int:
+    """Drop _WAKE_OUTSIDE_SEEN entries older than WAKE_OUTSIDE_TTL_SEC (24h)."""
+    expired = [m for m, ts in _WAKE_OUTSIDE_SEEN.items() if (now_ts - float(ts)) > WAKE_OUTSIDE_TTL_SEC]
+    for m in expired:
+        _WAKE_OUTSIDE_SEEN.pop(m, None)
+    return len(expired)
+
+
 def _fetch_wake_token_meta(addrs: list[str]) -> dict[str, dict]:
     """Lightweight primary-key lookup on memecoins.db only for tokens passing in-memory WAKE prefilter."""
     out: dict[str, dict] = {}
@@ -2083,6 +2092,7 @@ def build_daily_recap_message(conns: dict[str, sqlite3.Connection], day_label: s
         ("breakout", "📈 <b>Breakout</b>"),
         ("boost",    "🚀 <b>Boost &amp; Combo</b>"),
         ("frenzy",   "🔥 <b>Frenzy</b>"),
+        ("wake",     "🌅 <b>Wake-Up</b>"),
         ("other",    "🧩 <b>Altro</b>"),
     ]
     fam_items = {k: [] for k, _ in families}
@@ -2127,6 +2137,8 @@ def build_daily_recap_message(conns: dict[str, sqlite3.Connection], day_label: s
             fk = "boost"
         elif k.startswith("F"):
             fk = "frenzy"
+        elif w.get("category") == "WAKE" or k.startswith("W"):
+            fk = "wake"
         else:
             fk = "other"
         fam_items[fk].append({
@@ -2490,6 +2502,7 @@ def main() -> None:
                     if need_scan and not _STOP_EVENT.is_set():
                         wake_wallets = [w for w in WALLETS if w.get("category") == "WAKE" and w.get("active", True)]
                         if wake_wallets:
+                            prune_wake_outside_seen(now_ts)
                             wake_pre = [a for a, ser in by_token.items() if _wake_series_prefilter(ser, now_ts)]
                             if wake_pre:
                                 wake_meta = _fetch_wake_token_meta(wake_pre)
@@ -2505,7 +2518,7 @@ def main() -> None:
                                     ok_w, sig_w = check_wake_signal(w_ser, w_tm, now_ts)
                                     if not ok_w:
                                         if sig_w.get("reason") == "WAKE_OUTSIDE_06_12" and w_addr not in _WAKE_OUTSIDE_SEEN:
-                                            _WAKE_OUTSIDE_SEEN.add(w_addr)
+                                            _WAKE_OUTSIDE_SEEN[w_addr] = now_ts
                                             _record_near_miss(
                                                 "WAKE", "WAKE_OUTSIDE_06_12", w_addr, w_sym, now_ts,
                                                 entry_px=float(w_last.get("px") or 0.0), liq_usd=sig_w.get("liq"),

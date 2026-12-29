@@ -202,6 +202,33 @@ class TestW1Wake(unittest.TestCase):
             self.assertIn("W1_WAKE", msg)
             self.assertIn("0/30t", msg)
 
+    def test_daily_recap_renders_dedicated_wake_section(self):
+        now_ts = _ts_rome(10, 0)
+        pid = w2._open_position_atomic(
+            self.conn, "MintRecapW1", "RECAPW", now_ts - 3600, now_ts, 10.0, 0.0100,
+            1_000_000_000, 25000.0, 5000.0, 125.0, 0.62, 240.0, 1.0, 20, 10000.0, tok_dec=6,
+        )
+        self.conn.execute(
+            "UPDATE positions SET status='CLOSED', exit_ts=?, exit_px=0.031, rem_token_raw='0', "
+            "realized_eur=31.0, pnl_eur=21.0, pnl_pct=210.0, exit_reason='TP_3X' WHERE id=?",
+            (now_ts - 600, pid),
+        )
+        self.conn.commit()
+        recap = w2.build_daily_recap_message({"W1_WAKE": self.conn}, "2026-12-29")
+        self.assertIn("🌅 <b>Wake-Up</b>", recap)
+        self.assertIn("W1_WAKE", recap)
+        self.assertNotIn("🧩 <b>Altro</b>", recap)
+
+    def test_wake_outside_seen_pruning_24h(self):
+        now_ts = _ts_rome(9, 0)
+        w2._WAKE_OUTSIDE_SEEN.clear()
+        w2._WAKE_OUTSIDE_SEEN["OldMint"] = now_ts - (w2.WAKE_OUTSIDE_TTL_SEC + 120.0)
+        w2._WAKE_OUTSIDE_SEEN["FreshMint"] = now_ts - 3600.0
+        removed = w2.prune_wake_outside_seen(now_ts)
+        self.assertEqual(removed, 1)
+        self.assertNotIn("OldMint", w2._WAKE_OUTSIDE_SEEN)
+        self.assertIn("FreshMint", w2._WAKE_OUTSIDE_SEEN)
+
 
 if __name__ == "__main__":
     unittest.main()
