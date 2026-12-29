@@ -14,13 +14,10 @@ STATE_FILE = os.path.join(BASE_DIR, "milestone_state.json")
 NL = chr(10)
 ROME_TZ = ZoneInfo("Europe/Rome")
 
-# Canonical cohort v4 start timestamps (single source of truth; Sn0wiper imported from sys_commands)
+# Canonical cohort v4 start timestamps (single source of truth)
 WAVE2_V4_COHORT_TS = 1798492994  # 2026-12-28 21:23:14 UTC (deploy 7eb9869: Wave2 v4 + W_VERITAS_V3)
 VERITAS_V3_COHORT_TS = WAVE2_V4_COHORT_TS
-try:
-    from sys_commands import SNOW_CHANNEL_V3_CUTOVER_TS as SNOW_V4_COHORT_TS
-except Exception:
-    SNOW_V4_COHORT_TS = 1798381121  # 2026-12-27 14:18:41 UTC (Sn0wiper PRO S 3.0)
+SNOW_V4_COHORT_TS = 1798493459  # 2026-12-28 21:30:59 UTC (deploy 40d0158: Sn0wiper v4)
 
 # Data Gate v2 cutoff (2026-12-29T07:16:47Z): prefix without trailing 'Z' matches both '...Z' and '...+00:00'
 DATA_V2_CUTOFF_ISO = "2026-12-29T07:16:47"

@@ -101,8 +101,12 @@ class TestTargetV4AndDataGate(unittest.TestCase):
             ("CLOSED", cm.WAVE2_V4_COHORT_TS + 50),
             ("CLOSED", cm.WAVE2_V4_COHORT_TS + 120),
         ])
-        # Alpha: W_SNOW_S70_25 has 2 pre-cutover + 2 post-cutover; W_VERITAS_V3 has 1 pre + 1 post
+        # Canonical Sn0wiper v4 cohort cutoff matches deploy 40d0158 (1798493459), not channel v3 cutover (1798381121)
+        self.assertEqual(cm.SNOW_V4_COHORT_TS, 1798493459)
+
+        # Alpha: W_SNOW_S70_25 has pre-v4 (including exact channel v3 cutover 1798381121) + 2 post-v4; W_VERITAS_V3 has 1 pre + 1 post
         self._make_alpha_db([
+            ("W_SNOW_S70_25", "CLOSED", 1798381121),
             ("W_SNOW_S70_25", "CLOSED", cm.SNOW_V4_COHORT_TS - 10),
             ("W_SNOW_S70_25", "CLOSED", cm.SNOW_V4_COHORT_TS - 500),
             ("W_SNOW_S70_25", "CLOSED", cm.SNOW_V4_COHORT_TS),
