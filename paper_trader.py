@@ -209,6 +209,22 @@ def answer_callback_query(callback_id: str, text: str = "") -> None:
     except Exception as exc:
         log(f"[TG CB ERROR] {exc}")
 
+
+def send_chat_action(action: str = "typing", chat_id: str | None = None) -> None:
+    """Best-effort Telegram sendChatAction with short timeout (never raises or blocks)."""
+    cid = str(chat_id or TG_CHAT_ID or "").strip()
+    if not TG_BOT_TOKEN or not cid:
+        return
+    url = f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendChatAction"
+    payload = urllib.parse.urlencode({"chat_id": cid, "action": action}).encode("utf-8")
+    req = urllib.request.Request(url, data=payload, method="POST")
+    req_timeout = 1.5 if (http_client._urlopen_is_patched() or http_client.requests is None) else (1.0, 1.5)
+    try:
+        with http_client.open_url(req, timeout=req_timeout) as resp:
+            resp.read()
+    except Exception:
+        pass
+
 JUP_CACHE_DB = "/dev/shm/jup_cache.db"
 JUP_CACHE_TTL_DEFAULT = 6.0
 JUP_METRICS_FLUSH_SEC = 15.0
@@ -1782,6 +1798,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     elif cb_data == "send_open":
                         import wave2_ui
                         answer_callback_query(cb_id, "Apro /open")
+                        send_chat_action("typing", cb_chat_id)
                         op_txt, op_mk = wave2_ui.build_w2_open_message()
                         send_telegram(op_txt, reply_markup=op_mk)
                     elif cb_data == "open_moonbag":
@@ -2022,6 +2039,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram(help_msg)
             elif text in ("/open", "open", "/allopen", "allopen"):
                 import wave2_ui
+                send_chat_action("typing")
                 op_txt, op_mk = wave2_ui.build_w2_open_message()
                 send_telegram(op_txt, reply_markup=op_mk)
             elif text in ("/target", "/targets", "target", "targets"):

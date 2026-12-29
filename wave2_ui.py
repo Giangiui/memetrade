@@ -1,18 +1,23 @@
 from __future__ import annotations
 
 import html
+import http.client
 import json
 import os
 import sqlite3
 import time
 import urllib.request
-from datetime import datetime
+from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 
 from wallets_config import WALLETS
 import http_client
 
 BASE_DIR = "/home/azureuser/memecoin_bot"
+TICKS_DB = os.path.join(BASE_DIR, "wave2_ticks.db")
+MEMECOINS_DB = os.path.join(BASE_DIR, "memecoins.db")
+DEX_LIVE_CACHE_TTL = 3.0
+_DEX_LIVE_CACHE: dict[str, tuple[float, dict]] = {}
 EUR_USD = float(os.environ.get("EUR_USD", "1.08"))
 START_CAPITAL = 1000.0
 ROME_TZ = ZoneInfo("Europe/Rome")
@@ -55,6 +60,7 @@ def _load_wallet_data(db_path: str, with_closed: bool = True) -> dict:
         return out
     try:
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        conn.execute("PRAGMA query_only = ON;")
     except sqlite3.Error as exc:
         print(f"[wave2_ui] {db_path} non leggibile: {exc}", flush=True)
         return out
@@ -81,25 +87,163 @@ def _load_wallet_data(db_path: str, with_closed: bool = True) -> dict:
     return out
 
 
+def _is_conn_error(exc: Exception) -> bool:
+    if isinstance(exc, (ConnectionError, http.client.RemoteDisconnected)):
+        return True
+    reqs = getattr(http_client, "requests", None)
+    if reqs is not None:
+        conn_cls = getattr(getattr(reqs, "exceptions", None), "ConnectionError", None)
+        if conn_cls is not None and isinstance(exc, conn_cls):
+            return True
+    low = f"{type(exc).__name__} {exc}".lower()
+    return "remotedisconnected" in low or "connectionreset" in low or "connection aborted" in low
+
+
+def _parse_dex_pairs(data) -> list[dict]:
+    if isinstance(data, list):
+        return [p for p in data if isinstance(p, dict)]
+    if isinstance(data, dict):
+        return [p for p in (data.get("pairs") or []) if isinstance(p, dict)]
+    return []
+
+
+def _fmt_age_short(age_s: float) -> str:
+    s = max(0, int(age_s))
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    return f"{s // 3600}h"
+
+
 def _fetch_dex_live(tokens: list[str]) -> dict[str, dict]:
     res: dict[str, dict] = {}
     if not tokens:
         return res
-    for i in range(0, len(tokens), 25):
-        batch = ",".join(tokens[i:i + 25])
-        url = f"https://api.dexscreener.com/latest/dex/tokens/{batch}"
-        req = urllib.request.Request(url, headers={"User-Agent": "wave3-ui/1.0"})
+
+    now_mono = time.monotonic()
+    if len(_DEX_LIVE_CACHE) > 200:
+        for k in [k for k, (ts_c, _) in _DEX_LIVE_CACHE.items() if now_mono - ts_c > DEX_LIVE_CACHE_TTL]:
+            _DEX_LIVE_CACHE.pop(k, None)
+
+    to_fetch: list[str] = []
+    for tok in dict.fromkeys(tokens):
+        cached = _DEX_LIVE_CACHE.get(tok)
+        if cached is not None and (now_mono - cached[0]) <= DEX_LIVE_CACHE_TTL:
+            res[tok] = dict(cached[1])
+        else:
+            to_fetch.append(tok)
+
+    if not to_fetch:
+        return res
+
+    req_timeout = 2.5 if (http_client._urlopen_is_patched() or http_client.requests is None) else (1.5, 2.5)
+    for i in range(0, len(to_fetch), 25):
+        batch = ",".join(to_fetch[i:i + 25])
+        endpoints = (
+            ("v1", f"https://api.dexscreener.com/tokens/v1/solana/{batch}"),
+            ("latest", f"https://api.dexscreener.com/latest/dex/tokens/{batch}"),
+        )
+        batch_res: dict[str, dict] = {}
+        for ep_tag, url in endpoints:
+            for attempt in range(2):
+                req = urllib.request.Request(url, headers={"User-Agent": "wave3-ui/1.0"})
+                try:
+                    with http_client.open_url(req, timeout=req_timeout) as resp:
+                        data = json.loads(resp.read().decode("utf-8"))
+                    for p in _parse_dex_pairs(data):
+                        addr = (p.get("baseToken") or {}).get("address")
+                        px = float(p.get("priceUsd") or 0.0)
+                        liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+                        if addr and px > 0 and (addr not in batch_res or liq > batch_res[addr]["liq"]):
+                            batch_res[addr] = {"px": px, "liq": liq, "src": "dex", "age_s": 0.0}
+                    break
+                except Exception as exc:
+                    if attempt == 0 and _is_conn_error(exc):
+                        http_client.reset_session()
+                        print(f"[OPEN DEX ERR] {ep_tag} stale socket, retry: {exc}", flush=True)
+                        continue
+                    print(f"[OPEN DEX ERR] {ep_tag}: {exc}", flush=True)
+                    break
+            if batch_res:
+                break
+        if batch_res:
+            ts_now = time.monotonic()
+            for addr, entry in batch_res.items():
+                _DEX_LIVE_CACHE[addr] = (ts_now, dict(entry))
+                res[addr] = entry
+    return res
+
+
+def _fetch_local_price_fallback(tokens: list[str], now_ts: float | None = None) -> dict[str, dict]:
+    """Read-only local fallback: latest non-outlier tick in wave2_ticks.db, then memecoins.db snapshots."""
+    res: dict[str, dict] = {}
+    if not tokens:
+        return res
+    now_v = now_ts if now_ts is not None else time.time()
+    remaining = list(dict.fromkeys(tokens))
+
+    if os.path.exists(TICKS_DB):
+        conn = None
         try:
-            with http_client.open_url(req, timeout=6) as resp:
-                data = json.loads(resp.read().decode("utf-8"))
-            for p in data.get("pairs") or []:
-                addr = (p.get("baseToken") or {}).get("address")
-                px = float(p.get("priceUsd") or 0.0)
-                liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
-                if addr and px > 0 and (addr not in res or liq > res[addr]["liq"]):
-                    res[addr] = {"px": px, "liq": liq}
-        except Exception:
-            continue
+            conn = sqlite3.connect(f"file:{TICKS_DB}?mode=ro", uri=True, timeout=2)
+            conn.execute("PRAGMA query_only = ON;")
+            for tok in remaining:
+                row = conn.execute(
+                    "SELECT price_usd, liq_usd, ts_sec FROM ticks "
+                    "WHERE token = ? AND COALESCE(is_outlier, 0) = 0 AND price_usd > 0 "
+                    "ORDER BY ts_sec DESC LIMIT 1",
+                    (tok,),
+                ).fetchone()
+                if row and row[0] and float(row[0]) > 0:
+                    age_s = max(0.0, now_v - float(row[2])) if row[2] is not None else 0.0
+                    res[tok] = {
+                        "px": float(row[0]),
+                        "liq": float(row[1] or 0.0),
+                        "src": "tick",
+                        "age_s": age_s,
+                    }
+        except sqlite3.Error as exc:
+            print(f"[OPEN DEX ERR] ticks fallback: {exc}", flush=True)
+        finally:
+            if conn is not None:
+                conn.close()
+
+    still_missing = [t for t in remaining if t not in res]
+    if still_missing and os.path.exists(MEMECOINS_DB):
+        conn = None
+        try:
+            conn = sqlite3.connect(f"file:{MEMECOINS_DB}?mode=ro", uri=True, timeout=2)
+            conn.execute("PRAGMA query_only = ON;")
+            for tok in still_missing:
+                row = conn.execute(
+                    "SELECT price_usd, liquidity_usd, collected_at_utc FROM snapshots "
+                    "WHERE token_address = ? AND price_usd > 0 "
+                    "ORDER BY collected_at_utc DESC LIMIT 1",
+                    (tok,),
+                ).fetchone()
+                if row and row[0] and float(row[0]) > 0:
+                    age_s = 0.0
+                    if row[2]:
+                        try:
+                            dt = datetime.fromisoformat(str(row[2]).replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            age_s = max(0.0, now_v - dt.timestamp())
+                        except Exception:
+                            age_s = 0.0
+                    res[tok] = {
+                        "px": float(row[0]),
+                        "liq": float(row[1] or 0.0),
+                        "src": "snap",
+                        "age_s": age_s,
+                    }
+        except sqlite3.Error as exc:
+            print(f"[OPEN DEX ERR] snapshots fallback: {exc}", flush=True)
+        finally:
+            if conn is not None:
+                conn.close()
+
     return res
 
 
@@ -245,19 +389,35 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
             kb = [[{"text": mb_lbl, "callback_data": "open_moonbag"}, {"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}]]
         return NL.join(lines), {"inline_keyboard": kb}
 
-    live_map = _fetch_dex_live(list(by_tok.keys()))
+    tok_list = list(by_tok.keys())
+    live_map = _fetch_dex_live(tok_list)
+    missing_toks = [t for t in tok_list if not (live_map.get(t) and float(live_map[t].get("px") or 0.0) > 0)]
+    if missing_toks:
+        fb_map = _fetch_local_price_fallback(missing_toks, now_ts=now_ts)
+        for t, entry in fb_map.items():
+            live_map[t] = entry
+
     tot_unr = 0.0
+    any_priced = False
+    any_fb = False
     tok_blocks = []
 
     for tok, items in by_tok.items():
         first_p = items[0][1]
         sym = html.escape(str(first_p.get("symbol") or tok[:8]))
         lv = live_map.get(tok)
-        cur_px = lv["px"] if lv else 0.0
-        cur_liq = lv["liq"] if lv else (first_p.get("liq_usd") or 0.0)
+        cur_px = float(lv["px"]) if (lv and lv.get("px")) else 0.0
+        has_px = cur_px > 0
+        is_fb = bool(has_px and lv.get("src") in ("tick", "snap"))
+        if is_fb:
+            any_fb = True
+        fb_mark = "~" if is_fb else ""
+        fb_age = f" (~{_fmt_age_short(float(lv.get('age_s') or 0.0))})" if is_fb else ""
+        cur_liq = float(lv["liq"]) if (lv and lv.get("liq")) else float(first_p.get("liq_usd") or 0.0)
 
         pcts = []
         tok_pnl = 0.0
+        tok_has_val = False
         w_lines = []
         ent_hm = datetime.fromtimestamp(first_p["entry_ts"], tz=ROME_TZ).strftime("%H:%M")
         rem_str = _fmt_rem(first_p["exit_due_ts"] - now_ts)
@@ -269,16 +429,25 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
             tok_raw = int(p.get("token_amount_raw") or 0)
             tok_dec = p.get("tok_dec")
             dec = int(tok_dec) if tok_dec is not None else 6
-            if cur_px > 0 and rem_raw > 0:
+            pos_has_val = True
+            if has_px and rem_raw > 0:
                 rem_val_eur = ((rem_raw / (10 ** dec)) * cur_px) / EUR_USD
-            else:
-                # No live price: value what is still held at its cost basis.
+                live_pnl = (real_eur + rem_val_eur) - sz
+            elif real_eur > 0:
+                # Moonbag with realized profit and no live price: value remaining share at cost basis.
                 rem_val_eur = sz * (rem_raw / tok_raw) if tok_raw > 0 else sz
-            live_pnl = (real_eur + rem_val_eur) - sz
-            live_pct = (live_pnl / sz * 100.0) if sz > 0 else 0.0
-            tok_pnl += live_pnl
-            tot_unr += live_pnl
-            pcts.append(live_pct)
+                live_pnl = (real_eur + rem_val_eur) - sz
+            else:
+                pos_has_val = False
+                live_pnl = 0.0
+
+            if pos_has_val:
+                live_pct = (live_pnl / sz * 100.0) if sz > 0 else 0.0
+                tok_pnl += live_pnl
+                tot_unr += live_pnl
+                pcts.append(live_pct)
+                tok_has_val = True
+                any_priced = True
 
             wk = w["key"]
             if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
@@ -298,23 +467,31 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
             if abs(p["exit_due_ts"] - first_p["exit_due_ts"]) >= 30 or p_ent_hm != ent_hm:
                 extra += f" | ⏱ {_fmt_rem(p['exit_due_ts'] - now_ts)} (In {p_ent_hm})"
 
+            pnl_lbl = f"{fb_mark}{live_pnl:+.2f}€" if pos_has_val else "n/d"
             w_lines.append(
-                f"{w['icon']} <b>{wk}</b> #{p['id']} ({sz:.0f}€): <b>{live_pnl:+.2f}€</b>{extra}"
+                f"{w['icon']} <b>{wk}</b> #{p['id']} ({sz:.0f}€): <b>{pnl_lbl}</b>{extra}"
             )
 
-        avg_pct = sum(pcts) / len(pcts) if pcts else 0.0
-        em_tok = "🟢" if avg_pct >= 0 else "🔴"
+        if tok_has_val:
+            avg_pct = sum(pcts) / len(pcts) if pcts else 0.0
+            em_tok = "🟢" if avg_pct >= 0 else "🔴"
+            tok_hdr_val = f"<b>{fb_mark}{avg_pct:+.1f}%</b> (<b>{fb_mark}{tok_pnl:+.2f}€</b>)"
+        else:
+            em_tok = "⚪"
+            tok_hdr_val = "<b>n/d</b>"
+        now_px_lbl = f"{_fmt_px(cur_px)}{fb_age}" if has_px else "n/d"
         blk = [
             "",
-            f"{em_tok} <b>{sym}</b> · <b>{avg_pct:+.1f}%</b> (<b>{tok_pnl:+.2f}€</b>) | ⏱ <b>{rem_str}</b>",
-            f"Now: {_fmt_px(cur_px)} | Liq: ${cur_liq:,.0f} | In: {ent_hm}",
+            f"{em_tok} <b>{sym}</b> · {tok_hdr_val} | ⏱ <b>{rem_str}</b>",
+            f"Now: {now_px_lbl} | Liq: ${cur_liq:,.0f} | In: {ent_hm}",
             *w_lines,
             f'🔗 <a href="https://dexscreener.com/solana/{tok}">DexScreener</a> | <code>{tok}</code>',
         ]
         tok_blocks.append(blk)
 
     hdr_lbl = "🌙 <b>MOONBAG APERTE [🌊 v4]</b>" if only_moonbag else "⏳ <b>APERTE [🌊 v4]</b>"
-    lines = [f"{hdr_lbl} · {len(by_tok)} coin · <b>{tot_unr:+.2f}€</b>"]
+    tot_lbl = f"{'~' if any_fb else ''}{tot_unr:+.2f}€" if any_priced else "n/d"
+    lines = [f"{hdr_lbl} · {len(by_tok)} coin · <b>{tot_lbl}</b>"]
     for blk in tok_blocks:
         lines.extend(blk)
     lines.append("")
