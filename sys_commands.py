@@ -12,6 +12,8 @@ from datetime import datetime, timezone
 from wallets_config import WALLETS
 
 BASE_DIR = "/home/azureuser/memecoin_bot"
+ALPHA_PAPER_DB = os.path.join(BASE_DIR, "alpha_paper.db")
+ALPHA_CALLS_DB = os.path.join(BASE_DIR, "alpha_calls.db")
 NL = chr(10)
 
 SERVICES = [
@@ -509,16 +511,17 @@ def _alpha_wallet_card(w_rows: list, label: str, tp_reason: str | tuple, tp_labe
     ], closed_by_cid
 
 def build_alpha_top_message() -> str:
-    db_path = "/home/azureuser/memecoin_bot/alpha_calls.db"
+    db_path = ALPHA_CALLS_DB
     if not os.path.exists(db_path):
         return "🏆 <b>ALPHA ROOM — CLASSIFICA CALLER</b>" + NL + "Database non trovato (alpha_calls.db)."
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    conn.execute("PRAGMA query_only = ON")
     conn.row_factory = sqlite3.Row
     try:
-        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')").fetchone()[0]
+        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas')").fetchone()[0]
         if tot == 0:
             return "🏆 <b>ALPHA ROOM — CLASSIFICA CALLER</b>" + NL + "Nessuna call registrata finora."
-        top_c = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND is_top_caller=1").fetchone()[0]
+        top_c = conn.execute("SELECT COUNT(*) FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas') AND is_top_caller=1").fetchone()[0]
         rows = conn.execute("""
             SELECT sender_username AS usr,
                    MAX(is_top_caller) AS is_top,
@@ -526,7 +529,7 @@ def build_alpha_top_message() -> str:
                    SUM(CASE WHEN peak_mult >= 2.0 THEN 1 ELSE 0 END) AS ge2,
                    AVG(peak_mult) AS avg_peak,
                    AVG(m30_mult) AS avg_30
-            FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')
+            FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas')
             GROUP BY sender_username
             ORDER BY n DESC, avg_peak DESC
             LIMIT 15
@@ -550,7 +553,7 @@ def build_alpha_top_message() -> str:
         pct = int(round(100.0 * (r["ge2"] or 0) / n)) if n else 0
         lines.append(f"{star}{html.escape(f'{name:<11}')} {n:>2}  {pct:>3}% {fmt_x(r['avg_peak']):>5} {fmt_x(r['avg_30']):>5}")
     lines.append("</pre>")
-    lines.append("<i>* = Top Caller (W_ALPHA / W_ALPHA_BE in pausa)</i>")
+    lines.append("<i>* = Top Caller (tracking passivo Alpha Room · 0 wallet attivi)</i>")
     lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
     return NL.join(lines)
 
@@ -560,22 +563,23 @@ def build_alpha_message(arg: str = "") -> str:
     if arg_clean in ("top", "caller", "callers", "classifica"):
         return build_alpha_top_message()
 
-    db_path = "/home/azureuser/memecoin_bot/alpha_calls.db"
+    db_path = ALPHA_CALLS_DB
     if not os.path.exists(db_path):
-        return "📡 <b>ALPHA ROOM — FEED CALL</b>" + NL + "Database non trovato (alpha_calls.db)."
+        return "📡 <b>ALPHA ROOM — FEED PASSIVO</b>" + NL + "Database non trovato (alpha_calls.db)."
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+    conn.execute("PRAGMA query_only = ON")
     conn.row_factory = sqlite3.Row
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(calls)").fetchall()}
         has_h2 = "h2_mult" in cols
-        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')").fetchone()[0]
+        tot = conn.execute("SELECT COUNT(*) FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas')").fetchone()[0]
         if tot == 0:
-            return "📡 <b>ALPHA ROOM — FEED CALL</b>" + NL + "Nessuna call registrata finora (listener attivo)."
+            return "📡 <b>ALPHA ROOM — FEED PASSIVO</b>" + NL + "Nessuna call registrata finora (listener attivo)."
 
-        tracking = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND status='TRACKING'").fetchone()[0]
-        ge2 = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND peak_mult >= 2.0").fetchone()[0]
-        ge5 = conn.execute("SELECT COUNT(*) FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND peak_mult >= 5.0").fetchone()[0]
+        tracking = conn.execute("SELECT COUNT(*) FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas') AND status='TRACKING'").fetchone()[0]
+        ge2 = conn.execute("SELECT COUNT(*) FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas') AND peak_mult >= 2.0").fetchone()[0]
+        ge5 = conn.execute("SELECT COUNT(*) FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas') AND peak_mult >= 5.0").fetchone()[0]
 
         limit = 6
         if arg_clean.isdigit():
@@ -585,7 +589,7 @@ def build_alpha_message(arg: str = "") -> str:
         recent = conn.execute(f"""
             SELECT call_ts, sender_username, is_top_caller, mint, symbol, dex,
                    entry_jup_ok, entry_liq, m30_mult, {h2_sel}, peak_mult, last_mult
-            FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas')
+            FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas')
             ORDER BY id DESC
             LIMIT ?
         """, (limit,)).fetchall()
@@ -594,7 +598,7 @@ def build_alpha_message(arg: str = "") -> str:
             SELECT sender_username AS usr,
                    COUNT(*) AS n,
                    AVG(peak_mult) AS avg_peak
-            FROM calls WHERE COALESCE(sender_username,'') NOT IN ('sn0wiper', 'veritas') AND is_top_caller = 1
+            FROM calls WHERE LOWER(COALESCE(sender_username,'')) NOT IN ('sn0wiper', 'veritas') AND is_top_caller = 1
             GROUP BY sender_username
             ORDER BY n DESC, avg_peak DESC
             LIMIT 4
@@ -616,7 +620,8 @@ def build_alpha_message(arg: str = "") -> str:
     pct2 = (100.0 * ge2 / tot) if tot else 0.0
     pct5 = (100.0 * ge5 / tot) if tot else 0.0
     lines = [
-        "📡 <b>ALPHA ROOM — FEED CALL</b>",
+        "📡 <b>ALPHA ROOM — FEED PASSIVO</b>",
+        "<i>Tracking passivo · 0 wallet attivi (attivi su /alpha, /snow, /veritas)</i>",
         f"📊 Call: <b>{tot}</b> ({tracking} attive) | ≥2x: <b>{ge2}</b> ({pct2:.0f}%) | ≥5x: <b>{ge5}</b> ({pct5:.0f}%)",
     ]
     if top_rows:
@@ -632,8 +637,9 @@ def build_alpha_message(arg: str = "") -> str:
         age = fmt_age_s(r["call_ts"])
         liq_k = (r["entry_liq"] or 0) / 1000.0
         jup = "💀" if liq_k < 1.0 else ("✅" if r["entry_jup_ok"] else "⚠️")
+        mint_s = html.escape(str(r["mint"] or "")[:8])
         lines.append(f"{star} <b>{sym}</b> · {usr} ({age}) · Liq ${liq_k:.0f}k {jup}")
-        lines.append(f"   Now <b>{fmt_x(r['last_mult'])}</b> · Peak <b>{fmt_x(r['peak_mult'])}</b> · 30m {fmt_x(r['m30_mult'])} · 2h {fmt_x(r['h2_mult'])} · <code>{r['mint'][:8]}</code>")
+        lines.append(f"   Now <b>{fmt_x(r['last_mult'])}</b> · Peak <b>{fmt_x(r['peak_mult'])}</b> · 30m {fmt_x(r['m30_mult'])} · 2h {fmt_x(r['h2_mult'])} · <code>{mint_s}</code>")
 
     lines.append("")
     lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
@@ -722,9 +728,6 @@ SNOW_V3_WALLETS = frozenset((
     "W_SNOW_PRO", "W_SNOW_PRO25", "W_SNOW_T18", "W_SNOW_T18_SW", "W_SNOW_S70_20",
     "W_SNOW_S70_25", "W_SNOW_S70_GH25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_GH25", "W_SNOW_T18_CONF",
 ))
-
-ALPHA_PAPER_DB = os.path.join(BASE_DIR, "alpha_paper.db")
-ALPHA_CALLS_DB = os.path.join(BASE_DIR, "alpha_calls.db")
 
 
 def classify_snow_note(snow_note: str | None, raw_text: str | None = None) -> str:
@@ -925,6 +928,37 @@ VERITAS_ARCHIVED_SPEC = (
     ("W_ALPHA", "ALPHA"),
     ("W_ALPHA_BE", "ALPHA_BE"),
 )
+
+ALPHA_ACTIVE_SPEC = (
+    ("W_VERITAS_V3", "🟣", "Veritas v3 · Curve≥90s · HM 55%@2x"),
+    ("W_SNOW_S70_25", "🎯", "Sn0wiper S70 · Imp≤2.5%"),
+    ("W_SNOW_S70_GH25_VL2", "❄️", "Sn0wiper S70 · GH≥25 · VL<2"),
+    ("W_SNOW_T18_CONF", "🔗", "Sn0wiper T18 CONF · Imp≤2% · GH≥25 · VL<2"),
+)
+
+ALPHA_ROOM_ARCHIVED_SPEC = (
+    ("W_ALPHA", "W_ALPHA [Puro · Arch]"),
+    ("W_ALPHA_BE", "W_ALPHA_BE [BE 2x→+5% · Arch]"),
+)
+
+
+def _alpha_wallet_metrics(w_rows: list) -> dict:
+    """Compute closed/open counts, realized PnL, ROI on closed stake, WR and PF."""
+    op = [r for r in w_rows if r["status"] == "OPEN"]
+    cl = [r for r in w_rows if r["status"] == "CLOSED"]
+    pnls = [float(r["pnl_eur"] or 0.0) for r in cl]
+    tot = sum(pnls)
+    stake = sum(float((r["size_eur"] if "size_eur" in r.keys() else None) or 10.0) for r in cl)
+    roi = (tot / stake) * 100.0 if stake > 0 else 0.0
+    wins = [p for p in pnls if p > 0]
+    losses = [p for p in pnls if p <= 0]
+    wr = (len(wins) / len(cl)) * 100.0 if cl else 0.0
+    gw, gl = sum(wins), abs(sum(losses))
+    pf = f"{gw / gl:.2f}" if gl > 0 else ("∞" if gw > 0 else "0.00")
+    return {
+        "closed": len(cl), "open": len(op), "pnl": tot,
+        "stake": stake, "roi": roi, "wr": wr, "pf": pf,
+    }
 
 
 def _load_alpha_paper_rows(db_path: str | None = None) -> tuple[bool, list, dict]:
@@ -1242,12 +1276,141 @@ def build_veritas_view(tab: str = "main") -> tuple[str, dict]:
     ]
     return txt, {"inline_keyboard": [row1, row2]}
 
+def build_alpha_dashboard_message() -> str:
+    """Compact default /alpha view showing strictly the 4 active Alpha wallets."""
+    ok, all_rows, flags = _load_alpha_paper_rows(ALPHA_PAPER_DB)
+    if not ok:
+        return "🔥 <b>ALPHA · WALLET ATTIVI (4)</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+
+    has_w, has_tr, has_tp1 = flags["has_w"], flags["has_tr"], flags["has_tp1"]
+    active_keys = {wk for wk, _, _ in ALPHA_ACTIVE_SPEC}
+    active_tags = {
+        "W_VERITAS_V3": "VER_V3",
+        "W_SNOW_S70_25": "S70_25",
+        "W_SNOW_S70_GH25_VL2": "S70_GH25_VL2",
+        "W_SNOW_T18_CONF": "T18_CONF",
+    }
+    by_wallet: dict[str, list] = {wk: [] for wk, _, _ in ALPHA_ACTIVE_SPEC}
+    for r in all_rows:
+        wk = (r["wallet"] if has_w else "") or ""
+        if wk in by_wallet:
+            by_wallet[wk].append(r)
+
+    lines = [
+        "🔥 <b>ALPHA · WALLET ATTIVI (4)</b>",
+        "<i>Solo strategie attive · dettagli per canale su /snow e /veritas</i>",
+        "",
+    ]
+    tot_c = tot_o = 0
+    tot_pnl = tot_stake = 0.0
+    active_open = []
+    for wk, ico, sub in ALPHA_ACTIVE_SPEC:
+        w_rows = by_wallet[wk]
+        m = _alpha_wallet_metrics(w_rows)
+        tot_c += m["closed"]
+        tot_o += m["open"]
+        tot_pnl += m["pnl"]
+        tot_stake += m["stake"]
+        active_open.extend(r for r in w_rows if r["status"] == "OPEN")
+        dot = "🟢" if m["pnl"] > 0 else ("🔴" if m["pnl"] < 0 else "⚪")
+        pnl_s = f"{m['pnl']:+.2f}€" if m["closed"] > 0 else "0.00€"
+        roi_s = f"{m['roi']:+.1f}%" if m["closed"] > 0 else "0.0%"
+        lines.append(
+            f"{dot} {ico} <b>{html.escape(wk)}</b> · <code>{m['closed']}c/{m['open']}o</code> · "
+            f"PnL <b>{pnl_s}</b> (ROI <b>{roi_s}</b>)"
+        )
+        if m["closed"] > 0:
+            lines.append(f"   WR <b>{m['wr']:.0f}%</b> · PF <b>{m['pf']}</b> · <i>{html.escape(sub)}</i>")
+        else:
+            lines.append(f"   <i>{html.escape(sub)}</i>")
+
+    active_open.sort(key=lambda r: int(r["id"]), reverse=True)
+    lines.append("")
+    lines.extend(_render_open_only(active_open, active_tags, has_tr, has_tp1, active_keys, time.time()))
+    tot_roi = (tot_pnl / tot_stake) * 100.0 if tot_stake > 0 else 0.0
+    lines.extend([
+        "",
+        f"📊 <b>Tot attivi:</b> <code>{tot_c}c/{tot_o}o</code> · PnL <b>{tot_pnl:+.2f}€</b> (ROI <b>{tot_roi:+.1f}%</b>)",
+        "🔎 Canali: /snow · /veritas | 📦 /alpha arch | 📡 /alpha room · /alpha top",
+        f"🕒 <i>{_alpha_now_hms()}</i>",
+    ])
+    return NL.join(lines)
+
+
+def build_alpha_archive_message() -> str:
+    """Archive view (/alpha arch) for W_ALPHA, W_ALPHA_BE and dismissed Veritas/Sn0wiper wallets."""
+    ok, all_rows, flags = _load_alpha_paper_rows(ALPHA_PAPER_DB)
+    if not ok:
+        return "📦 <b>ALPHA · ARCHIVIO WALLET</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+
+    has_w = flags["has_w"]
+    by_wallet: dict[str, list] = {}
+    for r in all_rows:
+        wk = (r["wallet"] if has_w else "W_ALPHA") or "W_ALPHA"
+        by_wallet.setdefault(wk, []).append(r)
+
+    sections = [
+        ("🎯 <b>Alpha Room (Archiviati · NO-GO)</b>", ALPHA_ROOM_ARCHIVED_SPEC, True),
+        (
+            "🟣 <b>Veritas (Archiviati)</b>",
+            tuple((wk, f"{wk} [Arch]") for wk, _ in VERITAS_ARCHIVED_SPEC if not wk.startswith("W_ALPHA")),
+            False,
+        ),
+        (
+            "❄️ <b>Sn0wiper (Archiviati)</b>",
+            tuple((wk, f"{wk} [Arch]") for wk, _ in SNOW_ARCHIVED_SPEC),
+            False,
+        ),
+    ]
+
+    lines = [
+        "📦 <b>ALPHA · ARCHIVIO WALLET</b>",
+        "<i>Strategie archiviate / dismesse (solo storico, nessuna nuova operazione)</i>",
+        "",
+    ]
+    tot_w = tot_c = tot_o = 0
+    tot_pnl = tot_stake = 0.0
+    for sec_title, specs, always_show in sections:
+        sec_lines = []
+        for wk, lbl in specs:
+            w_rows = by_wallet.get(wk, [])
+            m = _alpha_wallet_metrics(w_rows)
+            if m["closed"] == 0 and m["open"] == 0 and not always_show:
+                continue
+            tot_w += 1
+            tot_c += m["closed"]
+            tot_o += m["open"]
+            tot_pnl += m["pnl"]
+            tot_stake += m["stake"]
+            dot = "🟢" if m["pnl"] > 0 else ("🔴" if m["pnl"] < 0 else "⚪")
+            if m["closed"] > 0:
+                sec_lines.append(
+                    f"{dot} <b>{html.escape(lbl)}</b> · <b>{m['pnl']:+.2f}€</b> (ROI {m['roi']:+.1f}%) | "
+                    f"{m['closed']}c/{m['open']}o · WR {m['wr']:.0f}% · PF {m['pf']}"
+                )
+            else:
+                sec_lines.append(f"{dot} <b>{html.escape(lbl)}</b> · 0t (archiviato)")
+        if sec_lines:
+            lines.append(sec_title)
+            lines.extend(sec_lines)
+            lines.append("")
+
+    tot_roi = (tot_pnl / tot_stake) * 100.0 if tot_stake > 0 else 0.0
+    lines.extend([
+        f"📌 <b>Totale archivio ({tot_w} wallet):</b> <b>{tot_pnl:+.2f}€</b> (ROI {tot_roi:+.1f}% · {tot_c}c/{tot_o}o)",
+        "🔥 Wallet attivi: /alpha · 📜 Dettaglio A/B Alpha Room: /alpha trades",
+        f"🕒 <i>{_alpha_now_hms()}</i>",
+    ])
+    return NL.join(lines)
+
+
 def build_alpha_trades_message() -> str:
-    db_path = "/home/azureuser/memecoin_bot/alpha_paper.db"
+    db_path = ALPHA_PAPER_DB
     if not os.path.exists(db_path):
-        return "🎯 <b>WALLET ALPHA — A/B TEST</b>" + NL + "<i>Database non ancora inizializzato.</i>"
+        return "📦 <b>WALLET ALPHA — STORICO ARCHIVIATO</b>" + NL + "<i>Database non ancora inizializzato.</i>"
 
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10)
+    conn.execute("PRAGMA query_only = ON")
     conn.row_factory = sqlite3.Row
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(positions)").fetchall()}
@@ -1262,13 +1425,13 @@ def build_alpha_trades_message() -> str:
     alpha_rows = al_rows + be_rows
     alpha_rows.sort(key=lambda r: int(r["id"]), reverse=True)
 
-    c_al, map_al = _alpha_wallet_card(al_rows, "🎯 W_ALPHA [Puro]", "TP_5X", "TP 5x", show_be=False)
-    c_be, map_be = _alpha_wallet_card(be_rows, "🛡️ W_ALPHA_BE [BE 2x→+5%]", "TP_5X", "TP 5x", show_be=True)
+    c_al, map_al = _alpha_wallet_card(al_rows, "🎯 W_ALPHA [Arch · Puro]", "TP_5X", "TP 5x", show_be=False)
+    c_be, map_be = _alpha_wallet_card(be_rows, "🛡️ W_ALPHA_BE [Arch · BE 2x→+5%]", "TP_5X", "TP 5x", show_be=True)
 
     now_ts = time.time()
     lines = [
-        "🎯 <b>WALLET ALPHA — ARCHIVIATI</b>",
-        "<i>Top Caller · Liq ≥ $10k · Imp ≤ 2% · RC ≤ 50 · TP 5x / 24h (10€)</i>",
+        "📦 <b>WALLET ALPHA — STORICO ARCHIVIATO</b>",
+        "<i>Archiviati NO-GO Alpha Room (nessuna nuova operazione) · TP 5x / 24h (10€)</i>",
         "",
         *c_al,
         "",
@@ -1325,21 +1488,30 @@ def build_alpha_trades_message() -> str:
             lines.append(f"{ic} [{tag}] <b>{sym}</b> [{rsn}] · {em:.2f}x (min {tm:.2f}x) · <b>{pnl:+.2f}€</b>")
 
     lines.append("")
+    lines.append("🔥 Attivi: /alpha · 📦 Tutti gli archiviati: /alpha arch")
     lines.append(f"🕒 <i>{_alpha_now_hms()}</i>")
     return NL.join(lines)
 
 
-def build_alpha_view(mode: str = "group", arg: str = ""):
-    m = (mode or "group").strip().lower()
+def build_alpha_view(mode: str = "main", arg: str = ""):
+    m = (mode or "main").strip().lower()
     al = (arg or "").strip().lower()
-    if m == "group" and al in ("top", "caller", "callers", "classifica"):
+    if m in ("main", "group", "room") and al in ("top", "caller", "callers", "classifica"):
         m = "top"
-    elif m == "group" and al in ("veritas", "ver"):
+    elif m in ("main", "group") and al in ("veritas", "ver"):
         m = "veritas"
+    elif m in ("main", "group") and al in ("arch", "archivio", "archived"):
+        m = "arch"
+    elif m in ("main", "group") and al in ("room", "feed", "group"):
+        m, arg = "group", ""
     safe_arg = (arg or "").encode("utf-8")[:40].decode("utf-8", errors="ignore")  # callback_data <= 64 bytes
-    if m == "trades":
+    if m == "arch":
+        txt = build_alpha_archive_message()
+        active = "arch"
+        refresh_cb = "alpha:arch:"
+    elif m == "trades":
         txt = build_alpha_trades_message()
-        active = "trades"
+        active = "arch"
         refresh_cb = "alpha:trades:"
     elif m == "snow":
         return build_snow_view(al if al in ("main", "all", "notes", "arch") else "main")
@@ -1349,14 +1521,27 @@ def build_alpha_view(mode: str = "group", arg: str = ""):
         txt = build_alpha_top_message()
         active = "top"
         refresh_cb = "alpha:top:"
-    else:
+    elif m in ("group", "room", "feed"):
         txt = build_alpha_message(arg)
         active = "group"
         refresh_cb = f"alpha:group:{safe_arg}"
+    else:
+        txt = build_alpha_dashboard_message()
+        active = "main"
+        refresh_cb = "alpha:main:"
     def _tb(key: str, label: str, cb: str) -> dict:
         return {"text": ("• " + label if active == key else label), "callback_data": cb}
-    row1 = [_tb("group", "📡 Feed", "alpha:group:"), _tb("top", "🏆 Top", "alpha:top:"), _tb("trades", "🎯 Alpha", "alpha:trades:")]
-    row2 = [{"text": "❄️ Snow", "callback_data": "snow:main"}, {"text": "🟣 Veritas", "callback_data": "veritas:main"}, {"text": "🔄 Aggiorna", "callback_data": refresh_cb}]
+    row1 = [
+        _tb("main", "🔥 Attivi", "alpha:main:"),
+        _tb("arch", "📦 Arch", "alpha:arch:"),
+        _tb("group", "📡 Room", "alpha:group:"),
+        _tb("top", "🏆 Top", "alpha:top:"),
+    ]
+    row2 = [
+        {"text": "❄️ Snow", "callback_data": "snow:main"},
+        {"text": "🟣 Veritas", "callback_data": "veritas:main"},
+        {"text": "🔄 Aggiorna", "callback_data": refresh_cb},
+    ]
     mk = {"inline_keyboard": [row1, row2]}
     return txt, mk
 

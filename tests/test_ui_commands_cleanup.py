@@ -182,6 +182,138 @@ class TestUiCommandsCleanup(unittest.TestCase):
         assert_valid_tg_html(self, mkt_msg)
         self.assertIn("Fear &amp; Greed:", mkt_msg)
 
+    def _make_alpha_paper_fixture(self) -> str:
+        apdb = os.path.join(self.tmp.name, "alpha_paper.db")
+        now_ts = time.time()
+        con = sqlite3.connect(apdb)
+        con.execute(
+            "CREATE TABLE positions (id INTEGER PRIMARY KEY, wallet TEXT, call_id INTEGER, "
+            "entry_ts REAL, mint TEXT, symbol TEXT, size_eur REAL, status TEXT, exit_ts REAL, "
+            "exit_mult REAL, exit_reason TEXT, pnl_eur REAL, last_mult REAL, peak_mult REAL, "
+            "trough_mult REAL, tp1_done INTEGER, tp2_done INTEGER, realized_eur REAL)"
+        )
+        rows = [
+            # 4 active wallets (closed + 1 open on W_VERITAS_V3)
+            (1, "W_VERITAS_V3", 101, now_ts - 900, "MintV1", "VERV3", 10.0, "CLOSED", now_ts - 300, 2.2, "TP1_HM_TIME_6H", 8.5, 2.2, 2.5, 0.9, 1, 0, 5.5),
+            (2, "W_VERITAS_V3", 102, now_ts - 120, "MintV2", "VEROP", 10.0, "OPEN", None, None, None, None, 1.4, 1.6, 0.95, 0, 0, 0.0),
+            (3, "W_SNOW_S70_25", 103, now_ts - 1200, "MintS1", "SN25", 10.0, "CLOSED", now_ts - 600, 2.5, "TP2_TP2_5X", 10.2, 2.5, 2.6, 0.9, 1, 1, 6.0),
+            (4, "W_SNOW_S70_GH25_VL2", 104, now_ts - 1100, "MintS2", "SGH2", 10.0, "CLOSED", now_ts - 700, 0.75, "SL_25", -3.1, 0.75, 1.05, 0.75, 0, 0, 0.0),
+            (5, "W_SNOW_T18_CONF", 105, now_ts - 1000, "MintS3", "TCNF", 10.0, "CLOSED", now_ts - 500, 0.75, "SL_25", -3.0, 0.75, 1.0, 0.75, 0, 0, 0.0),
+            # Archived wallets (must NEVER appear in default /alpha)
+            (6, "W_ALPHA", 106, now_ts - 9000, "MintA1", "ALOLD", 10.0, "CLOSED", now_ts - 8000, 0.0, "SL", -9.5, 0.0, 1.1, 0.0, 0, 0, 0.0),
+            (7, "W_ALPHA_BE", 107, now_ts - 9000, "MintA2", "BEOLD", 10.0, "CLOSED", now_ts - 8000, 0.0, "SL", -9.0, 0.0, 1.2, 0.0, 0, 0, 0.0),
+            (8, "W_SNOW_S70_20", 108, now_ts - 8000, "MintSA", "S20ARCH", 10.0, "CLOSED", now_ts - 7000, 0.75, "SL_25", -3.0, 0.75, 1.0, 0.75, 0, 0, 0.0),
+            (9, "W_VERITAS_CLEAN", 109, now_ts - 8000, "MintVA", "VCARCH", 10.0, "CLOSED", now_ts - 7000, 0.75, "SL_25", -3.0, 0.75, 1.0, 0.75, 0, 0, 0.0),
+        ]
+        con.executemany(
+            "INSERT INTO positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            rows,
+        )
+        con.commit()
+        con.close()
+        return apdb
+
+    def _make_alpha_calls_fixture(self) -> str:
+        acdb = os.path.join(self.tmp.name, "alpha_calls.db")
+        now_ts = time.time()
+        con = sqlite3.connect(acdb)
+        con.execute(
+            "CREATE TABLE calls (id INTEGER PRIMARY KEY, call_ts REAL, sender_username TEXT, "
+            "is_top_caller INTEGER, mint TEXT, symbol TEXT, dex TEXT, entry_jup_ok INTEGER, "
+            "entry_liq REAL, m30_mult REAL, h2_mult REAL, peak_mult REAL, last_mult REAL, status TEXT)"
+        )
+        con.executemany(
+            "INSERT INTO calls VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            [
+                (1, now_ts - 300, "alice", 1, "MintRoom1111", "ALICE", "pumpswap", 1, 25000.0, 1.4, 2.0, 2.5, 1.2, "TRACKING"),
+                (2, now_ts - 200, "sn0wiper", 0, "MintSnow9999", "SNWX", "pumpswap", 1, 30000.0, 3.0, 4.0, 5.0, 4.0, "TRACKING"),
+                (3, now_ts - 100, "Veritas", 0, "MintVer9999", "VERX", "raydium", 1, 30000.0, 3.0, 4.0, 6.0, 5.0, "TRACKING"),
+            ],
+        )
+        con.commit()
+        con.close()
+        return acdb
+
+    def test_alpha_default_shows_only_4_active_and_arch_shows_archived_with_valid_html(self):
+        apdb = self._make_alpha_paper_fixture()
+        acdb = self._make_alpha_calls_fixture()
+        with mock.patch.object(sc, "ALPHA_PAPER_DB", apdb), \
+             mock.patch.object(sc, "ALPHA_CALLS_DB", acdb):
+            txt_main, mk_main = sc.build_alpha_view()
+            txt_arch, mk_arch = sc.build_alpha_view("arch")
+            txt_trades, _ = sc.build_alpha_view("trades")
+            txt_room, _ = sc.build_alpha_view("room")
+            txt_top, _ = sc.build_alpha_view("top")
+
+        for msg in (txt_main, txt_arch, txt_trades, txt_room, txt_top):
+            assert_valid_tg_html(self, msg)
+            self.assertLess(len(msg), 4096)
+
+        # Default /alpha strictly shows ONLY the 4 active wallets + ROI/PnL + open/closed + /snow & /veritas links
+        for wk in ("W_VERITAS_V3", "W_SNOW_S70_25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_CONF"):
+            self.assertIn(wk, txt_main)
+        self.assertIn("ROI", txt_main)
+        self.assertIn("/snow", txt_main)
+        self.assertIn("/veritas", txt_main)
+        self.assertIn("VEROP", txt_main)
+        for arch_wk in ("W_ALPHA", "W_ALPHA_BE", "W_SNOW_S70_20", "W_VERITAS_CLEAN", "ALOLD", "S20ARCH", "VCARCH"):
+            self.assertNotIn(arch_wk, txt_main)
+        cbs_main = {b["callback_data"] for row in mk_main["inline_keyboard"] for b in row}
+        self.assertIn("snow:main", cbs_main)
+        self.assertIn("veritas:main", cbs_main)
+        self.assertIn("alpha:arch:", cbs_main)
+
+        # /alpha arch clearly displays W_ALPHA, W_ALPHA_BE and other archived wallets labeled [Arch]
+        self.assertIn("W_ALPHA [Puro · Arch]", txt_arch)
+        self.assertIn("W_ALPHA_BE [BE 2x→+5% · Arch]", txt_arch)
+        self.assertIn("W_SNOW_S70_20 [Arch]", txt_arch)
+        self.assertIn("W_VERITAS_CLEAN [Arch]", txt_arch)
+        for wk in ("W_VERITAS_V3", "W_SNOW_S70_25", "W_SNOW_S70_GH25_VL2", "W_SNOW_T18_CONF"):
+            self.assertNotIn(wk, txt_arch)
+        cbs_arch = {b["callback_data"] for row in mk_arch["inline_keyboard"] for b in row}
+        self.assertIn("alpha:main:", cbs_arch)
+
+        # /alpha trades labeled archived
+        self.assertIn("STORICO ARCHIVIATO", txt_trades)
+        self.assertIn("W_ALPHA [Arch", txt_trades)
+
+        # Passive Alpha Room excludes sn0wiper/veritas and has no obsolete pause notes
+        self.assertIn("FEED PASSIVO", txt_room)
+        self.assertIn("ALICE", txt_room)
+        self.assertNotIn("SNWX", txt_room)
+        self.assertNotIn("VERX", txt_room)
+        self.assertNotIn("in pausa", txt_top)
+        self.assertNotIn("W_ALPHA", txt_top)
+        self.assertNotIn("sn0wiper", txt_top.lower())
+        self.assertNotIn("veritas", txt_top.lower())
+
+    def test_alpha_command_routing_and_help_line(self):
+        apdb = self._make_alpha_paper_fixture()
+        acdb = self._make_alpha_calls_fixture()
+        sent = []
+        with mock.patch.object(sc, "ALPHA_PAPER_DB", apdb), \
+             mock.patch.object(sc, "ALPHA_CALLS_DB", acdb), \
+             mock.patch.object(pt, "TG_CHAT_ID", "12345"), \
+             mock.patch.object(pt, "send_telegram", side_effect=lambda txt, **kw: sent.append(txt)), \
+             mock.patch.object(pt, "maybe_run_daily_backup"), \
+             mock.patch.object(pt, "_tg_get_updates", return_value=[
+                 {"update_id": 1, "message": {"chat": {"id": 12345}, "text": "/alpha"}},
+                 {"update_id": 2, "message": {"chat": {"id": 12345}, "text": "/alpha arch"}},
+                 {"update_id": 3, "message": {"chat": {"id": 12345}, "text": "/alpha room"}},
+                 {"update_id": 4, "message": {"chat": {"id": 12345}, "text": "/alpha top"}},
+                 {"update_id": 5, "message": {"chat": {"id": 12345}, "text": "/help"}},
+             ]):
+            pt.poll_telegram_commands(None, {}, time.time(), 0)
+
+        self.assertEqual(len(sent), 5)
+        for msg in sent:
+            assert_valid_tg_html(self, msg)
+        self.assertIn("ALPHA · WALLET ATTIVI (4)", sent[0])
+        self.assertIn("ALPHA · ARCHIVIO WALLET", sent[1])
+        self.assertIn("FEED PASSIVO", sent[2])
+        self.assertIn("CLASSIFICA CALLER", sent[3])
+        self.assertIn("/alpha", sent[4])
+
 
 if __name__ == "__main__":
     unittest.main()

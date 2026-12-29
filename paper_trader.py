@@ -1798,7 +1798,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     elif cb_data.startswith("alpha:"):
                         import sys_commands
                         parts_a = cb_data.split(":", 2)
-                        a_mode = parts_a[1] if len(parts_a) > 1 else "group"
+                        a_mode = parts_a[1] if len(parts_a) > 1 else "main"
                         a_arg = parts_a[2] if len(parts_a) > 2 else ""
                         answer_callback_query(cb_id, "Aggiornato")
                         a_txt, a_mk = sys_commands.build_alpha_view(a_mode, a_arg)
@@ -2012,7 +2012,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     '<b>🌅 Wake-Up (60m · 06–12 IT · Dormancy → Wake · SL -25% · TP 3x)</b>',
                     '🌅 <b>W1_WAKE</b> — Age 2h–12h · Liq $15k–$150k · quiet ≤18 tx · wake ≥35 tx · BuyR ≥ 58% · Imp ≤ 3% (Gate 30t)',
                     '',
-                    '<b>❄️ Sn0wiper (/snow) &amp; 🟣 Veritas v3 (/veritas)</b>',
+                    '<b>🔥 Alpha (/alpha) · ❄️ Sn0wiper (/snow) · 🟣 Veritas (/veritas)</b>',
+                    '🔥 <b>/alpha</b> — Riepilogo 4 wallet attivi (sub: arch · room · top)',
                     '❄️ <b>/snow</b> — PRO S 3.0 (S70_25 · S70_GH25_VL2 · T18_CONF) + tab Storico / Note / Archivio',
                     '🟣 <b>/veritas</b> — W_VERITAS_V3 (Gate 30t · Curve ≥ 90s · HM 55%@2x + TRAIL_30/6h) + tab Ultimi / Archivio',
                     '',
@@ -2062,7 +2063,9 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 parts = text.split(maxsplit=1)
                 arg = parts[1].strip() if len(parts) > 1 else ""
                 al = arg.lower()
-                if al in ("trades", "trade", "wallet", "wallets", "alpha"):
+                if al in ("arch", "archivio", "archived"):
+                    mode, clean_arg = "arch", ""
+                elif al in ("trades", "trade", "wallet", "wallets", "alpha"):
                     mode, clean_arg = "trades", ""
                 elif al in ("snow", "sn0wiper"):
                     mode, clean_arg = "snow", ""
@@ -2070,8 +2073,16 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     mode, clean_arg = "veritas", ""
                 elif al in ("top", "caller", "callers", "classifica"):
                     mode, clean_arg = "top", ""
+                elif al in ("room", "feed", "group") or al.isdigit():
+                    mode, clean_arg = "group", (arg if al.isdigit() else "")
+                elif al.startswith(("room ", "feed ", "group ")):
+                    sub = arg.split(maxsplit=1)[1].strip()
+                    if sub.lower() in ("top", "caller", "callers", "classifica"):
+                        mode, clean_arg = "top", ""
+                    else:
+                        mode, clean_arg = "group", sub
                 else:
-                    mode, clean_arg = "group", arg
+                    mode, clean_arg = "main", ""
                 a_txt, a_mk = sys_commands.build_alpha_view(mode, clean_arg)
                 send_telegram(a_txt, reply_markup=a_mk)
             elif text in ("/daily", "daily") or text.startswith(("/daily ", "daily ")):
