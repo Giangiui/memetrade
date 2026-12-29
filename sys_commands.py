@@ -119,7 +119,7 @@ def build_disk_message() -> str:
     usage = shutil.disk_usage("/")
     pct = (usage.used / usage.total * 100.0) if usage.total else 0.0
     lines = [
-        "<b>💾 SPAZIO DISCO & DATABASE</b>",
+        "<b>💾 SPAZIO DISCO &amp; DATABASE</b>",
         f"Disco /: <b>{_fmt_bytes(usage.used)}</b> / {_fmt_bytes(usage.total)} ({pct:.1f}%) — Liberi: <b>{_fmt_bytes(usage.free)}</b>",
         "",
         "<b>File DB (inclusi -wal):</b>",
@@ -142,7 +142,7 @@ def build_disk_message() -> str:
 
 
 def build_status_message() -> str:
-    lines = ["<b>🖥️ STATO SERVIZI & VM</b>"]
+    lines = ["<b>🖥️ STATO SERVIZI &amp; VM</b>"]
     for short, unit in SERVICES:
         try:
             r = subprocess.run(

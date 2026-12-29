@@ -67,9 +67,6 @@ def log(msg: str) -> None:
 OPEN_REFRESH_MARKUP = {
     "inline_keyboard": [[{"text": "🔄 Aggiorna", "callback_data": "refresh_open"}]]
 }
-OPEN2_REFRESH_MARKUP = {
-    "inline_keyboard": [[{"text": "🔄 Aggiorna", "callback_data": "refresh_open2"}]]
-}
 OPEN_ALL_REFRESH_MARKUP = {
     "inline_keyboard": [[{"text": "🔄 Aggiorna", "callback_data": "refresh_open_all"}]]
 }
@@ -995,19 +992,30 @@ def _wave2_dbs_info() -> str:
     base = "/home/azureuser/memecoin_bot"
     parts = []
     tot_bytes = 0
-    for ico, wk, fpath in ((w["icon"], w["key"], w["db"]) for w in WALLETS):
+    arch_cnt = 0
+    for w in WALLETS:
+        ico, wk, fpath = w["icon"], w["key"], w["db"]
+        is_act = bool(w.get("active", True))
+        if not is_act:
+            if os.path.exists(fpath):
+                tot_bytes += os.path.getsize(fpath)
+            arch_cnt += 1
+            continue
         if not os.path.exists(fpath):
             parts.append(f"{wk} n/d")
             continue
         tot_bytes += os.path.getsize(fpath)
         try:
             c = sqlite3.connect(f"file:{fpath}?mode=ro", uri=True, timeout=2)
+            c.execute("PRAGMA query_only = ON;")
             op = c.execute("SELECT COUNT(*) FROM positions WHERE status='OPEN'").fetchone()[0]
             cl = c.execute("SELECT COUNT(*) FROM positions WHERE status='CLOSED'").fetchone()[0]
             c.close()
             parts.append(f"  • {ico} <b>{wk}</b>: <b>{cl + op}</b> trade ({cl}c/{op}o)")
         except Exception:
             parts.append(f"{wk}:err")
+    if arch_cnt > 0:
+        parts.append(f"  • 📦 <i>Archiviati: {arch_cnt} DB</i>")
 
     lat_path = os.path.join(base, "wave2_latency.db")
     lat_str = "Lat:n/d"
@@ -1911,28 +1919,6 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         answer_callback_query(cb_id, f"Storico {wk}")
                         h_txt, h_mk = wave2_ui.build_w2_history_page(wk, pg)
                         edit_telegram_message(cb_chat_id, int(cb_msg_id), h_txt, reply_markup=h_mk)
-                    elif cb_data.startswith("hist:"):
-                        h_parts = cb_data.split(":")
-                        if len(h_parts) == 5:
-                            h_port = int(h_parts[1])
-                            h_mode = h_parts[2]
-                            h_day = "" if h_parts[3] in ("", "_") else h_parts[3]
-                            h_page = int(h_parts[4])
-                            answer_callback_query(cb_id, "Aggiornato")
-                            if h_port == 1:
-                                # pconn is the B1 wallet DB (wave2 schema): show its wave2 history
-                                import wave2_ui
-                                h_txt, h_mk = wave2_ui.build_w2_history_page("B1", 0)
-                                edit_telegram_message(cb_chat_id, int(cb_msg_id), h_txt, reply_markup=h_mk)
-                            else:
-                                v2p = "/home/azureuser/memecoin_bot/paper_trades_v2.db"
-                                if os.path.exists(v2p):
-                                    c2 = sqlite3.connect(f"file:{v2p}?mode=ro", uri=True, timeout=3)
-                                    try:
-                                        h_txt, h_mk = build_history_page(c2, port_id=2, mode=h_mode, day_key=h_day, page=h_page)
-                                    finally:
-                                        c2.close()
-                                    edit_telegram_message(cb_chat_id, int(cb_msg_id), h_txt, reply_markup=h_mk)
                 continue
             msg = upd.get("message") or {}
             if str(msg.get("chat", {}).get("id", "")) != TG_CHAT_ID:
@@ -2569,11 +2555,12 @@ def build_coin_track_message(pconn, query_arg: str = "") -> str:
         else f"🏷️ DEX: <code>{dex_id}</code> | Src: <code>{source}</code>",
     ]
 
-    # Sezione Trade V1 / V2
-    _dup_v1_w1 = (
-        pos_v1 and pos_w2.get('W1')
-        and int(pos_v1[0]) == int(pos_w2['W1'].get('id') or -1)
-        and abs(float(pos_v1[3] or 0) - float(pos_w2['W1'].get('entry_ts') or 0)) < 5.0
+    # Sezione Trade V1 / V2 (dedup pconn=wave2_w1.db alias storico di B1/W1)
+    _w1_ref = pos_w2.get('B1') or pos_w2.get('W1')
+    _dup_v1_w1 = bool(
+        pos_v1 and _w1_ref
+        and int(pos_v1[0]) == int(_w1_ref.get('id') or -1)
+        and abs(float(pos_v1[3] or 0) - float(_w1_ref.get('entry_ts') or 0)) < 5.0
     )
     if pos_v1 and not _dup_v1_w1:
         pid, _t, st, e_ts, _x_ts, _epx, _xpx, pnl_eur, pnl_pct, avg_tr, buy_r = pos_v1
@@ -2839,8 +2826,9 @@ def build_market_context_message() -> str:
         )
 
     lines.append("")
+    fng_cls_s = html.escape(str(fng_cls)) if fng_cls else "N/D"
     lines.append(
-        f"{fng_icon(fng_val)} <b>Fear & Greed:</b> <b>{fng_val if fng_val is not None else 'N/D'}</b> ({fng_cls or 'N/D'})"
+        f"{fng_icon(fng_val)} <b>Fear &amp; Greed:</b> <b>{fng_val if fng_val is not None else 'N/D'}</b> ({fng_cls_s})"
     )
 
     if grad_1h is not None and grad_24h is not None:

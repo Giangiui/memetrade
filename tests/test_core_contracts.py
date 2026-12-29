@@ -1162,13 +1162,20 @@ class TestPaperTraderOps(unittest.TestCase):
             "❄️ <b>VERITAS_PTP #2</b>: <b>OPEN</b> 1.30x (pk 1.50x)",
         ])
 
-    def test_status_db_block_lists_every_wallet(self) -> None:
+    def test_status_db_block_lists_active_wallets_and_archived_summary(self) -> None:
         import paper_trader as pt
         import wallets_config
 
         out = pt._wave2_dbs_info()
+        archived_n = 0
         for w in wallets_config.WALLETS:
-            self.assertIn(w["key"], out)
+            if w.get("active", True):
+                self.assertIn(w["key"], out)
+            else:
+                archived_n += 1
+                self.assertNotIn(f"<b>{w['key']}</b>", out)
+        if archived_n:
+            self.assertIn(f"Archiviati: {archived_n} DB", out)
 
 
 class TestAlphaVerified(unittest.TestCase):

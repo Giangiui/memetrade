@@ -367,6 +367,7 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
         ("breakout", "📈 <b>Breakout</b>"),
         ("boost",    "🚀 <b>Boost &amp; Combo</b>"),
         ("frenzy",   "🔥 <b>Frenzy</b>"),
+        ("wake",     "🌅 <b>Wake-Up</b>"),
         ("other",    "🧩 <b>Altro</b>"),
     ]
     fam_items = {k: [] for k, _ in families}
@@ -423,6 +424,8 @@ def build_w2_stats_message(day_filter: str | None = None) -> tuple[str, dict]:
             fk = "boost"
         elif k.startswith("F"):
             fk = "frenzy"
+        elif w.get("category") == "WAKE" or k.startswith("W"):
+            fk = "wake"
         else:
             fk = "other"
 
@@ -515,6 +518,8 @@ def build_w2_history_page(wallet_key: str = "B1", page: int = 0, per_page: int =
 
     w_btns = []
     for item in WALLETS:
+        if not item.get("active", True):
+            continue
         k = item["key"]
         lbl = f"✅ {k}" if k == wk else f"{item['icon']} {k}"
         w_btns.append({"text": lbl, "callback_data": f"w2_hist:{k}:0"})
@@ -550,7 +555,8 @@ _CMP_TAGS = {
     "B1": "Core", "B2": "Clean", "B3": "BE35", "B4": "Core No-AM", "B5": "Clean No-AM", "B6": "VarSize",
     "B5_REAL": "Shadow Cap3%",
     "C1": "Conf+3m", "K1": "Young", "K2": "Combo DP+B", "K2_CURVE120": "Curve≥120s", "K2_REAL": "Shadow Cap3%",
-    "F1": "3.4 15m", "F2": "3.4 NoAge", "F2_V4": "V4 15m", "F3": "3.4 MB35", "F4": "3.4 NoVer",
+    "F1": "3.4 15m", "F2": "NoAge", "F2_V4": "V4 15m", "F3": "3.4 MB35", "F4": "3.4 NoVer",
+    "W1_WAKE": "06-12 CET",
 }
 
 
@@ -628,9 +634,13 @@ def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
 
     # 3b. WAKE-UP (attivi)
     if "W1_WAKE" in wmap and wmap["W1_WAKE"].get("active", True):
+        try:
+            from check_milestones import W1_WAKE_TARGET as _wake_gate_t
+        except Exception:
+            _wake_gate_t = 15
         lines.append("")
         n_w = len(wdata["W1_WAKE"]["closed"])
-        lines.append(f"🌅 <b>WAKE-UP</b> · 60m (06–12 IT · Gate {n_w}/30t)")
+        lines.append(f"🌅 <b>WAKE-UP</b> · 60m (06–12 IT · Gate {n_w}/{_wake_gate_t}t)")
         lines.append(_wallet_summary_line(wmap["W1_WAKE"], wdata["W1_WAKE"]))
 
     # 4. Archivio compatto
