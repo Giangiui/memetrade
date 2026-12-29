@@ -44,7 +44,7 @@ class TestWave2V4Transition(unittest.TestCase):
         archived_keys = {w["key"] for w in wc.WALLETS if not w.get("active", True)}
         self.assertEqual(
             active_keys,
-            {"B1", "B2", "B5", "B6", "B5_REAL", "K1", "K2", "K2_CURVE120", "K2_REAL", "F2", "F2_V4"},
+            {"B1", "B2", "B5", "B6", "B5_REAL", "K1", "K2", "K2_CURVE120", "K2_REAL", "F2", "F2_V4", "W1_WAKE"},
         )
         self.assertEqual(
             archived_keys,

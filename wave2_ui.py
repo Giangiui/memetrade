@@ -135,8 +135,10 @@ def build_w2_wallet_message(show_archived: bool = False) -> str:
         g_pnl = 0.0
         for w in grp:
             d = _load_wallet_data(w["db"])
+            gt = w.get("gate_target")
             if not d["exists"]:
-                out.append(f"{w['icon']} <b>{w['key']}</b> · 0t · 0.00€")
+                n_lbl = f"0/{gt}t" if gt else "0t"
+                out.append(f"{w['icon']} <b>{w['key']}</b> · {n_lbl} · 0.00€")
                 continue
             cl = d["closed"]
             n = len(cl)
@@ -153,7 +155,8 @@ def build_w2_wallet_message(show_archived: bool = False) -> str:
             if cl_today and w.get("active", True):  # same "Oggi" as /stats today: active wallets only
                 tot_today += sum(p["pnl_eur"] for p in cl_today)
             op_tag = f" · {op_cnt}⏳" if op_cnt > 0 else ""
-            out.append(f"{w['icon']} <b>{w['key']}</b> · <b>{tp:+.2f}€</b> | {n}t · WR {wr:.0f}% · PF {pf}{op_tag}")
+            n_lbl = f"{n}/{gt}t" if gt else f"{n}t"
+            out.append(f"{w['icon']} <b>{w['key']}</b> · <b>{tp:+.2f}€</b> | {n_lbl} · WR {wr:.0f}% · PF {pf}{op_tag}")
         return out, g_pnl
 
     if show_archived:
@@ -173,10 +176,12 @@ def build_w2_wallet_message(show_archived: bool = False) -> str:
     cnf_w = [w for w in WALLETS if w.get("category") == "CONFIRM" and w.get("active", True)]
     bst_w = [w for w in WALLETS if w.get("category") == "BOOST" and w.get("active", True)]
     frz_w = [w for w in WALLETS if w.get("category") == "FRENZY" and w.get("active", True)]
+    wak_w = [w for w in WALLETS if w.get("category") == "WAKE" and w.get("active", True)]
     r_brk, p_brk = _fmt_group(brk_w)
     r_cnf, p_cnf = _fmt_group(cnf_w)
     r_bst, p_bst = _fmt_group(bst_w)
     r_frz, p_frz = _fmt_group(frz_w)
+    r_wak, p_wak = _fmt_group(wak_w)
 
     lines = [
         "💼 <b>PORTAFOGLI [🌊 v4]</b>",
@@ -189,6 +194,7 @@ def build_w2_wallet_message(show_archived: bool = False) -> str:
         f"🔥 <b>FRENZY (15m / 6h)</b> · <b>{p_frz:+.2f}€</b>",
         *r_frz,
         "",
+        *([f"🌅 <b>WAKE-UP (60m · 06–12 IT)</b> · <b>{p_wak:+.2f}€</b>", *r_wak, ""] if r_wak else []),
         f"📌 Open: {tot_open} | Oggi: <b>{tot_today:+.2f}€</b> | Attivi: <b>{tot_active:+.2f}€</b>",
     ]
     return NL.join(lines)
@@ -278,6 +284,8 @@ def build_w2_open_message(only_moonbag: bool = False) -> tuple[str, dict]:
             if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
                 sh_tag = " · Shadow" if w.get("shadow_delay") else ""
                 extra = f" (SL-25% {w.get('be_tag', 'BE_50')}{sh_tag})"
+            elif w.get("category") == "WAKE":
+                extra = " (SL-25% TP3x 60m)"
             elif w.get("moonbag"):
                 mb_s = "TR35@200% 6h" if w.get("mb_trail") else "6h"
                 extra = f" [MB75✓ inc {real_eur:.2f}€] ({mb_s})" if p.get("t1_done") else " (SL-20% TR25 MB+)"
@@ -617,6 +625,13 @@ def build_w2_compare_message(last_n: int = 8) -> tuple[str, dict]:
         if pf2:
             df2 = sum(b["pnl_eur"] - a["pnl_eur"] for a, b in pf2)
             lines.append(f"↳ <i>F2_V4 vs F2</i> ({len(pf2)}t): <b>Δ {df2:+.2f}€</b>")
+
+    # 3b. WAKE-UP (attivi)
+    if "W1_WAKE" in wmap and wmap["W1_WAKE"].get("active", True):
+        lines.append("")
+        n_w = len(wdata["W1_WAKE"]["closed"])
+        lines.append(f"🌅 <b>WAKE-UP</b> · 60m (06–12 IT · Gate {n_w}/30t)")
+        lines.append(_wallet_summary_line(wmap["W1_WAKE"], wdata["W1_WAKE"]))
 
     # 4. Archivio compatto
     arc_parts = []

@@ -17,6 +17,8 @@ WALLETS = [
     # --- FRENZY (v4) ---
     {"key": "F2",    "category": "FRENZY", "active": True, "icon": "🎯", "label": "F2 [Frenzy 3.4 NoAge]",              "db": os.path.join(BASE_DIR, "wave2_w4.db"),          "notify": True, "tick_offset": 400000,  "frenzy_mode": "w33_noage", "use_trail": True, "moonbag": True,  "mb_trail": True},
     {"key": "F2_V4", "category": "FRENZY", "active": True, "icon": "🔱", "label": "F2_V4 [Frenzy 15m Imp<4% NoDng]",    "db": os.path.join(BASE_DIR, "wave2_f2_v4.db"),       "notify": True, "tick_offset": 1800000, "frenzy_mode": "w33_noage", "use_trail": True, "moonbag": False, "mb_trail": False, "max_entry_impact_pct": 4.0, "block_snow_dng_sec": 1800.0},
+    # --- WAKE-UP (60m, 06-12 Europe/Rome, TP3x / SL25 / TIME_60M) ---
+    {"key": "W1_WAKE", "category": "WAKE", "active": True, "icon": "🌅", "label": "W1_WAKE [Dormancy->Wake 06-12]",     "db": os.path.join(BASE_DIR, "wave2_w1_wake.db"),     "notify": True, "tick_offset": 2000000, "max_entry_impact_pct": 3.0, "impact_inclusive": True, "impact_nm_reason": "WAKE_IMP_GT_3", "gate_target": 30},
     # --- ARCHIVIO (in pausa, gestisce solo eventuali posizioni residue) ---
     {"key": "B3", "category": "BREAKOUT", "active": False, "icon": "⚡", "label": "B3 [Breakout BE35 · Arch]",  "db": os.path.join(BASE_DIR, "wave2_b3.db"), "notify": True, "tick_offset": 900000,  "clean": True,  "be_arm": 1.35, "be_floor": 1.10, "be_tag": "BE_35"},
     {"key": "B4", "category": "BREAKOUT", "active": False, "icon": "🌌", "label": "B4 [Core No-AM · Arch]",     "db": os.path.join(BASE_DIR, "wave2_b4.db"), "notify": True, "tick_offset": 1200000, "no_am": True,  "be_arm": 1.50, "be_floor": 1.05, "be_tag": "BE_50"},

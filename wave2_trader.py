@@ -33,11 +33,17 @@ START_CAPITAL = 1000.0
 
 HOLD_SECONDS_BREAKOUT = 30 * 60
 HOLD_SECONDS_FRENZY = 15 * 60
+HOLD_SECONDS_WAKE = 60 * 60
 HOLD_SECONDS_MOONBAG = 6 * 3600
 
 SL_PCT_BREAKOUT = -25.0
 BE_ARM_MULT_BREAKOUT = 1.50
 BE_FLOOR_MULT_BREAKOUT = 1.05
+
+SL_PCT_WAKE = -25.0
+TP_MULT_WAKE = 3.0
+TP_PCT_WAKE = 200.0
+WAKE_EXCLUDED_SOURCES = ("gecko_fallback_pumpswap", "gecko_fallback_polluted")
 
 SL_PCT_FRENZY = -20.0
 TRAIL_ARM_MULT_FRENZY = 1.35
@@ -74,6 +80,7 @@ _PENDING_SHADOW_KEYS: set[tuple[str, str]] = set()
 _ACTIVE_SHADOW_BATCHES: dict[tuple[str, int], dict] = {}
 _SHADOW_RESULTS: list[dict] = []
 _NM_DEDUP: dict[tuple[str, str, str], float] = {}
+_WAKE_OUTSIDE_SEEN: set[str] = set()
 _TOK_DEC_CACHE: dict[str, int] = {}
 # getTokenSupply endpoints, tried in order (SOLANA_RPC_URL, if set, first)
 RPC_URLS = list(dict.fromkeys(u for u in (
@@ -113,8 +120,12 @@ def _send_unified_open(addr: str, sym: str, sig: dict, last: dict, opened: list[
     ]
     cats = {_W_MAP.get(x["wk"], {}).get("category") for x in opened}
     is_brk_like = cats.issubset({"BREAKOUT", "CONFIRM", "BOOST"})
-    cat_lbl = "BOOST" if cats == {"BOOST"} else ("CONFIRM" if cats == {"CONFIRM"} else ("BREAKOUT" if is_brk_like else "FRENZY"))
-    hold_m = int((HOLD_SECONDS_BREAKOUT if is_brk_like else HOLD_SECONDS_FRENZY) // 60)
+    if cats == {"WAKE"}:
+        cat_lbl = "WAKE"
+        hold_m = int(HOLD_SECONDS_WAKE // 60)
+    else:
+        cat_lbl = "BOOST" if cats == {"BOOST"} else ("CONFIRM" if cats == {"CONFIRM"} else ("BREAKOUT" if is_brk_like else "FRENZY"))
+        hold_m = int((HOLD_SECONDS_BREAKOUT if is_brk_like else HOLD_SECONDS_FRENZY) // 60)
     lines = [
         f"🚀 <b>INGRESSO [🌊 v4 · {cat_lbl}]</b>",
         f"Token: <b>{tok_lbl}</b> (JUPITER)",
@@ -1072,6 +1083,189 @@ def check_frenzy_signal(
     return True, {"liq": liq, "avg_trade": avg_trade, "buy_ratio": buy_ratio, "age": float(age), "veritas_ok": veritas_ok}
 
 
+def _wake_series_prefilter(series: list[dict], now_ts: float) -> bool:
+    """Fast in-memory prefilter for W1_WAKE before any SQLite token metadata lookup."""
+    if len(series) < 4:
+        return False
+    last = series[-1]
+    ts = float(last.get("ts") or 0.0)
+    if ts <= 0.0 or (now_ts - ts) > 90.0 or (now_ts - ts) < -30.0:
+        return False
+    liq = float(last.get("liq") or 0.0)
+    prev1, prev2, prev3 = series[-2], series[-3], series[-4]
+    if not (15000.0 <= liq <= 150000.0):
+        return False
+    if liq < float(prev1.get("liq") or 0.0):
+        return False
+    avg_prev3_tx = (
+        float(prev1.get("txns5") or 0.0)
+        + float(prev2.get("txns5") or 0.0)
+        + float(prev3.get("txns5") or 0.0)
+    ) / 3.0
+    if avg_prev3_tx > 18.0:
+        return False
+    tx5 = float(last.get("txns5") or 0.0)
+    vol5 = float(last.get("vol5") or 0.0)
+    buys5 = float(last.get("buys5") or 0.0)
+    if tx5 < 35.0 or vol5 < 3500.0:
+        return False
+    if (buys5 / tx5) < 0.58:
+        return False
+    cur_px = float(last.get("px") or 0.0)
+    max3_px = max(
+        float(prev1.get("px") or 0.0),
+        float(prev2.get("px") or 0.0),
+        float(prev3.get("px") or 0.0),
+    )
+    return cur_px > 0.0 and max3_px > 0.0 and cur_px > 1.03 * max3_px
+
+
+def check_wake_signal(
+    series: list[dict],
+    tmeta: dict,
+    now_ts: float,
+) -> tuple[bool, dict]:
+    """Frozen PIT signal check for W1_WAKE (Dormancy -> Wake-Up, 06-12 Europe/Rome)."""
+    if len(series) < 4:
+        return False, {"reason": "short_series"}
+    src = str((tmeta or {}).get("source") or "")
+    if src in WAKE_EXCLUDED_SOURCES:
+        return False, {"reason": "excluded_src"}
+    last = series[-1]
+    ts = float(last.get("ts") or 0.0)
+    if ts <= 0.0 or (now_ts - ts) > 90.0 or (now_ts - ts) < -30.0:
+        return False, {"reason": "stale"}
+    fs_utc = (tmeta or {}).get("first_seen_utc")
+    age_min = None
+    if fs_utc:
+        fs_ts = pt.parse_ts(fs_utc)
+        if fs_ts > 0.0:
+            age_min = (ts - fs_ts) / 60.0
+    if age_min is None:
+        raw_age = last.get("age")
+        age_min = float(raw_age) if raw_age is not None else None
+    if age_min is None or not (120.0 <= age_min <= 720.0):
+        return False, {"reason": "age"}
+    liq = float(last.get("liq") or 0.0)
+    prev1, prev2, prev3 = series[-2], series[-3], series[-4]
+    if not (15000.0 <= liq <= 150000.0):
+        return False, {"reason": "liq"}
+    if liq < float(prev1.get("liq") or 0.0):
+        return False, {"reason": "liq_drop"}
+    avg_prev3_tx = (
+        float(prev1.get("txns5") or 0.0)
+        + float(prev2.get("txns5") or 0.0)
+        + float(prev3.get("txns5") or 0.0)
+    ) / 3.0
+    if avg_prev3_tx > 18.0:
+        return False, {"reason": "not_quiet"}
+    tx5 = float(last.get("txns5") or 0.0)
+    vol5 = float(last.get("vol5") or 0.0)
+    buys5 = float(last.get("buys5") or 0.0)
+    if tx5 < 35.0:
+        return False, {"reason": "tx_low"}
+    if vol5 < 3500.0:
+        return False, {"reason": "vol_low"}
+    buy_ratio = buys5 / tx5
+    if buy_ratio < 0.58:
+        return False, {"reason": "buyr_low"}
+    cur_px = float(last.get("px") or 0.0)
+    max3_px = max(
+        float(prev1.get("px") or 0.0),
+        float(prev2.get("px") or 0.0),
+        float(prev3.get("px") or 0.0),
+    )
+    if cur_px <= 0.0 or max3_px <= 0.0 or cur_px <= 1.03 * max3_px:
+        return False, {"reason": "no_breakout"}
+    sig_info = {
+        "liq": liq,
+        "avg_trade": vol5 / tx5,
+        "buy_ratio": buy_ratio,
+        "age": round(age_min, 2),
+        "avg_prev3_tx": round(avg_prev3_tx, 2),
+    }
+    hour_it = datetime.fromtimestamp(now_ts, tz=ROME_TZ).hour
+    if not (6 <= hour_it < 12):
+        sig_info["reason"] = "WAKE_OUTSIDE_06_12"
+        return False, sig_info
+    return True, sig_info
+
+
+def _fetch_wake_token_meta(addrs: list[str]) -> dict[str, dict]:
+    """Lightweight primary-key lookup on memecoins.db only for tokens passing in-memory WAKE prefilter."""
+    out: dict[str, dict] = {}
+    if not addrs:
+        return out
+    try:
+        conn = _get_src_conn()
+        placeholders = ",".join("?" for _ in addrs)
+        rows = conn.execute(
+            f"SELECT token_address, symbol, first_seen_utc, source FROM tokens WHERE token_address IN ({placeholders})",
+            addrs,
+        ).fetchall()
+        for addr, sym, fs_utc, src in rows:
+            out[str(addr)] = {
+                "symbol": str(sym or str(addr)[:6]),
+                "first_seen_utc": fs_utc,
+                "source": str(src or ""),
+            }
+    except Exception as exc:
+        log_throttled("wake_meta_err", f"WAKE meta lookup err: {exc}")
+    return out
+
+
+def maybe_sl_tp_wake(
+    w_cfg: dict,
+    conn,
+    lat_conn,
+    px_map: dict,
+    now_ts: float,
+    cycle_sell_quotes: dict | None = None,
+) -> None:
+    """W1_WAKE exit state machine: TP_3X (>=3.0x), SL_25 (-25%), TIME_60M (handled in Step 1). No BE_50, no Moonbag."""
+    wk = w_cfg["key"]
+    quotes = cycle_sell_quotes if cycle_sell_quotes is not None else {}
+    rows = conn.execute(
+        "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur "
+        "FROM positions WHERE status='OPEN'"
+    ).fetchall()
+    _drop_closed_state(wk, {r[0] for r in rows})
+
+    for row in rows:
+        pos_id, token, sym, sz, entry_px, rem_raw, realized_eur = row
+        if (wk, pos_id) in _CLOSE_RETRY_STATE:
+            continue
+        cur_px = px_map.get(token)
+        if not cur_px or not entry_px or entry_px <= 0:
+            continue
+        dec = _position_decimals(conn, pos_id, token)
+        pk_key = (wk, pos_id)
+        prev_peak = _PEAK_PX.get(pk_key, entry_px)
+        if cur_px > prev_peak:
+            _PEAK_PX[pk_key] = cur_px
+            _persist_peak(conn, pos_id, cur_px)
+
+        chg_pct = ((cur_px / entry_px) - 1.0) * 100.0
+        if cur_px >= entry_px * TP_MULT_WAKE:
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec, quotes)
+            if jup_chg is None or jup_chg < TP_PCT_WAKE:
+                continue
+            log(f"{wk} TP_3X #{pos_id} {sym} dex={chg_pct:+.1f}% jup={jup_chg:+.1f}%")
+            _PEAK_PX.pop(pk_key, None)
+            pref_q = (quotes.get((token, int(rem_raw or 0))) or (None, "", ""))[0]
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "TP_3X", prefetched_quote=pref_q, cycle_sell_quotes=quotes)
+            continue
+
+        if chg_pct <= SL_PCT_WAKE:
+            jup_chg = _gated_confirm(wk, pos_id, "exit", now_ts, token, rem_raw, entry_px, dec, quotes)
+            if jup_chg is None or jup_chg > SL_PCT_WAKE:
+                continue
+            log(f"{wk} SL_25 #{pos_id} {sym} dex={chg_pct:.1f}% jup={jup_chg:.1f}%")
+            _PEAK_PX.pop(pk_key, None)
+            pref_q = (quotes.get((token, int(rem_raw or 0))) or (None, "", ""))[0]
+            close_full_position(w_cfg, conn, lat_conn, row, now_ts, "SL_25", prefetched_quote=pref_q, cycle_sell_quotes=quotes)
+
+
 CONFIRM_QUOTE_TIMEOUT_SEC = 3.0
 JUP_BREAKER_FAILS = 3
 JUP_BREAKER_COOLDOWN_SEC = 25.0
@@ -1815,13 +2009,16 @@ def _execute_open_group(
         usdc_raw_w, tok_raw_w, px_w, imp_w = quote_by_sz[sz]
         max_imp = w.get("max_entry_impact_pct")
         if max_imp is not None:
-            if imp_w <= 0.0 or imp_w >= float(max_imp):
-                nm_reason = "IMP_GE_4" if imp_w >= float(max_imp) else "IMP_INVALID"
-                log(f"{wk} SKIP {sym} {nm_reason} (imp={imp_w:.2f}% cap=<{float(max_imp):.1f}%)")
+            cap_val = float(max_imp)
+            too_high = (imp_w > cap_val) if w.get("impact_inclusive") else (imp_w >= cap_val)
+            if imp_w <= 0.0 or too_high:
+                nm_reason = str(w.get("impact_nm_reason") or "IMP_GE_4") if too_high else "IMP_INVALID"
+                op_sym = "<=" if w.get("impact_inclusive") else "<"
+                log(f"{wk} SKIP {sym} {nm_reason} (imp={imp_w:.2f}% cap={op_sym}{cap_val:.1f}%)")
                 _record_near_miss(
                     w.get("category", "WAVE3"), nm_reason, addr, sym, now_ts,
                     entry_px=px_w, liq_usd=sig.get("liq"), vol5_usd=last.get("vol5"),
-                    avg_trade=sig.get("avg_trade"), buy_ratio=sig.get("buy_ratio"), age_min=last.get("age"),
+                    avg_trade=sig.get("avg_trade"), buy_ratio=sig.get("buy_ratio"), age_min=sig.get("age", last.get("age")),
                     grads_1h=grads_1h, jup_impact_pct=imp_w, jup_rt_spread_pct=rt_spread_pct,
                 )
                 continue
@@ -2040,6 +2237,7 @@ def main() -> None:
             ("💎 <b>BREAKOUT (30m)</b>", ("BREAKOUT",)),
             ("🚀 <b>BOOST &amp; COMBO (30m)</b>", ("CONFIRM", "BOOST")),
             ("🔥 <b>FRENZY v4 (15m / MB 6h)</b>", ("FRENZY",)),
+            ("🌅 <b>WAKE-UP (60m · 06–12 IT)</b>", ("WAKE",)),
         ):
             grp_rows = _fmt_start_grp(cats)
             if grp_rows:
@@ -2091,6 +2289,8 @@ def main() -> None:
                             def_reason = "TIME_6H"
                         elif w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
                             def_reason = "TIME_30M"
+                        elif w.get("category") == "WAKE":
+                            def_reason = "TIME_60M"
                         else:
                             def_reason = "TIME_15M"
                         close_full_position(w, c, lat_conn, row, now_ts, def_reason, cycle_sell_quotes=cycle_sell_quotes)
@@ -2111,6 +2311,8 @@ def main() -> None:
                                 continue
                             if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
                                 maybe_sl_breakout(w, conns[wk], lat_conn, px_map, now_ts, cycle_sell_quotes=cycle_sell_quotes)
+                            elif w.get("category") == "WAKE":
+                                maybe_sl_tp_wake(w, conns[wk], lat_conn, px_map, now_ts, cycle_sell_quotes=cycle_sell_quotes)
                             else:
                                 maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)), cycle_sell_quotes=cycle_sell_quotes)
 
@@ -2283,6 +2485,43 @@ def main() -> None:
                                     if elig_k2:
                                         sig_k2 = {"liq": liq_k2, "avg_trade": (vol_k2 / tx_k2) if tx_k2 > 0 else 0.0, "buy_ratio": br_k2}
                                         _execute_open_group(elig_k2, conns, lat_conn, addr, sym, sig_k2, last, now_ts, HOLD_SECONDS_BREAKOUT, grads_1h, avg_vol5_1h)
+
+                    # F) Motore WAKE-UP (W1_WAKE: Dormancy -> Wake-Up, 2h-12h, 06-12 Europe/Rome, TP3x / SL25 / 60m)
+                    if need_scan and not _STOP_EVENT.is_set():
+                        wake_wallets = [w for w in WALLETS if w.get("category") == "WAKE" and w.get("active", True)]
+                        if wake_wallets:
+                            wake_pre = [a for a, ser in by_token.items() if _wake_series_prefilter(ser, now_ts)]
+                            if wake_pre:
+                                wake_meta = _fetch_wake_token_meta(wake_pre)
+                                for w_addr in wake_pre:
+                                    if _STOP_EVENT.is_set():
+                                        break
+                                    w_ser = by_token.get(w_addr)
+                                    w_tm = wake_meta.get(w_addr)
+                                    if not w_ser or not w_tm:
+                                        continue
+                                    w_last = w_ser[-1]
+                                    w_sym = w_tm.get("symbol", w_addr[:6])
+                                    ok_w, sig_w = check_wake_signal(w_ser, w_tm, now_ts)
+                                    if not ok_w:
+                                        if sig_w.get("reason") == "WAKE_OUTSIDE_06_12" and w_addr not in _WAKE_OUTSIDE_SEEN:
+                                            _WAKE_OUTSIDE_SEEN.add(w_addr)
+                                            _record_near_miss(
+                                                "WAKE", "WAKE_OUTSIDE_06_12", w_addr, w_sym, now_ts,
+                                                entry_px=float(w_last.get("px") or 0.0), liq_usd=sig_w.get("liq"),
+                                                vol5_usd=w_last.get("vol5"), avg_trade=sig_w.get("avg_trade"),
+                                                buy_ratio=sig_w.get("buy_ratio"), age_min=sig_w.get("age"),
+                                                grads_1h=grads_1h,
+                                            )
+                                        continue
+                                    elig_w = [
+                                        w for w in wake_wallets
+                                        if not conns[w["key"]].execute("SELECT 1 FROM positions WHERE token=? LIMIT 1", (w_addr,)).fetchone()
+                                        and get_cash(conns[w["key"]]) >= 10.0
+                                    ]
+                                    if elig_w:
+                                        w_last_adj = dict(w_last, age=sig_w["age"])
+                                        _execute_open_group(elig_w, conns, lat_conn, w_addr, w_sym, sig_w, w_last_adj, now_ts, HOLD_SECONDS_WAKE, grads_1h, avg_vol5_1h)
 
                     # D) Motore CONFIRM (C1): verifica coda t+3m (180s-240s)
                     for c_addr, c_info in list(_PENDING_CONFIRM.items()):
