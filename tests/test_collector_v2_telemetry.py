@@ -44,6 +44,7 @@ class TestCollectorV2Telemetry(unittest.TestCase):
             self.col._inflight_gate_a.clear()
             self.col._inflight_gate_b.clear()
             self.col._gate_b_done.clear()
+            self.col._gate_a_retries.clear()
         self.conn = self.col.init_db()
 
     def tearDown(self):
@@ -339,6 +340,145 @@ class TestCollectorV2Telemetry(unittest.TestCase):
         })
         self.assertEqual(self.col.parse_helius_microstructure(None)["tx_sample_n"], 0)
         self.assertEqual(self.col.parse_helius_microstructure([{"foo": "bar"}])["tx_sample_n"], 0)
+
+    def test_dev_hold_pct_creator_none_vs_zero_and_decimals_fallback(self):
+        fs_utc = "2026-12-29T07:00:00+00:00"
+        now_t0 = datetime(2026, 12, 29, 7, 1, 0, tzinfo=timezone.utc)
+        base = {
+            "score_normalised": 10,
+            "token": {"mintAuthority": None, "freezeAuthority": None, "supply": 1_000_000_000, "decimals": 6},
+        }
+        # 1) creator=None + creatorBalance=0 -> dev_hold_pct_t0 MUST be None (not 0.0)
+        p_none = dict(base, creator=None, creatorBalance=0)
+        r_none = self.col.parse_rugcheck_report(p_none, fs_utc, now_dt=now_t0)
+        self.assertIsNone(r_none["deployer_wallet"])
+        self.assertIsNone(r_none["dev_hold_pct_t0"])
+
+        # 2) creator present + creatorBalance=0 -> 0.0
+        p_zero = dict(base, creator="DevZero111111111111111111111111111111111111", creatorBalance=0)
+        r_zero = self.col.parse_rugcheck_report(p_zero, fs_utc, now_dt=now_t0)
+        self.assertEqual(r_zero["deployer_wallet"], "DevZero111111111111111111111111111111111111")
+        self.assertEqual(r_zero["dev_hold_pct_t0"], 0.0)
+
+        # 3) Fallback when raw_pct > 100.0 (creatorBalance raw-scaled 6 decs, supply human-scaled): 50M / 1B = 5.0%
+        p_scaled = dict(base, creator="DevScale11111111111111111111111111111111111", creatorBalance=50_000_000 * (10 ** 6))
+        r_scaled = self.col.parse_rugcheck_report(p_scaled, fs_utc, now_dt=now_t0)
+        self.assertAlmostEqual(r_scaled["dev_hold_pct_t0"], 5.0, places=4)
+
+        # 4) Still out of [0, 100] even after decimal division -> None
+        p_huge = dict(base, creator="DevHuge111111111111111111111111111111111111", creatorBalance=5_000_000_000 * (10 ** 6))
+        r_huge = self.col.parse_rugcheck_report(p_huge, fs_utc, now_dt=now_t0)
+        self.assertIsNone(r_huge["dev_hold_pct_t0"])
+
+    def test_helius_budget_persistence_reload_and_db_floor(self):
+        dt = datetime(2026, 12, 29, 10, 0, 0, tzinfo=timezone.utc)
+        # Seed today's DB rows: 3 holder_checkpoints (30 cr) + 1 token_microstructure (100 cr) = 130 cr floor
+        for i, cp in enumerate((0, 300, 900)):
+            self.conn.execute(
+                "INSERT INTO holder_checkpoints (mint, checkpoint_sec, sampled_at_utc, holder_count, real_holder_count, liq_usd) "
+                "VALUES (?, ?, ?, 50, 40, 15000.0)",
+                (f"MintFloor{i}", cp, "2026-12-29T08:00:00+00:00"),
+            )
+        self.conn.execute(
+            "INSERT INTO token_microstructure (mint, pair_address, sampled_at_utc, age_sec, liq_usd, tx_m5, tx_sample_n, unique_signers) "
+            "VALUES ('MintFloorB', 'PairB', '2026-12-29T08:30:00+00:00', 400, 20000.0, 40, 20, 10)"
+        )
+        self.conn.commit()
+
+        # First load with no saved state -> floored from DB (3 A, 1 B, 130 cr)
+        g1 = self.col.HeliusBudgetGuard()
+        snap1 = self.col.load_helius_budget_state(self.conn, budget=g1, now_dt=dt)
+        self.assertEqual(snap1["gate_a_calls"], 3)
+        self.assertEqual(snap1["gate_b_calls"], 1)
+        self.assertEqual(snap1["credits_used"], 130)
+        self.assertFalse(snap1["circuit_open"])
+
+        # Trip circuit breaker (3x429) and persist
+        with mock.patch.object(self.col, "_alert_helius_error"):
+            g1.record_call("A", 429, dt)
+            g1.record_call("A", 429, dt)
+            g1.record_call("A", 429, dt)
+        self.assertTrue(g1.circuit_open)
+        self.assertTrue(self.col.save_helius_budget_state(self.conn, budget=g1, now_dt=dt))
+
+        # Simulated restart with brand-new guard -> keeps 160 cr AND circuit_open=True!
+        g2 = self.col.HeliusBudgetGuard()
+        snap2 = self.col.load_helius_budget_state(self.conn, budget=g2, now_dt=dt)
+        self.assertEqual(snap2["gate_a_calls"], 6)
+        self.assertEqual(snap2["credits_used"], 160)
+        self.assertTrue(snap2["circuit_open"])
+        self.assertFalse(g2.can_spend("A", dt))
+
+    def test_gate_a_retry_on_transient_miss_and_stop_after_3(self):
+        mint = "MintRetryA111111111111111111111111111111111"
+        fs = "2026-12-29T07:00:00+00:00"
+        self.conn.execute(
+            "INSERT INTO tokens (token_address, first_seen_utc, last_seen_utc, source, status, next_snapshot_at, next_holder_cp_idx) "
+            "VALUES (?, ?, ?, 'pumpfun_grad', 'active', 0, 0)",
+            (mint, fs, fs),
+        )
+        self.conn.commit()
+
+        # Miss 1 & 2 -> next_holder_cp_idx stays 0 (eligible to retry)
+        for attempt in (1, 2):
+            self.col._put_async_result(("gate_a_miss", mint, 0))
+            self.col.flush_async_results(self.conn)
+            idx = self.conn.execute("SELECT next_holder_cp_idx FROM tokens WHERE token_address=?", (mint,)).fetchone()[0]
+            self.assertEqual(idx, 0, f"Should not advance on attempt {attempt}")
+
+        # Miss 3 -> reaches HELIUS_GATE_A_MAX_RETRIES (3) -> advances to 1 and clears retry counter
+        self.col._put_async_result(("gate_a_miss", mint, 0))
+        self.col.flush_async_results(self.conn)
+        idx = self.conn.execute("SELECT next_holder_cp_idx FROM tokens WHERE token_address=?", (mint,)).fetchone()[0]
+        self.assertEqual(idx, 1)
+        self.assertNotIn((mint, 0), self.col._gate_a_retries)
+
+        # Now on cp_sec=300 (idx 1), a single miss followed by ok advances to 2 and clears retries
+        self.col._put_async_result(("gate_a_miss", mint, 300))
+        self.col.flush_async_results(self.conn)
+        self.assertEqual(self.col._gate_a_retries.get((mint, 300)), 1)
+        self.col._put_async_result(("gate_a_ok", mint, 300, fs, 42, 30, 18000.0))
+        self.col.flush_async_results(self.conn)
+        idx2 = self.conn.execute("SELECT next_holder_cp_idx FROM tokens WHERE token_address=?", (mint,)).fetchone()[0]
+        self.assertEqual(idx2, 2)
+        self.assertNotIn((mint, 300), self.col._gate_a_retries)
+
+    def test_put_async_result_releases_inflight_on_queue_full(self):
+        tiny_q = queue.Queue(maxsize=1)
+        tiny_q.put_nowait(("dummy",))
+        with self.col._inflight_lock:
+            self.col._inflight_rc.add("MintRC")
+            self.col._inflight_gate_a.add(("MintGA", 300))
+            self.col._inflight_gate_b.add("MintGB")
+        with mock.patch.object(self.col, "_async_result_queue", tiny_q):
+            self.assertFalse(self.col._put_async_result(("rc_ok", "MintRC", {})))
+            self.assertFalse(self.col._put_async_result(("gate_a_miss", "MintGA", 300)))
+            self.assertFalse(self.col._put_async_result(("gate_b_miss", "MintGB")))
+        self.assertNotIn("MintRC", self.col._inflight_rc)
+        self.assertNotIn(("MintGA", 300), self.col._inflight_gate_a)
+        self.assertNotIn("MintGB", self.col._inflight_gate_b)
+
+    def test_prune_gate_b_done_ttl_and_max_size(self):
+        now_ts = 2_000_000_000.0
+        with self.col._inflight_lock:
+            self.col._gate_b_done["OldMint"] = now_ts - (self.col.GATE_B_DONE_TTL_SEC + 60)
+            self.col._gate_b_done["Fresh1"] = now_ts - 120
+            self.col._gate_b_done["Fresh2"] = now_ts - 60
+            self.col._gate_b_done["Fresh3"] = now_ts - 10
+        with mock.patch.object(self.col, "GATE_B_DONE_MAX_SIZE", 2):
+            removed = self.col.prune_gate_b_done(now_ts=now_ts)
+        self.assertEqual(removed, 2)
+        self.assertEqual(set(self.col._gate_b_done.keys()), {"Fresh2", "Fresh3"})
+
+    def test_notify_tg_thread_local_session_isolation(self):
+        import threading
+        self.assertIs(self.col._get_tg_session(), self.col.session)
+        bg_sess = []
+        t = threading.Thread(target=lambda: bg_sess.append(self.col._get_tg_session()))
+        t.start()
+        t.join(timeout=5.0)
+        self.assertEqual(len(bg_sess), 1)
+        self.assertIsNot(bg_sess[0], self.col.session)
 
 
 if __name__ == "__main__":

@@ -2,6 +2,7 @@ import os
 import re
 import html
 import json
+import signal
 import time
 import queue
 import sqlite3
@@ -36,6 +37,9 @@ HELIUS_GATE_B_DAILY_CALL_CAP = 100      # 10.000 cr/g
 HELIUS_DAILY_CREDIT_CAP = 20000         # <= 600k cr/mese (40% margine sotto 1M Free)
 HELIUS_CIRCUIT_429_LIMIT = 3            # 3 HTTP 429 consecutivi -> pausa Helius fino a 00:00 UTC
 HELIUS_MIN_INTERVAL_SEC = 0.6           # ~1.67 req/s max verso Helius
+HELIUS_GATE_A_MAX_RETRIES = 3           # max retry per (mint, checkpoint) prima di saltarlo
+GATE_B_DONE_TTL_SEC = 6 * 3600          # finestra deduplica RAM per Gate B (DB rimane garanzia permanente)
+GATE_B_DONE_MAX_SIZE = 5000
 ASYNC_TASK_QUEUE_MAX = 500
 ASYNC_RESULT_QUEUE_MAX = 1000
 GECKO_EXCLUDED_SOURCES = ("gecko_fallback_pumpswap", "gecko_fallback_polluted")
@@ -173,6 +177,24 @@ def _load_env_fallback() -> dict[str, str]:
     return env_map
 
 
+_tg_thread_local = threading.local()
+
+
+def _get_tg_session() -> requests.Session:
+    """Thread-safe pooled Session for Telegram alerts: main thread uses `session`, background threads use thread-local sessions."""
+    if threading.current_thread() is threading.main_thread():
+        return session
+    sess = getattr(_tg_thread_local, "session", None)
+    if sess is None:
+        sess = requests.Session()
+        sess.headers.update({"User-Agent": "memecoin-collector/3.2-tg"})
+        ad = HTTPAdapter(pool_connections=4, pool_maxsize=4, max_retries=_retry_cfg)
+        sess.mount("https://", ad)
+        sess.mount("http://", ad)
+        _tg_thread_local.session = sess
+    return sess
+
+
 def _notify_tg(msg: str) -> None:
     try:
         env_map = _load_env_fallback()
@@ -181,9 +203,10 @@ def _notify_tg(msg: str) -> None:
         if not token or not chat_id:
             logging.warning("Telegram alert saltato: TG_BOT_TOKEN o TG_CHAT_ID mancanti.")
             return
+        tg_sess = _get_tg_session()
         for attempt in range(1, 4):
             try:
-                resp = session.post(
+                resp = tg_sess.post(
                     f"https://api.telegram.org/bot{token}/sendMessage",
                     json={"chat_id": chat_id, "text": msg, "parse_mode": "HTML", "disable_web_page_preview": True},
                     timeout=10,
@@ -355,6 +378,34 @@ class HeliusBudgetGuard:
         self.consec_429 = 0
         self.circuit_open = False
         self._cap_logged: set[str] = set()
+        self._last_persisted: tuple | None = None
+
+    def restore_state(
+        self,
+        day_utc: str,
+        gate_a_calls: int,
+        gate_b_calls: int,
+        credits_used: int,
+        circuit_open: bool,
+    ) -> None:
+        with self._lock:
+            self.day_utc = str(day_utc)
+            self.gate_a_calls = max(0, int(gate_a_calls))
+            self.gate_b_calls = max(0, int(gate_b_calls))
+            self.credits_used = max(0, int(credits_used))
+            self.consec_429 = 0
+            self.circuit_open = bool(circuit_open)
+            self._cap_logged.clear()
+            self._last_persisted = None
+
+    def _state_key_locked(self) -> tuple:
+        return (
+            self.day_utc,
+            self.gate_a_calls,
+            self.gate_b_calls,
+            self.credits_used,
+            1 if self.circuit_open else 0,
+        )
 
     def _maybe_reset_locked(self, now_dt: datetime | None = None) -> None:
         dt = now_dt if now_dt is not None else datetime.now(timezone.utc)
@@ -373,6 +424,7 @@ class HeliusBudgetGuard:
             self.consec_429 = 0
             self.circuit_open = False
             self._cap_logged.clear()
+            self._last_persisted = None
 
     def can_spend(self, gate: str, now_dt: datetime | None = None) -> bool:
         with self._lock:
@@ -441,9 +493,106 @@ _inflight_lock = threading.Lock()
 _inflight_rc: set[str] = set()
 _inflight_gate_a: set[tuple[str, int]] = set()
 _inflight_gate_b: set[str] = set()
-_gate_b_done: set[str] = set()
+_gate_b_done: dict[str, float] = {}
+_gate_a_retries: dict[tuple[str, int], int] = {}
+_stop_event = threading.Event()
 _worker_started = False
+_worker_thread: threading.Thread | None = None
 _last_helius_req_ts = 0.0
+_result_full_last_log_ts = 0.0
+_ws_msg_err_last_log_ts = 0.0
+
+
+def prune_gate_b_done(now_ts: float | None = None) -> int:
+    """Drop stale entries (> GATE_B_DONE_TTL_SEC) and cap _gate_b_done to GATE_B_DONE_MAX_SIZE."""
+    now = now_ts if now_ts is not None else time.time()
+    removed = 0
+    with _inflight_lock:
+        expired = [m for m, ts in _gate_b_done.items() if (now - float(ts)) > GATE_B_DONE_TTL_SEC]
+        for m in expired:
+            _gate_b_done.pop(m, None)
+            removed += 1
+        overflow = len(_gate_b_done) - GATE_B_DONE_MAX_SIZE
+        if overflow > 0:
+            oldest = sorted(_gate_b_done.items(), key=lambda kv: kv[1])[:overflow]
+            for m, _ in oldest:
+                _gate_b_done.pop(m, None)
+                removed += 1
+    return removed
+
+
+def save_helius_budget_state(
+    conn: sqlite3.Connection,
+    budget: HeliusBudgetGuard | None = None,
+    now_dt: datetime | None = None,
+    force: bool = False,
+) -> bool:
+    """Single-writer persistence of HeliusBudgetGuard state into memecoins.db (main thread only)."""
+    guard = budget if budget is not None else _helius_budget
+    dt = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    with guard._lock:
+        guard._maybe_reset_locked(dt)
+        state_key = guard._state_key_locked()
+        if not force and state_key == guard._last_persisted:
+            return False
+    day_utc, ga, gb, cr, c_open = state_key
+    conn.execute(
+        """
+        INSERT INTO helius_budget_state (
+            date_utc, gate_a_calls, gate_b_calls, credits_used, circuit_open, updated_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(date_utc) DO UPDATE SET
+            gate_a_calls = excluded.gate_a_calls,
+            gate_b_calls = excluded.gate_b_calls,
+            credits_used = excluded.credits_used,
+            circuit_open = excluded.circuit_open,
+            updated_at_utc = excluded.updated_at_utc
+        """,
+        (day_utc, ga, gb, cr, c_open, dt.isoformat()),
+    )
+    conn.commit()
+    with guard._lock:
+        if guard._state_key_locked() == state_key:
+            guard._last_persisted = state_key
+    return True
+
+
+def load_helius_budget_state(
+    conn: sqlite3.Connection,
+    budget: HeliusBudgetGuard | None = None,
+    now_dt: datetime | None = None,
+) -> dict:
+    """Seed HeliusBudgetGuard on startup from helius_budget_state floored by today's actual DB rows."""
+    guard = budget if budget is not None else _helius_budget
+    dt = now_dt if now_dt is not None else datetime.now(timezone.utc)
+    today = dt.strftime("%Y-%m-%d")
+    day_prefix = f"{today}T"
+    saved = conn.execute(
+        "SELECT gate_a_calls, gate_b_calls, credits_used, circuit_open "
+        "FROM helius_budget_state WHERE date_utc = ?",
+        (today,),
+    ).fetchone()
+    saved_a = int(saved[0] or 0) if saved else 0
+    saved_b = int(saved[1] or 0) if saved else 0
+    saved_cr = int(saved[2] or 0) if saved else 0
+    saved_open = bool(saved[3]) if saved else False
+
+    db_a = int(conn.execute(
+        "SELECT COUNT(*) FROM holder_checkpoints WHERE sampled_at_utc >= ?",
+        (day_prefix,),
+    ).fetchone()[0] or 0)
+    db_b = int(conn.execute(
+        "SELECT COUNT(*) FROM token_microstructure WHERE sampled_at_utc >= ?",
+        (day_prefix,),
+    ).fetchone()[0] or 0)
+    db_cr = db_a * HELIUS_GATE_A_CREDITS + db_b * HELIUS_GATE_B_CREDITS
+
+    ga = max(saved_a, db_a)
+    gb = max(saved_b, db_b)
+    cr = max(saved_cr, db_cr, ga * HELIUS_GATE_A_CREDITS + gb * HELIUS_GATE_B_CREDITS)
+    guard.restore_state(today, ga, gb, cr, saved_open)
+    save_helius_budget_state(conn, budget=guard, now_dt=dt, force=True)
+    return guard.snapshot(dt)
 
 
 def add_column_if_missing(conn, table, column_def):
@@ -583,6 +732,16 @@ def init_db():
             top1_signer_share_pct REAL
         )
     """)
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS helius_budget_state (
+            date_utc TEXT PRIMARY KEY,
+            gate_a_calls INTEGER NOT NULL DEFAULT 0,
+            gate_b_calls INTEGER NOT NULL DEFAULT 0,
+            credits_used INTEGER NOT NULL DEFAULT 0,
+            circuit_open INTEGER NOT NULL DEFAULT 0,
+            updated_at_utc TEXT NOT NULL
+        )
+    """)
 
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_token_time ON snapshots(token_address, collected_at_utc);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_snap_collected_at ON snapshots(collected_at_utc);")
@@ -591,11 +750,28 @@ def init_db():
     conn.execute("CREATE INDEX IF NOT EXISTS idx_tokens_last_seen ON tokens(last_seen_utc);")
     conn.commit()
     try:
-        rows = conn.execute("SELECT mint FROM token_microstructure").fetchall()
+        now_ts = time.time()
+        lo_iso = datetime.fromtimestamp(now_ts - GATE_B_DONE_TTL_SEC, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+        rows = conn.execute(
+            "SELECT mint, sampled_at_utc FROM token_microstructure "
+            "WHERE sampled_at_utc >= ? ORDER BY sampled_at_utc DESC LIMIT ?",
+            (lo_iso, GATE_B_DONE_MAX_SIZE),
+        ).fetchall()
         with _inflight_lock:
-            _gate_b_done.update(r[0] for r in rows if r and r[0])
-    except Exception:
-        pass
+            for m, s_utc in rows:
+                if not m:
+                    continue
+                try:
+                    ts_val = float(parse_utc_ts(s_utc)) if s_utc else now_ts
+                except Exception:
+                    ts_val = now_ts
+                _gate_b_done[str(m)] = ts_val
+    except Exception as exc:
+        logging.warning("Init _gate_b_done fallito: %s", exc)
+    try:
+        load_helius_budget_state(conn)
+    except Exception as exc:
+        logging.warning("Init helius_budget_state fallito: %s", exc)
     return conn
 
 
@@ -603,7 +779,7 @@ def start_pumpportal_listener():
     def _run():
         backoff_steps = [10, 30, 60, 120]
         retry_idx = [0]
-        while True:
+        while not _stop_event.is_set():
             try:
                 def on_open(ws):
                     was_fb = _ws_state["fallback_active"]
@@ -620,6 +796,7 @@ def start_pumpportal_listener():
                         _notify_tg(f"🟢 <b>PumpPortal WS ripristinato</b> dopo {down_min}m.\nRitorno su PumpPortal (fallback GeckoTerminal disattivato).")
 
                 def on_message(ws, message):
+                    global _ws_msg_err_last_log_ts
                     try:
                         data = json.loads(message)
                         if not isinstance(data, dict):
@@ -631,8 +808,11 @@ def start_pumpportal_listener():
                                 "pp_mc_sol": _to_float(data.get("marketCapSol")),
                             }
                             _note_migration(mint, meta=pp_meta)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        now_m = time.monotonic()
+                        if now_m - _ws_msg_err_last_log_ts >= 60.0:
+                            _ws_msg_err_last_log_ts = now_m
+                            logging.warning("PumpPortal WS on_message parse err: %s", exc)
 
                 def on_error(ws, error):
                     logging.warning("PumpPortal WS errore: %s", error)
@@ -655,9 +835,11 @@ def start_pumpportal_listener():
                 ws_app.run_forever(ping_interval=30, ping_timeout=10)
             except Exception as exc:
                 logging.warning("PumpPortal WS eccezione: %s", exc)
+            if _stop_event.is_set():
+                break
             wait_s = backoff_steps[min(retry_idx[0], len(backoff_steps) - 1)]
             retry_idx[0] += 1
-            time.sleep(wait_s)
+            _stop_event.wait(wait_s)
 
     t = threading.Thread(target=_run, daemon=True, name="pumpportal-ws")
     t.start()
@@ -1086,7 +1268,7 @@ def parse_rugcheck_report(data: dict | None, fs_utc: str | None, now_dt: datetim
     deployer_wallet = str(data.get("creator") or "").strip() or None
     creator_bal = _to_float(data.get("creatorBalance"))
     dev_hold_pct = None
-    if creator_bal is not None:
+    if deployer_wallet and creator_bal is not None:
         if creator_bal <= 0:
             dev_hold_pct = 0.0
         elif supply_raw > 0:
@@ -1094,10 +1276,10 @@ def parse_rugcheck_report(data: dict | None, fs_utc: str | None, now_dt: datetim
             if raw_pct <= 100.0:
                 dev_hold_pct = round(raw_pct, 4)
             else:
-                # Fallback if creatorBalance is human-scaled while supply is raw (or vice versa)
+                # Fallback if creatorBalance is raw-scaled while supply is human-scaled
                 decs = _to_int(token_info.get("decimals"))
                 if decs is not None and decs > 0:
-                    adj_pct = (creator_bal * (10 ** decs) / supply_raw) * 100.0
+                    adj_pct = (creator_bal / (10 ** decs) / supply_raw) * 100.0
                     if 0.0 <= adj_pct <= 100.0:
                         dev_hold_pct = round(adj_pct, 4)
     rc_total_holders = _to_int(data.get("totalHolders"))
@@ -1241,12 +1423,31 @@ def _enqueue_async_task(task: tuple) -> bool:
         return False
 
 
+def _release_inflight_for_result(res: tuple) -> None:
+    """Thread-safe cleanup of inflight dedup keys matching a result tuple."""
+    if not res:
+        return
+    kind = res[0]
+    with _inflight_lock:
+        if kind in ("rc_ok", "rc_fail", "rc_429"):
+            _inflight_rc.discard(res[1])
+        elif kind in ("gate_a_ok", "gate_a_miss"):
+            _inflight_gate_a.discard((res[1], int(res[2])))
+        elif kind in ("gate_b_ok", "gate_b_miss"):
+            _inflight_gate_b.discard(res[1])
+
+
 def _put_async_result(res: tuple) -> bool:
+    global _result_full_last_log_ts
     try:
         _async_result_queue.put_nowait(res)
         return True
     except queue.Full:
-        logging.warning("Async result_queue piena: scarto risultato %s", res[0])
+        _release_inflight_for_result(res)
+        now_m = time.monotonic()
+        if now_m - _result_full_last_log_ts >= 60.0:
+            _result_full_last_log_ts = now_m
+            logging.warning("Async result_queue piena: scarto risultato %s e rilascio inflight", res[0])
         return False
 
 
@@ -1317,6 +1518,13 @@ def process_one_async_task(task: tuple, http_sess=None, budget: HeliusBudgetGuar
     return None
 
 
+def _cp_next_idx(cp_sec: int) -> int:
+    try:
+        return HOLDER_CHECKPOINTS.index(int(cp_sec)) + 1
+    except ValueError:
+        return len(HOLDER_CHECKPOINTS)
+
+
 def flush_async_results(conn) -> dict[str, int]:
     """Single-writer DB flush of completed RugCheck + Helius Gate A/B results in one fast transaction."""
     stats = {"rc_ok": 0, "rc_fail": 0, "ha_ok": 0, "hb_ok": 0}
@@ -1325,6 +1533,7 @@ def flush_async_results(conn) -> dict[str, int]:
     ga_cp_rows = []
     ga_snap_rows = []
     ga_tok_rows = []
+    ga_giveup_rows = []
     gb_rows = []
 
     while True:
@@ -1349,15 +1558,31 @@ def flush_async_results(conn) -> dict[str, int]:
                 _inflight_rc.discard(addr)
         elif kind == "gate_a_ok":
             _, addr, cp_sec, snap_utc, hc, rhc, liq_f = res
-            ga_cp_rows.append((addr, int(cp_sec), snap_utc, hc, rhc, liq_f))
+            cp_i = int(cp_sec)
+            ga_cp_rows.append((addr, cp_i, snap_utc, hc, rhc, liq_f))
             ga_snap_rows.append((hc, rhc, addr, snap_utc))
-            ga_tok_rows.append((hc, addr))
+            ga_tok_rows.append((hc, _cp_next_idx(cp_i), addr))
             with _inflight_lock:
-                _inflight_gate_a.discard((addr, int(cp_sec)))
+                _inflight_gate_a.discard((addr, cp_i))
+                _gate_a_retries.pop((addr, cp_i), None)
         elif kind == "gate_a_miss":
             _, addr, cp_sec = res
+            cp_i = int(cp_sec)
+            give_up = False
             with _inflight_lock:
-                _inflight_gate_a.discard((addr, int(cp_sec)))
+                _inflight_gate_a.discard((addr, cp_i))
+                retries = _gate_a_retries.get((addr, cp_i), 0) + 1
+                if retries >= HELIUS_GATE_A_MAX_RETRIES:
+                    _gate_a_retries.pop((addr, cp_i), None)
+                    give_up = True
+                else:
+                    _gate_a_retries[(addr, cp_i)] = retries
+            if give_up:
+                ga_giveup_rows.append((_cp_next_idx(cp_i), addr))
+                logging.warning(
+                    "Helius Gate A skip %s cp=%ds dopo %d retry falliti",
+                    str(addr)[:8], cp_i, HELIUS_GATE_A_MAX_RETRIES,
+                )
         elif kind == "gate_b_ok":
             _, addr, pair_addr, snap_utc, age_sec, liq_f, tx_m5, micro = res
             gb_rows.append((
@@ -1367,71 +1592,80 @@ def flush_async_results(conn) -> dict[str, int]:
             ))
             with _inflight_lock:
                 _inflight_gate_b.discard(addr)
-                _gate_b_done.add(addr)
+                _gate_b_done[addr] = time.time()
         elif kind == "gate_b_miss":
             _, addr = res
             with _inflight_lock:
                 _inflight_gate_b.discard(addr)
 
-    if not (rc_ok_rows or rc_fail_rows or ga_cp_rows or gb_rows):
-        return stats
-
-    if rc_ok_rows:
-        conn.executemany(_RC_UPDATE_SQL, rc_ok_rows)
-        stats["rc_ok"] = len(rc_ok_rows)
-    if rc_fail_rows:
-        conn.executemany(
-            "UPDATE tokens SET rugcheck_attempts = rugcheck_attempts + 1 WHERE token_address = ?",
-            rc_fail_rows,
-        )
-        stats["rc_fail"] = len(rc_fail_rows)
-    if ga_cp_rows:
-        conn.executemany(
-            """
-            INSERT OR REPLACE INTO holder_checkpoints (
-                mint, checkpoint_sec, sampled_at_utc, holder_count, real_holder_count, liq_usd
-            ) VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            ga_cp_rows,
-        )
-        conn.executemany(
-            """
-            UPDATE snapshots
-            SET holder_count = ?, real_holder_count = ?
-            WHERE token_address = ? AND collected_at_utc = ?
-            """,
-            ga_snap_rows,
-        )
-        conn.executemany(
-            "UPDATE tokens SET latest_holder_count = ? WHERE token_address = ?",
-            ga_tok_rows,
-        )
-        stats["ha_ok"] = len(ga_cp_rows)
-    if gb_rows:
-        conn.executemany(
-            """
-            INSERT OR IGNORE INTO token_microstructure (
-                mint, pair_address, sampled_at_utc, age_sec, liq_usd, tx_m5,
-                tx_sample_n, unique_signers, tx_per_signer, repeat_signer_pct, top1_signer_share_pct
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            gb_rows,
-        )
-        stats["hb_ok"] = len(gb_rows)
-    conn.commit()
+    if rc_ok_rows or rc_fail_rows or ga_cp_rows or ga_giveup_rows or gb_rows:
+        if rc_ok_rows:
+            conn.executemany(_RC_UPDATE_SQL, rc_ok_rows)
+            stats["rc_ok"] = len(rc_ok_rows)
+        if rc_fail_rows:
+            conn.executemany(
+                "UPDATE tokens SET rugcheck_attempts = rugcheck_attempts + 1 WHERE token_address = ?",
+                rc_fail_rows,
+            )
+            stats["rc_fail"] = len(rc_fail_rows)
+        if ga_cp_rows:
+            conn.executemany(
+                """
+                INSERT OR REPLACE INTO holder_checkpoints (
+                    mint, checkpoint_sec, sampled_at_utc, holder_count, real_holder_count, liq_usd
+                ) VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                ga_cp_rows,
+            )
+            conn.executemany(
+                """
+                UPDATE snapshots
+                SET holder_count = ?, real_holder_count = ?
+                WHERE token_address = ? AND collected_at_utc = ?
+                """,
+                ga_snap_rows,
+            )
+            conn.executemany(
+                "UPDATE tokens SET latest_holder_count = ?, "
+                "next_holder_cp_idx = MAX(COALESCE(next_holder_cp_idx, 0), ?) "
+                "WHERE token_address = ?",
+                ga_tok_rows,
+            )
+            stats["ha_ok"] = len(ga_cp_rows)
+        if ga_giveup_rows:
+            conn.executemany(
+                "UPDATE tokens SET next_holder_cp_idx = MAX(COALESCE(next_holder_cp_idx, 0), ?) "
+                "WHERE token_address = ?",
+                ga_giveup_rows,
+            )
+        if gb_rows:
+            conn.executemany(
+                """
+                INSERT OR IGNORE INTO token_microstructure (
+                    mint, pair_address, sampled_at_utc, age_sec, liq_usd, tx_m5,
+                    tx_sample_n, unique_signers, tx_per_signer, repeat_signer_pct, top1_signer_share_pct
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                gb_rows,
+            )
+            stats["hb_ok"] = len(gb_rows)
+        conn.commit()
+    save_helius_budget_state(conn)
     return stats
 
 
 def start_async_worker() -> None:
-    global _worker_started
-    if _worker_started:
+    global _worker_started, _worker_thread
+    if _worker_started and _worker_thread is not None and _worker_thread.is_alive():
         return
     _worker_started = True
 
     def _run():
-        while True:
+        while not _stop_event.is_set():
             try:
-                task = _async_task_queue.get()
+                task = _async_task_queue.get(timeout=0.5)
+            except queue.Empty:
+                continue
             except Exception:
                 continue
             try:
@@ -1454,6 +1688,7 @@ def start_async_worker() -> None:
                     pass
 
     t = threading.Thread(target=_run, daemon=True, name="telemetry-worker")
+    _worker_thread = t
     t.start()
 
 
@@ -1465,6 +1700,7 @@ def collect_cycle(conn):
 
     # 0. Single-writer flush dei risultati pronti dal worker asincrono (RugCheck + Helius Gate A/B)
     flushed = flush_async_results(conn)
+    prune_gate_b_done(now_ts)
 
     # 1. Controllo stato PumpPortal WS + fallback GeckoTerminal + alert immediato
     now_wall = time.time()
@@ -1627,11 +1863,14 @@ def collect_cycle(conn):
             pair_addr = str(p.get("pairAddress") or "").strip()
 
             # Helius Gate A (Holder 4-checkpoint: T0/+5m/+15m/+1h, solo pumpfun_grad, Liq>=10k, tx_m5>=5)
+            # Note: next_holder_cp_idx advances ONLY when the checkpoint expires or completes/exhausts retries in flush_async_results.
             new_cp_idx = int(cp_idx or 0)
             while new_cp_idx < len(HOLDER_CHECKPOINTS):
                 cp_sec = HOLDER_CHECKPOINTS[new_cp_idx]
                 max_age = HOLDER_CP_MAX_AGE.get(cp_sec, cp_sec + 300)
                 if age_sec > max_age:
+                    with _inflight_lock:
+                        _gate_a_retries.pop((addr, cp_sec), None)
                     new_cp_idx += 1
                 else:
                     break
@@ -1653,7 +1892,6 @@ def collect_cycle(conn):
                 if should_q:
                     if _enqueue_async_task(("gate_a", addr, cp_sec, snap_utc, liq_f)):
                         helius_a_queued += 1
-                        new_cp_idx += 1
                     else:
                         with _inflight_lock:
                             _inflight_gate_a.discard((addr, cp_sec))
@@ -1766,7 +2004,8 @@ def collect_cycle(conn):
             conn.executemany(
                 """
                 UPDATE tokens
-                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?, next_holder_cp_idx = ?,
+                SET symbol = ?, name = ?, status = ?, next_snapshot_at = ?,
+                    next_holder_cp_idx = MAX(COALESCE(next_holder_cp_idx, 0), ?),
                     has_x = MAX(COALESCE(has_x, 0), ?),
                     has_tg = MAX(COALESCE(has_tg, 0), ?),
                     has_web = MAX(COALESCE(has_web, 0), ?),
@@ -1793,24 +2032,59 @@ def collect_cycle(conn):
     )
 
 
+def _handle_stop_signal(signum, _frame):
+    logging.info("Segnale %s ricevuto: avvio arresto pulito collector...", signum)
+    _stop_event.set()
+
+
 def main():
+    _stop_event.clear()
+    for sig in (signal.SIGTERM, signal.SIGINT):
+        try:
+            signal.signal(sig, _handle_stop_signal)
+        except Exception:
+            pass
     conn = init_db()
     if not HELIUS_API_KEY:
         logging.warning("HELIUS_API_KEY non configurata: Gate A/B Helius disabilitati.")
     start_async_worker()
     start_pumpportal_listener()
     logging.info("Data Collector v3.2 avviato (168h + PumpPortal WS + Boosts + dex_paid + Async RugCheck/Helius Gate A/B).")
-    while True:
-        start = time.time()
+    try:
+        while not _stop_event.is_set():
+            start = time.time()
+            try:
+                collect_cycle(conn)
+            except Exception as exc:
+                logging.error("Errore durante il ciclo: %s", exc)
+                import html
+                from tg_alerts import send_alert
+                send_alert("collector_loop_err", f"🚨 <b>ERRORE CICLO COLLECTOR</b>\n<code>{html.escape(str(exc)[:300])}</code>", cooldown_sec=900)
+            elapsed = time.time() - start
+            _stop_event.wait(max(1.0, LOOP_INTERVAL - elapsed))
+    finally:
+        _stop_event.set()
+        app = _ws_state.get("app")
+        if app is not None:
+            try:
+                app.close()
+            except Exception:
+                pass
+        if _worker_thread is not None and _worker_thread.is_alive():
+            _worker_thread.join(timeout=5.0)
         try:
-            collect_cycle(conn)
+            flushed_end = flush_async_results(conn)
+            save_helius_budget_state(conn, force=True)
+            logging.info(
+                "Arresto pulito collector completato | drain rc_ok:%d ha_ok:%d hb_ok:%d",
+                flushed_end["rc_ok"], flushed_end["ha_ok"], flushed_end["hb_ok"],
+            )
         except Exception as exc:
-            logging.error("Errore durante il ciclo: %s", exc)
-            import html
-            from tg_alerts import send_alert
-            send_alert("collector_loop_err", f"🚨 <b>ERRORE CICLO COLLECTOR</b>\n<code>{html.escape(str(exc)[:300])}</code>", cooldown_sec=900)
-        elapsed = time.time() - start
-        time.sleep(max(1, LOOP_INTERVAL - elapsed))
+            logging.warning("Errore drain finale shutdown collector: %s", exc)
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 if __name__ == "__main__":
