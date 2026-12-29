@@ -52,7 +52,7 @@ class TestRepoIntegrity(unittest.TestCase):
         self.assertEqual(len(db_names), len(set(db_names)), "Duplicate wallet DB filenames")
         self.assertEqual(len(offsets), len(set(offsets)), "Duplicate tick_offset values")
         for w in wallets:
-            self.assertIn(w["category"], ("BREAKOUT", "CONFIRM", "BOOST", "FRENZY"))
+            self.assertIn(w["category"], ("BREAKOUT", "CONFIRM", "BOOST", "FRENZY", "WAKE"))
             self.assertIsInstance(w["active"], bool)
 
 
