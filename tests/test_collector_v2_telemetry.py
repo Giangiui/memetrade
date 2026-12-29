@@ -480,6 +480,43 @@ class TestCollectorV2Telemetry(unittest.TestCase):
         self.assertEqual(len(bg_sess), 1)
         self.assertIsNot(bg_sess[0], self.col.session)
 
+    def test_gate_a_retries_pruned_when_token_leaves_active(self):
+        now_ts = int(datetime.now(timezone.utc).timestamp())
+        fs_3m_ago = datetime.fromtimestamp(now_ts - 180, tz=timezone.utc).isoformat()
+        mint_dead = "MintDeadA1111111111111111111111111111111111"
+        mint_alive = "MintAlive1111111111111111111111111111111111"
+        self.conn.execute(
+            "INSERT INTO tokens (token_address, first_seen_utc, last_seen_utc, source, status, next_snapshot_at) "
+            "VALUES (?, ?, ?, 'pumpfun_grad', 'active', 0)",
+            (mint_dead, fs_3m_ago, fs_3m_ago),
+        )
+        self.conn.commit()
+        with self.col._inflight_lock:
+            self.col._gate_a_retries[(mint_dead, 0)] = 2
+            self.col._gate_a_retries[(mint_alive, 0)] = 1
+
+        # DexScreener reports liq=100 (<500 at age>=2m -> status='dead')
+        dex_pairs = [{
+            "baseToken": {"address": mint_dead, "symbol": "DEAD", "name": "DeadCoin"},
+            "pairAddress": "PairDead11111111111111111111111111111111111",
+            "dexId": "pumpswap",
+            "priceUsd": "0.00001",
+            "liquidity": {"usd": 100.0},
+            "volume": {"m5": 0.0, "h1": 0.0, "h24": 0.0},
+            "txns": {"m5": {"buys": 0, "sells": 0}, "h1": {"buys": 0, "sells": 0}},
+        }]
+        with mock.patch.object(self.col, "fetch_latest_solana_tokens", return_value=[]), \
+             mock.patch.object(self.col, "update_boost_flags", return_value=0), \
+             mock.patch.object(self.col, "_check_ws_stall"), \
+             mock.patch.dict(self.col._ws_state, {"connected": True, "stalled": False, "fallback_active": False}), \
+             mock.patch.object(self.col.session, "get", return_value=mock.Mock(status_code=200, json=lambda: dex_pairs, raise_for_status=lambda: None)):
+            self.col.collect_cycle(self.conn)
+
+        st = self.conn.execute("SELECT status FROM tokens WHERE token_address=?", (mint_dead,)).fetchone()[0]
+        self.assertEqual(st, "dead")
+        self.assertNotIn((mint_dead, 0), self.col._gate_a_retries)
+        self.assertEqual(self.col._gate_a_retries.get((mint_alive, 0)), 1)
+
 
 if __name__ == "__main__":
     unittest.main()

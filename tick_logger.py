@@ -14,6 +14,9 @@ TICKS_DB = "/home/azureuser/memecoin_bot/wave2_ticks.db"
 INTERVAL_SEC = 30.0
 POST_EXIT_SEC = 900.0
 NEAR_MISS_HOLD_SEC = 2100.0
+NEAR_MISS_HOLD_BY_ENGINE: dict[str, float] = {
+    "WAKE": 3600.0,
+}
 _LAST_VALID_PX: dict[str, float] = {}
 # A jump rejected as outlier, waiting for confirmation: token -> (px, consecutive ticks seen)
 _PENDING_JUMP: dict[str, tuple[float, int]] = {}
@@ -128,15 +131,22 @@ def _forget_untracked(tokens: set[str]) -> None:
             cache.pop(t, None)
 
 
+def _near_miss_hold_sec(engine: str | None) -> float:
+    return NEAR_MISS_HOLD_BY_ENGINE.get(str(engine or "").upper(), NEAR_MISS_HOLD_SEC)
+
+
 def get_recent_near_misses(tconn: sqlite3.Connection) -> list[tuple[int, str, float]]:
-    cutoff = time.time() - NEAR_MISS_HOLD_SEC
+    now_ts = time.time()
+    max_hold = max(NEAR_MISS_HOLD_SEC, *NEAR_MISS_HOLD_BY_ENGINE.values())
     rows = tconn.execute(
-        "SELECT id, token, COALESCE(entry_px, 0.0) FROM near_miss WHERE ts_sec >= ? ORDER BY id DESC",
-        (cutoff,),
+        "SELECT id, token, COALESCE(entry_px, 0.0), engine, ts_sec FROM near_miss WHERE ts_sec >= ? ORDER BY id DESC",
+        (now_ts - max_hold,),
     ).fetchall()
     seen: set[str] = set()
     out: list[tuple[int, str, float]] = []
-    for nm_id, tok, epx in rows:
+    for nm_id, tok, epx, eng, ts_sec in rows:
+        if (now_ts - float(ts_sec or 0.0)) > _near_miss_hold_sec(eng):
+            continue
         t_s = str(tok)
         if t_s in seen:
             continue

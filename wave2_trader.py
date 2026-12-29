@@ -13,6 +13,7 @@ import sqlite3
 import sys
 import threading
 import time
+import traceback
 import urllib.request
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
@@ -80,6 +81,8 @@ _PENDING_SHADOW_KEYS: set[tuple[str, str]] = set()
 _ACTIVE_SHADOW_BATCHES: dict[tuple[str, int], dict] = {}
 _SHADOW_RESULTS: list[dict] = []
 _NM_DEDUP: dict[tuple[str, str, str], float] = {}
+_WALLET_STEP_ERR_TS: dict[tuple[str, str], float] = {}
+WALLET_STEP_ERR_COOLDOWN_SEC = 60.0
 WAKE_OUTSIDE_TTL_SEC = 24 * 3600.0
 _WAKE_OUTSIDE_SEEN: dict[str, float] = {}
 _TOK_DEC_CACHE: dict[str, int] = {}
@@ -904,7 +907,10 @@ def fetch_market_data(now_ts: float) -> tuple[dict[str, list[dict]], dict[str, d
     if _MD_LAST_SNAP_ID:
         snaps = conn.execute(snap_cols + "WHERE id > ? ORDER BY id ASC", (_MD_LAST_SNAP_ID,)).fetchall()
     else:
-        snaps = conn.execute(snap_cols + "WHERE collected_at_utc >= ? ORDER BY id ASC", (cutoff_iso,)).fetchall()
+        # ORDER BY collected_at_utc uses idx_snap_collected_at (avoids full SCAN snapshots),
+        # then sort by id ASC in Python for identical deterministic ordering on ties.
+        snaps = conn.execute(snap_cols + "WHERE collected_at_utc >= ? ORDER BY collected_at_utc ASC", (cutoff_iso,)).fetchall()
+        snaps.sort(key=lambda r: r[0])
 
     by_token = _MD_SNAPS
     for sid, addr, ts_raw, dex_id, px, liq, mc, vol5, b5, s5, age in snaps:
@@ -2185,6 +2191,95 @@ def send_daily_recap(conns: dict[str, sqlite3.Connection], day_label: str) -> No
     pt.send_telegram(build_daily_recap_message(conns, day_label))
 
 
+def _log_wallet_step_err(step: str, wk: str, exc: Exception, now_ts: float) -> None:
+    key = (step, wk)
+    last_ts = _WALLET_STEP_ERR_TS.get(key, 0.0)
+    if (now_ts - last_ts) >= WALLET_STEP_ERR_COOLDOWN_SEC:
+        _WALLET_STEP_ERR_TS[key] = now_ts
+        tb = traceback.format_exc().strip()
+        log(f"[{step.upper()} ERR] {wk}: {exc}\n{tb}")
+
+
+def _run_step1_cycle(
+    wallets: list[dict],
+    conns: dict[str, sqlite3.Connection],
+    lat_conn: sqlite3.Connection,
+    now_ts: float,
+    cycle_sell_quotes: dict,
+) -> None:
+    """Step 1: close due/retrying positions per wallet with per-wallet error isolation."""
+    for w in wallets:
+        wk = w["key"]
+        try:
+            c = conns[wk]
+            pending_ids = [pid for (pwk, pid) in _CLOSE_RETRY_STATE if pwk == wk]
+            if pending_ids:
+                ph = ",".join("?" for _ in pending_ids)
+                due = c.execute(
+                    "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur, COALESCE(t1_done, 0) "
+                    f"FROM positions WHERE status='OPEN' AND (exit_due_ts <= ? OR id IN ({ph}))",
+                    (now_ts, *pending_ids),
+                ).fetchall()
+                due_ids = {r[0] for r in due}
+                for pid in pending_ids:
+                    if pid not in due_ids:
+                        _CLOSE_RETRY_STATE.pop((wk, pid), None)
+            else:
+                due = c.execute(
+                    "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur, COALESCE(t1_done, 0) "
+                    "FROM positions WHERE status='OPEN' AND exit_due_ts <= ?",
+                    (now_ts,),
+                ).fetchall()
+            for full_row in due:
+                pos_id = full_row[0]
+                t1_done = full_row[7]
+                rstate = _CLOSE_RETRY_STATE.get((wk, pos_id))
+                if rstate and now_ts < rstate["next_retry_ts"]:
+                    continue
+                row = full_row[:7]
+                if w.get("moonbag") and not t1_done:
+                    mb_trigger = rstate["reason"] if rstate else "TIME_15M"
+                    if mb_trigger in ("TIME_15M", "TRAIL_25") and _try_moonbag_75(w, c, lat_conn, row, now_ts, mb_trigger, cycle_sell_quotes=cycle_sell_quotes):
+                        continue
+                    def_reason = "TIME_15M"
+                elif w.get("moonbag") and t1_done:
+                    def_reason = "TIME_6H"
+                elif w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
+                    def_reason = "TIME_30M"
+                elif w.get("category") == "WAKE":
+                    def_reason = "TIME_60M"
+                else:
+                    def_reason = "TIME_15M"
+                close_full_position(w, c, lat_conn, row, now_ts, def_reason, cycle_sell_quotes=cycle_sell_quotes)
+        except Exception as exc:
+            _log_wallet_step_err("step1", wk, exc, now_ts)
+
+
+def _run_step2_cycle(
+    wallets: list[dict],
+    conns: dict[str, sqlite3.Connection],
+    lat_conn: sqlite3.Connection,
+    open_by_w: dict[str, list[str]],
+    px_map: dict[str, float],
+    now_ts: float,
+    cycle_sell_quotes: dict,
+) -> None:
+    """Step 2: SL / BE / TP / Trailing per wallet with per-wallet error isolation."""
+    for w in wallets:
+        wk = w["key"]
+        if not open_by_w.get(wk):
+            continue
+        try:
+            if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
+                maybe_sl_breakout(w, conns[wk], lat_conn, px_map, now_ts, cycle_sell_quotes=cycle_sell_quotes)
+            elif w.get("category") == "WAKE":
+                maybe_sl_tp_wake(w, conns[wk], lat_conn, px_map, now_ts, cycle_sell_quotes=cycle_sell_quotes)
+            else:
+                maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)), cycle_sell_quotes=cycle_sell_quotes)
+        except Exception as exc:
+            _log_wallet_step_err("step2", wk, exc, now_ts)
+
+
 def main() -> None:
     lock_file = _acquire_instance_lock()
     if lock_file is None:
@@ -2263,70 +2358,23 @@ def main() -> None:
                 # 0. Elabora eventuali ingressi shadow ritardati completati (es. B5_REAL)
                 _process_shadow_delayed_entries(conns, lat_conn)
 
-                # 1. Chiudi posizioni scadute o pendenti
-                for w in WALLETS:
-                    wk = w["key"]
-                    c = conns[wk]
-                    pending_ids = [pid for (pwk, pid) in _CLOSE_RETRY_STATE if pwk == wk]
-                    if pending_ids:
-                        ph = ",".join("?" for _ in pending_ids)
-                        due = c.execute(
-                            "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur, COALESCE(t1_done, 0) "
-                            f"FROM positions WHERE status='OPEN' AND (exit_due_ts <= ? OR id IN ({ph}))",
-                            (now_ts, *pending_ids),
-                        ).fetchall()
-                        due_ids = {r[0] for r in due}
-                        for pid in pending_ids:
-                            if pid not in due_ids:
-                                _CLOSE_RETRY_STATE.pop((wk, pid), None)
-                    else:
-                        due = c.execute(
-                            "SELECT id, token, symbol, size_eur, entry_px, rem_token_raw, realized_eur, COALESCE(t1_done, 0) "
-                            "FROM positions WHERE status='OPEN' AND exit_due_ts <= ?",
-                            (now_ts,),
-                        ).fetchall()
-                    for full_row in due:
-                        pos_id = full_row[0]
-                        t1_done = full_row[7]
-                        rstate = _CLOSE_RETRY_STATE.get((wk, pos_id))
-                        if rstate and now_ts < rstate["next_retry_ts"]:
-                            continue
-                        row = full_row[:7]
-                        if w.get("moonbag") and not t1_done:
-                            mb_trigger = rstate["reason"] if rstate else "TIME_15M"
-                            if mb_trigger in ("TIME_15M", "TRAIL_25") and _try_moonbag_75(w, c, lat_conn, row, now_ts, mb_trigger, cycle_sell_quotes=cycle_sell_quotes):
-                                continue
-                            def_reason = "TIME_15M"
-                        elif w.get("moonbag") and t1_done:
-                            def_reason = "TIME_6H"
-                        elif w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
-                            def_reason = "TIME_30M"
-                        elif w.get("category") == "WAKE":
-                            def_reason = "TIME_60M"
-                        else:
-                            def_reason = "TIME_15M"
-                        close_full_position(w, c, lat_conn, row, now_ts, def_reason, cycle_sell_quotes=cycle_sell_quotes)
+                # 1. Chiudi posizioni scadute o pendenti (isolato per singolo wallet)
+                _run_step1_cycle(WALLETS, conns, lat_conn, now_ts, cycle_sell_quotes)
 
-                # 2. Controllo SL / BE / Trailing ogni 2s
+                # 2. Controllo SL / BE / Trailing ogni 2s (isolato per singolo wallet)
                 if not _STOP_EVENT.is_set() and now_ts - last_dex_ts >= DEX_PRICE_INTERVAL:
                     last_dex_ts = now_ts
-                    open_by_w = {
-                        wk: [r[0] for r in conns[wk].execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()]
-                        for wk in conns
-                    }
+                    open_by_w: dict[str, list[str]] = {}
+                    for wk, wconn in conns.items():
+                        try:
+                            open_by_w[wk] = [r[0] for r in wconn.execute("SELECT DISTINCT token FROM positions WHERE status='OPEN'").fetchall()]
+                        except Exception as exc:
+                            open_by_w[wk] = []
+                            _log_wallet_step_err("step2_open", wk, exc, now_ts)
                     watch_toks = list({t for toks in open_by_w.values() for t in toks})
                     if watch_toks:
                         px_map = fetch_dex_prices(watch_toks)
-                        for w in WALLETS:
-                            wk = w["key"]
-                            if not open_by_w.get(wk):
-                                continue
-                            if w.get("category") in ("BREAKOUT", "CONFIRM", "BOOST"):
-                                maybe_sl_breakout(w, conns[wk], lat_conn, px_map, now_ts, cycle_sell_quotes=cycle_sell_quotes)
-                            elif w.get("category") == "WAKE":
-                                maybe_sl_tp_wake(w, conns[wk], lat_conn, px_map, now_ts, cycle_sell_quotes=cycle_sell_quotes)
-                            else:
-                                maybe_sl_frenzy(w, conns[wk], lat_conn, px_map, now_ts, use_trail=bool(w.get("use_trail", True)), moonbag=bool(w.get("moonbag", False)), mb_trail=bool(w.get("mb_trail", False)), cycle_sell_quotes=cycle_sell_quotes)
+                        _run_step2_cycle(WALLETS, conns, lat_conn, open_by_w, px_map, now_ts, cycle_sell_quotes)
 
                 # 3. Scansione segnali (salta il lavoro a vuoto quando memecoins.db non ha nuovi dati)
                 if not _STOP_EVENT.is_set() and now_ts - last_sig_ts >= SIGNAL_INTERVAL:

@@ -503,6 +503,16 @@ _result_full_last_log_ts = 0.0
 _ws_msg_err_last_log_ts = 0.0
 
 
+def _drop_gate_a_retries(addr: str) -> int:
+    """Drop all Gate A retry entries for a token leaving active tracking."""
+    removed = 0
+    with _inflight_lock:
+        for k in [k for k in _gate_a_retries if k[0] == addr]:
+            _gate_a_retries.pop(k, None)
+            removed += 1
+    return removed
+
+
 def prune_gate_b_done(now_ts: float | None = None) -> int:
     """Drop stale entries (> GATE_B_DONE_TTL_SEC) and cap _gate_b_done to GATE_B_DONE_MAX_SIZE."""
     now = now_ts if now_ts is not None else time.time()
@@ -1966,6 +1976,9 @@ def collect_cycle(conn):
                 new_status = "stagnant"
                 closed_stagnant += 1
 
+            if new_status != "active":
+                _drop_gate_a_retries(addr)
+
             token_updates_basic.append((
                 base.get("symbol"), base.get("name"), new_status, next_ts, new_cp_idx,
                 has_x, has_tg, has_web, socials_cnt, addr,
@@ -1974,9 +1987,11 @@ def collect_cycle(conn):
         # Scrittura batch rapida su SQLite senza I/O di rete
         if missing_dead:
             for _, _, addr in missing_dead:
-                closed_dead += 1 if conn.execute(
+                if conn.execute(
                     "SELECT dex_miss_count + 1 >= ? FROM tokens WHERE token_address = ?", (DEX_MISS_DEAD, addr)
-                ).fetchone()[0] else 0
+                ).fetchone()[0]:
+                    closed_dead += 1
+                    _drop_gate_a_retries(addr)
             conn.executemany(
                 "UPDATE tokens SET dex_miss_count = dex_miss_count + 1, "
                 "status = CASE WHEN dex_miss_count + 1 >= ? THEN 'dead' ELSE status END, "

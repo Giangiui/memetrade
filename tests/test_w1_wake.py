@@ -229,6 +229,129 @@ class TestW1Wake(unittest.TestCase):
         self.assertNotIn("OldMint", w2._WAKE_OUTSIDE_SEEN)
         self.assertIn("FreshMint", w2._WAKE_OUTSIDE_SEEN)
 
+    def test_cold_start_fetch_market_data_uses_index_and_sorts_by_id(self):
+        import sqlite3
+        src_db = os.path.join(self.tmp.name, "memecoins.db")
+        sc = sqlite3.connect(src_db)
+        sc.execute(
+            "CREATE TABLE tokens (token_address TEXT PRIMARY KEY, symbol TEXT, first_seen_utc TEXT, "
+            "last_seen_utc TEXT, source TEXT, rugcheck_score REAL, mint_revoked INTEGER, freeze_revoked INTEGER, "
+            "risks_summary TEXT, dex_paid INTEGER, first_dex_paid_utc TEXT, has_boost INTEGER, "
+            "first_boost_utc TEXT, top10_clean_pct REAL, insider_pct REAL, curve_duration_sec REAL)"
+        )
+        sc.execute(
+            "CREATE TABLE snapshots (id INTEGER PRIMARY KEY AUTOINCREMENT, collected_at_utc TEXT, "
+            "token_address TEXT, dex_id TEXT, price_usd REAL, liquidity_usd REAL, market_cap REAL, "
+            "volume_m5 REAL, buys_m5 INTEGER, sells_m5 INTEGER, age_minutes REAL)"
+        )
+        sc.execute("CREATE INDEX idx_snap_collected_at ON snapshots(collected_at_utc)")
+        now_ts = _ts_rome(9, 0)
+        same_iso = datetime.fromtimestamp(now_ts - 60.0, tz=timezone.utc).isoformat()
+        sc.execute(
+            "INSERT INTO tokens VALUES ('TokTie', 'TIE', ?, ?, 'pumpfun_grad', 5, 1, 1, '', 0, NULL, 0, NULL, 10, 0, 200)",
+            (same_iso, same_iso),
+        )
+        # Insert 3 snapshots with identical collected_at_utc and distinct prices -> must preserve id ASC order!
+        for px in (0.010, 0.011, 0.012):
+            sc.execute(
+                "INSERT INTO snapshots (collected_at_utc, token_address, dex_id, price_usd, liquidity_usd, "
+                "market_cap, volume_m5, buys_m5, sells_m5, age_minutes) VALUES (?, 'TokTie', 'pumpswap', ?, 25000, 50000, 5000, 20, 10, 10)",
+                (same_iso, px),
+            )
+        sc.commit()
+        plan = [r[3] for r in sc.execute(
+            "EXPLAIN QUERY PLAN SELECT id, token_address FROM snapshots WHERE collected_at_utc >= ? ORDER BY collected_at_utc ASC",
+            (same_iso,),
+        ).fetchall()]
+        self.assertTrue(any("idx_snap_collected_at" in p for p in plan), plan)
+        sc.close()
+
+        old_conn, old_path, old_inode = w2._SRC_CONN, w2._SRC_CONN_PATH, w2._SRC_CONN_INODE
+        old_last_id, old_last_seen, old_cached = w2._MD_LAST_SNAP_ID, w2._MD_LAST_TOK_SEEN, w2._MD_CACHED_RESULT
+        old_snaps = dict(w2._MD_SNAPS)
+        try:
+            w2._SRC_CONN = None
+            w2._MD_SNAPS.clear()
+            w2._MD_LAST_SNAP_ID = 0
+            w2._MD_LAST_TOK_SEEN = ""
+            w2._MD_CACHED_RESULT = None
+            with mock.patch.object(w2, "SRC_DB", src_db):
+                by_tok, _, _, _ = w2.fetch_market_data(now_ts)
+            self.assertEqual([x["px"] for x in by_tok["TokTie"]], [0.010, 0.011, 0.012])
+            self.assertEqual(w2._MD_LAST_SNAP_ID, 3)
+        finally:
+            if w2._SRC_CONN is not None:
+                w2._SRC_CONN.close()
+            w2._SRC_CONN, w2._SRC_CONN_PATH, w2._SRC_CONN_INODE = old_conn, old_path, old_inode
+            w2._MD_LAST_SNAP_ID, w2._MD_LAST_TOK_SEEN, w2._MD_CACHED_RESULT = old_last_id, old_last_seen, old_cached
+            w2._MD_SNAPS.clear()
+            w2._MD_SNAPS.update(old_snaps)
+
+    def test_step1_and_step2_isolate_per_wallet_errors(self):
+        import sqlite3
+        now_ts = _ts_rome(9, 0)
+        w_bad = {"key": "BAD_W", "category": "WAKE", "active": True}
+        w_good = dict(self.w_cfg, key="W1_WAKE")
+        # Open one overdue position on W1_WAKE
+        w2._open_position_atomic(
+            self.conn, "MintIso", "ISO", now_ts - 4000, now_ts - 10, 10.0, 0.010,
+            1_000_000_000, 25000.0, 5000.0, 125.0, 0.62, 240.0, 1.0, 20, 10000.0, tok_dec=6,
+        )
+        broken_conn = mock.Mock()
+        broken_conn.execute.side_effect = sqlite3.OperationalError("simulated corrupt db")
+        conns = {"BAD_W": broken_conn, "W1_WAKE": self.conn}
+        w2._WALLET_STEP_ERR_TS.clear()
+
+        # Step 1: BAD_W fails, W1_WAKE STILL closes overdue position
+        with mock.patch.object(w2, "close_full_position") as close_m, \
+             mock.patch.object(w2, "log") as log_m:
+            w2._run_step1_cycle([w_bad, w_good], conns, self.lat_conn, now_ts, {})
+            close_m.assert_called_once()
+            self.assertEqual(close_m.call_args[0][0]["key"], "W1_WAKE")
+            self.assertEqual(close_m.call_args[0][5], "TIME_60M")
+            # Rate-limit: a second failure 2s later does NOT spam log
+            log_cnt_1 = log_m.call_count
+            w2._run_step1_cycle([w_bad, w_good], conns, self.lat_conn, now_ts + 2.0, {})
+            self.assertEqual(log_m.call_count, log_cnt_1)
+
+        # Step 2: BAD_W fails, W1_WAKE STILL triggers SL_25
+        with mock.patch.object(w2, "close_full_position") as close_m, \
+             mock.patch.object(w2, "_gated_confirm", return_value=-26.0), \
+             mock.patch.object(w2, "log"):
+            w2._run_step2_cycle(
+                [w_bad, w_good], conns, self.lat_conn,
+                {"BAD_W": ["MintIso"], "W1_WAKE": ["MintIso"]},
+                {"MintIso": 0.0073}, now_ts, {},
+            )
+            close_m.assert_called_once()
+            self.assertEqual(close_m.call_args[0][5], "SL_25")
+
+    def test_tick_logger_near_miss_hold_60m_for_wake_vs_35m_others(self):
+        import tick_logger as tl
+        tdb = os.path.join(self.tmp.name, "ticks.db")
+        with mock.patch.object(tl, "TICKS_DB", tdb):
+            tconn = tl.init_ticks_db()
+        try:
+            now_ts = 2_000_000_000.0
+            rows = [
+                (now_ts - 2700, "2026-12-29T08:00:00Z", "wave2", "WAKE", "WAKE_OUTSIDE_06_12", "Wake45m", "W45", 0.01),
+                (now_ts - 3900, "2026-12-29T07:40:00Z", "wave2", "WAKE", "WAKE_OUTSIDE_06_12", "Wake65m", "W65", 0.01),
+                (now_ts - 1200, "2026-12-29T08:25:00Z", "wave2", "BREAKOUT", "NO_AM_06_12", "Brk20m", "B20", 0.01),
+                (now_ts - 2700, "2026-12-29T08:00:00Z", "wave2", "BREAKOUT", "NO_AM_06_12", "Brk45m", "B45", 0.01),
+            ]
+            tconn.executemany(
+                "INSERT INTO near_miss (ts_sec, ts_utc, source, engine, block_reason, token, symbol, entry_px) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                rows,
+            )
+            tconn.commit()
+            with mock.patch.object(tl.time, "time", return_value=now_ts):
+                recent = tl.get_recent_near_misses(tconn)
+            toks = {r[1] for r in recent}
+            self.assertEqual(toks, {"Wake45m", "Brk20m"})
+        finally:
+            tconn.close()
+
 
 if __name__ == "__main__":
     unittest.main()
