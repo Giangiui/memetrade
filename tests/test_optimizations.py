@@ -166,31 +166,82 @@ class TestOptimization2JupCache(unittest.TestCase):
                 idxs = {r[0] for r in c1.execute("SELECT name FROM sqlite_master WHERE type='index'").fetchall()}
                 self.assertIn("idx_qm_ts", idxs)
 
-                # Different thread gets its own thread-local connection
+                # Different threads share the single per-process connection (protected by _JUP_LOCK)
                 other_conns = []
+                thread_errs = []
                 def _worker():
-                    other_conns.append(pt._jup_cache_conn())
-                    pt._close_jup_cache_conn()
+                    try:
+                        other_conns.append(pt._jup_cache_conn())
+                        pt._jup_log_metric(other_conns[-1], "hit", time.time())
+                    except Exception as exc:
+                        thread_errs.append(exc)
 
                 t = threading.Thread(target=_worker)
                 t.start()
                 t.join()
+                self.assertEqual(thread_errs, [])
                 self.assertEqual(len(other_conns), 1)
-                self.assertIsNot(c1, other_conns[0])
+                self.assertIs(c1, other_conns[0])
 
-                # Buffered metrics flush on batch threshold or explicit flush
+                # File permissions hardened to 0600 (not world-writable 0666)
+                import stat
+                self.assertEqual(stat.S_IMODE(os.stat(jdb).st_mode), 0o600)
+                for suffix in ("-wal", "-shm"):
+                    if os.path.exists(jdb + suffix):
+                        self.assertEqual(stat.S_IMODE(os.stat(jdb + suffix).st_mode), 0o600)
+
+                # Buffered metrics flush on batch threshold or explicit flush (1 from worker + 2 here)
                 now_ts = time.time()
                 pt._jup_log_metric(c1, "hit", now_ts)
                 pt._jup_log_metric(c1, "hit", now_ts + 1)
                 self.assertEqual(c1.execute("SELECT COUNT(*) FROM quote_metrics").fetchone()[0], 0)
                 pt._flush_jup_metrics(c1, now_ts + 2)
-                self.assertEqual(c1.execute("SELECT COUNT(*) FROM quote_metrics").fetchone()[0], 2)
+                self.assertEqual(c1.execute("SELECT COUNT(*) FROM quote_metrics").fetchone()[0], 3)
+
+                # Closed/broken connection recovers cleanly
+                c1.close()
+                c_rec = pt._jup_cache_conn()
+                self.assertIsNotNone(c_rec)
+                self.assertIsNot(c1, c_rec)
 
                 # File removed/replaced -> reconnects automatically
                 os.remove(jdb)
                 c3 = pt._jup_cache_conn()
                 self.assertIsNotNone(c3)
-                self.assertIsNot(c1, c3)
+                self.assertIsNot(c_rec, c3)
+
+    def test_paper_trader_help_status_stato_restart_and_v2_footer_escape(self) -> None:
+        import paper_trader as pt
+
+        # 1) _v2_stats_footer HTML-escapes <, >, & in error messages
+        with tempfile.TemporaryDirectory() as td:
+            bad_db = os.path.join(td, "bad.db")
+            open(bad_db, "w").close()
+            with mock.patch.object(pt.sqlite3, "connect", side_effect=RuntimeError("err <tag> & boom")):
+                out = pt._v2_stats_footer(bad_db)
+            self.assertIn("&lt;tag&gt; &amp; boom", out)
+            self.assertNotIn("<tag>", out)
+
+        # 2) /help contains W1_WAKE, /restart lists all 6 Solana services (paper-telegram last), /stato calls sys_commands
+        sent = []
+        with mock.patch.object(pt, "TG_CHAT_ID", "12345"), \
+             mock.patch.object(pt, "send_telegram", side_effect=lambda txt, **kw: sent.append(txt)), \
+             mock.patch.object(pt, "maybe_run_daily_backup"), \
+             mock.patch.object(pt, "_tg_get_updates", return_value=[
+                 {"update_id": 1, "message": {"chat": {"id": 12345}, "text": "/help"}},
+                 {"update_id": 2, "message": {"chat": {"id": 12345}, "text": "/restart"}},
+                 {"update_id": 3, "message": {"chat": {"id": 12345}, "text": "/stato"}},
+             ]), \
+             mock.patch("sys_commands.build_status_message", return_value="COMPACT_STATO") as stato_m:
+            pt.poll_telegram_commands(None, {}, time.time(), 0)
+        self.assertEqual(len(sent), 3)
+        self.assertIn("W1_WAKE", sent[0])
+        self.assertIn("Wake-Up", sent[0])
+        for svc in ("memecoin-collector", "paper-tick-logger", "alpha-listener", "alpha-paper", "wave2-trader", "paper-telegram"):
+            self.assertIn(svc, sent[1])
+        self.assertLess(sent[1].index("wave2-trader"), sent[1].index("paper-telegram"))
+        stato_m.assert_called_once()
+        self.assertEqual(sent[2], "COMPACT_STATO")
 
 
 class TestOptimization3HttpPoolingAndBackoff(unittest.TestCase):

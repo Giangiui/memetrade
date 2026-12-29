@@ -217,122 +217,139 @@ JUP_CACHE_TTL_DEFAULT = 6.0
 JUP_METRICS_FLUSH_SEC = 15.0
 JUP_METRICS_FLUSH_BATCH = 20
 JUP_CLEANUP_INTERVAL_SEC = 60.0
-_JUP_LOCAL = threading.local()
+_JUP_LOCK = threading.RLock()
+_JUP_CONN: sqlite3.Connection | None = None
+_JUP_PATH: str | None = None
+_JUP_INODE: int | None = None
+_JUP_METRICS_BUF: list[tuple[float, str]] = []
+_JUP_LAST_FLUSH_TS: float = 0.0
+_JUP_LAST_CLEANUP_TS: float = 0.0
+
+
+def _chmod_jup_cache_files(db_path: str) -> None:
+    for p in (db_path, db_path + "-wal", db_path + "-shm"):
+        try:
+            os.chmod(p, 0o600)
+        except (FileNotFoundError, OSError):
+            pass
 
 
 def _close_jup_cache_conn() -> None:
-    conn = getattr(_JUP_LOCAL, "conn", None)
-    if conn is not None:
-        try:
-            _flush_jup_metrics(conn)
-        except Exception:
-            pass
-        try:
-            conn.close()
-        except Exception:
-            pass
-    _JUP_LOCAL.conn = None
-    _JUP_LOCAL.path = None
-    _JUP_LOCAL.inode = None
+    global _JUP_CONN, _JUP_PATH, _JUP_INODE, _JUP_LAST_FLUSH_TS, _JUP_LAST_CLEANUP_TS
+    with _JUP_LOCK:
+        conn = _JUP_CONN
+        if conn is not None:
+            try:
+                _flush_jup_metrics(conn)
+            except Exception:
+                pass
+            try:
+                conn.close()
+            except Exception:
+                pass
+        _JUP_CONN = None
+        _JUP_PATH = None
+        _JUP_INODE = None
+        _JUP_METRICS_BUF.clear()
+        _JUP_LAST_FLUSH_TS = 0.0
+        _JUP_LAST_CLEANUP_TS = 0.0
 
 
 def _is_persistent_jup_conn(conn: sqlite3.Connection | None) -> bool:
-    return conn is not None and conn is getattr(_JUP_LOCAL, "conn", None)
+    with _JUP_LOCK:
+        return conn is not None and conn is _JUP_CONN
 
 
 def _jup_cache_conn() -> sqlite3.Connection | None:
-    try:
-        existing = getattr(_JUP_LOCAL, "conn", None)
-        if existing is not None and getattr(_JUP_LOCAL, "path", None) == JUP_CACHE_DB:
-            cur_inode = os.stat(JUP_CACHE_DB).st_ino if os.path.exists(JUP_CACHE_DB) else None
-            if cur_inode is not None and cur_inode == getattr(_JUP_LOCAL, "inode", None):
-                return existing
-            _close_jup_cache_conn()
-        elif existing is not None:
-            _close_jup_cache_conn()
+    global _JUP_CONN, _JUP_PATH, _JUP_INODE, _JUP_LAST_FLUSH_TS, _JUP_LAST_CLEANUP_TS
+    with _JUP_LOCK:
+        try:
+            existing = _JUP_CONN
+            if existing is not None and _JUP_PATH == JUP_CACHE_DB:
+                cur_inode = os.stat(JUP_CACHE_DB).st_ino if os.path.exists(JUP_CACHE_DB) else None
+                if cur_inode is not None and cur_inode == _JUP_INODE:
+                    try:
+                        existing.execute("SELECT 1")
+                        return existing
+                    except sqlite3.Error:
+                        _close_jup_cache_conn()
+                else:
+                    _close_jup_cache_conn()
+            elif existing is not None:
+                _close_jup_cache_conn()
 
-        conn = sqlite3.connect(JUP_CACHE_DB, timeout=2.0)
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.execute("PRAGMA synchronous=OFF;")
-        conn.execute("PRAGMA busy_timeout=2000;")
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS quote_cache ("
-            "k TEXT PRIMARY KEY, input_mint TEXT, output_mint TEXT, "
-            "amount_raw INTEGER, payload TEXT, ts REAL)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_qc_pair_ts ON quote_cache(input_mint, output_mint, ts)"
-        )
-        conn.execute(
-            "CREATE TABLE IF NOT EXISTS quote_metrics (ts REAL, event TEXT)"
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_qm_ts ON quote_metrics(ts)"
-        )
-        conn.commit()
-        for p in (JUP_CACHE_DB, JUP_CACHE_DB + "-wal", JUP_CACHE_DB + "-shm"):
-            if os.path.exists(p):
-                try:
-                    os.chmod(p, 0o666)
-                except Exception:
-                    pass
-        _JUP_LOCAL.conn = conn
-        _JUP_LOCAL.path = JUP_CACHE_DB
-        _JUP_LOCAL.inode = os.stat(JUP_CACHE_DB).st_ino if os.path.exists(JUP_CACHE_DB) else None
-        if not hasattr(_JUP_LOCAL, "metrics_buf"):
-            _JUP_LOCAL.metrics_buf = []
-        if not hasattr(_JUP_LOCAL, "last_flush_ts"):
-            _JUP_LOCAL.last_flush_ts = time.time()
-        if not hasattr(_JUP_LOCAL, "last_cleanup_ts"):
-            _JUP_LOCAL.last_cleanup_ts = 0.0
-        return conn
-    except Exception:
-        return None
+            conn = sqlite3.connect(JUP_CACHE_DB, timeout=2.0, check_same_thread=False)
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.execute("PRAGMA synchronous=OFF;")
+            conn.execute("PRAGMA busy_timeout=2000;")
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS quote_cache ("
+                "k TEXT PRIMARY KEY, input_mint TEXT, output_mint TEXT, "
+                "amount_raw INTEGER, payload TEXT, ts REAL)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_qc_pair_ts ON quote_cache(input_mint, output_mint, ts)"
+            )
+            conn.execute(
+                "CREATE TABLE IF NOT EXISTS quote_metrics (ts REAL, event TEXT)"
+            )
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_qm_ts ON quote_metrics(ts)"
+            )
+            conn.commit()
+            _chmod_jup_cache_files(JUP_CACHE_DB)
+            _JUP_CONN = conn
+            _JUP_PATH = JUP_CACHE_DB
+            _JUP_INODE = os.stat(JUP_CACHE_DB).st_ino if os.path.exists(JUP_CACHE_DB) else None
+            if _JUP_LAST_FLUSH_TS <= 0.0:
+                _JUP_LAST_FLUSH_TS = time.time()
+            return conn
+        except Exception:
+            return None
 
 
 def _flush_jup_metrics(conn: sqlite3.Connection | None = None, now_ts: float | None = None) -> None:
-    target = conn if conn is not None else getattr(_JUP_LOCAL, "conn", None)
-    buf = getattr(_JUP_LOCAL, "metrics_buf", None)
-    if target is None:
-        return
-    ts_v = now_ts if now_ts is not None else time.time()
-    wrote = False
-    try:
-        if buf:
-            target.executemany("INSERT INTO quote_metrics(ts, event) VALUES(?, ?)", buf)
-            buf.clear()
-            wrote = True
-        last_clean = float(getattr(_JUP_LOCAL, "last_cleanup_ts", 0.0))
-        if (ts_v - last_clean) >= JUP_CLEANUP_INTERVAL_SEC:
-            target.execute("DELETE FROM quote_cache WHERE ts < ?", (ts_v - 60.0,))
-            target.execute("DELETE FROM quote_metrics WHERE ts < ?", (ts_v - 86400.0,))
-            _JUP_LOCAL.last_cleanup_ts = ts_v
-            wrote = True
-        if wrote:
-            target.commit()
-            _JUP_LOCAL.last_flush_ts = ts_v
-    except Exception:
-        pass
+    global _JUP_LAST_FLUSH_TS, _JUP_LAST_CLEANUP_TS
+    with _JUP_LOCK:
+        target = conn if conn is not None else _JUP_CONN
+        if target is None:
+            return
+        ts_v = now_ts if now_ts is not None else time.time()
+        wrote = False
+        try:
+            if _JUP_METRICS_BUF:
+                target.executemany("INSERT INTO quote_metrics(ts, event) VALUES(?, ?)", _JUP_METRICS_BUF)
+                _JUP_METRICS_BUF.clear()
+                wrote = True
+            if (ts_v - _JUP_LAST_CLEANUP_TS) >= JUP_CLEANUP_INTERVAL_SEC:
+                target.execute("DELETE FROM quote_cache WHERE ts < ?", (ts_v - 60.0,))
+                target.execute("DELETE FROM quote_metrics WHERE ts < ?", (ts_v - 86400.0,))
+                _JUP_LAST_CLEANUP_TS = ts_v
+                wrote = True
+            if wrote:
+                target.commit()
+                _JUP_LAST_FLUSH_TS = ts_v
+        except Exception:
+            if target is _JUP_CONN:
+                _JUP_CONN = None
+                _JUP_PATH = None
+                _JUP_INODE = None
 
 
 def _jup_log_metric(conn: sqlite3.Connection | None, event: str, now_ts: float) -> None:
     if conn is None:
         return
-    if not _is_persistent_jup_conn(conn):
-        try:
-            conn.execute("INSERT INTO quote_metrics(ts, event) VALUES(?, ?)", (now_ts, event))
-            conn.commit()
-        except Exception:
-            pass
-        return
-    buf = getattr(_JUP_LOCAL, "metrics_buf", None)
-    if buf is None:
-        buf = []
-        _JUP_LOCAL.metrics_buf = buf
-    buf.append((now_ts, event))
-    last_flush = float(getattr(_JUP_LOCAL, "last_flush_ts", 0.0))
-    if len(buf) >= JUP_METRICS_FLUSH_BATCH or (now_ts - last_flush) >= JUP_METRICS_FLUSH_SEC:
-        _flush_jup_metrics(conn, now_ts)
+    with _JUP_LOCK:
+        if not _is_persistent_jup_conn(conn):
+            try:
+                conn.execute("INSERT INTO quote_metrics(ts, event) VALUES(?, ?)", (now_ts, event))
+                conn.commit()
+            except Exception:
+                pass
+            return
+        _JUP_METRICS_BUF.append((now_ts, event))
+        if len(_JUP_METRICS_BUF) >= JUP_METRICS_FLUSH_BATCH or (now_ts - _JUP_LAST_FLUSH_TS) >= JUP_METRICS_FLUSH_SEC:
+            _flush_jup_metrics(conn, now_ts)
 
 
 def jupiter_quote_ex(
@@ -361,30 +378,36 @@ def jupiter_quote_ex(
 
     try:
         if use_cache and cconn is not None:
-            row = cconn.execute(
-                "SELECT payload, ts FROM quote_cache WHERE k = ?", (cache_key,)
-            ).fetchone()
-            if row and (now_ts - float(row[1])) <= ttl:
-                _jup_log_metric(cconn, "hit", now_ts)
-                return json.loads(row[0]), "", ""
+            with _JUP_LOCK:
+                try:
+                    row = cconn.execute(
+                        "SELECT payload, ts FROM quote_cache WHERE k = ?", (cache_key,)
+                    ).fetchone()
+                    if row and (now_ts - float(row[1])) <= ttl:
+                        _jup_log_metric(cconn, "hit", now_ts)
+                        return json.loads(row[0]), "", ""
 
-            if output_mint == USDC_MINT:
-                srow = cconn.execute(
-                    "SELECT amount_raw, payload, ts FROM quote_cache "
-                    "WHERE input_mint = ? AND output_mint = ? AND ts >= ? "
-                    "ORDER BY ts DESC LIMIT 1",
-                    (input_mint, output_mint, now_ts - ttl),
-                ).fetchone()
-                if srow and srow[0] and srow[0] > 0:
-                    ratio = amount_raw / float(srow[0])
-                    if 0.5 <= ratio <= 2.0:
-                        data = json.loads(srow[1])
-                        orig_out = int(data.get("outAmount", 0))
-                        if orig_out > 0:
-                            data["outAmount"] = str(max(1, int(round(orig_out * ratio))))
-                            data["_cached_scaled"] = True
-                            _jup_log_metric(cconn, "hit_scaled", now_ts)
-                            return data, "", ""
+                    if output_mint == USDC_MINT:
+                        srow = cconn.execute(
+                            "SELECT amount_raw, payload, ts FROM quote_cache "
+                            "WHERE input_mint = ? AND output_mint = ? AND ts >= ? "
+                            "ORDER BY ts DESC LIMIT 1",
+                            (input_mint, output_mint, now_ts - ttl),
+                        ).fetchone()
+                        if srow and srow[0] and srow[0] > 0:
+                            ratio = amount_raw / float(srow[0])
+                            if 0.5 <= ratio <= 2.0:
+                                data = json.loads(srow[1])
+                                orig_out = int(data.get("outAmount", 0))
+                                if orig_out > 0:
+                                    data["outAmount"] = str(max(1, int(round(orig_out * ratio))))
+                                    data["_cached_scaled"] = True
+                                    _jup_log_metric(cconn, "hit_scaled", now_ts)
+                                    return data, "", ""
+                except Exception:
+                    if _is_persistent_jup_conn(cconn):
+                        _close_jup_cache_conn()
+                        cconn = _jup_cache_conn()
 
         _jup_log_metric(cconn, "miss" if use_cache else "bypass", now_ts)
 
@@ -408,15 +431,17 @@ def jupiter_quote_ex(
                         data = json.loads(resp.read().decode("utf-8"))
                         if data.get("outAmount") and int(data["outAmount"]) > 0:
                             if cconn is not None:
-                                try:
-                                    cconn.execute(
-                                        "INSERT OR REPLACE INTO quote_cache(k, input_mint, output_mint, amount_raw, payload, ts) "
-                                        "VALUES(?, ?, ?, ?, ?, ?)",
-                                        (cache_key, input_mint, output_mint, int(amount_raw), json.dumps(data), time.time()),
-                                    )
-                                    cconn.commit()
-                                except Exception:
-                                    pass
+                                with _JUP_LOCK:
+                                    try:
+                                        cconn.execute(
+                                            "INSERT OR REPLACE INTO quote_cache(k, input_mint, output_mint, amount_raw, payload, ts) "
+                                            "VALUES(?, ?, ?, ?, ?, ?)",
+                                            (cache_key, input_mint, output_mint, int(amount_raw), json.dumps(data), time.time()),
+                                        )
+                                        cconn.commit()
+                                    except Exception:
+                                        if _is_persistent_jup_conn(cconn):
+                                            _close_jup_cache_conn()
                             return data, "", ""
                         if "outAmount" in data:
                             saw_no_route = True
@@ -1071,7 +1096,7 @@ def _v2_stats_footer(v2_path: str = "/home/azureuser/memecoin_bot/paper_trades_v
         conn.close()
         return out
     except Exception as exc:
-        return f"\n──────────\n🧪 <b>V2 [BE50+VD]</b>\nErrore lettura ({exc})"
+        return f"\n──────────\n🧪 <b>V2 [BE50+VD]</b>\nErrore lettura ({html.escape(str(exc))})"
 
 
 def _pf_str(pnls: list[float]) -> str:
@@ -1850,8 +1875,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         edit_telegram_message(
                             cb_chat_id,
                             int(cb_msg_id),
-                            "🔄 <b>Riavvio di tutti i servizi in corso...</b>\n"
-                            "• memecoin-collector\n• paper-tick-logger\n• wave2-trader\n• paper-telegram\n\n"
+                            "🔄 <b>Riavvio di tutti i 6 servizi Solana in corso...</b>\n"
+                            "• memecoin-collector\n• paper-tick-logger\n• alpha-listener\n• alpha-paper\n• wave2-trader\n• paper-telegram\n\n"
                             "<i>Attendi 5 secondi e verifica con /status.</i>",
                         )
                         try:
@@ -1863,7 +1888,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                         res = subprocess.run(
                             [
                                 "sudo", "-n", "systemctl", "restart", "--no-block",
-                                "memecoin-collector", "paper-tick-logger", "wave2-trader", "paper-telegram",
+                                "memecoin-collector", "paper-tick-logger", "alpha-listener",
+                                "alpha-paper", "wave2-trader", "paper-telegram",
                             ],
                             capture_output=True,
                             text=True,
@@ -1942,7 +1968,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     f"──────────\n"
                     f"🗄️ <b>Database</b>\n"
                     f"• <b>🌊 v4</b>: {_wave2_dbs_info()}\n"
-                    f"• <b>Tick 🌊 3.4</b>: {_ticks_db_info()}\n"
+                    f"• <b>Tick 🌊 v4</b>: {_ticks_db_info()}\n"
                     f"• <b>Alpha Calls</b>: {alpha_db_str}\n"
                     f"• <b>memecoins.db</b>: {_last_snap_info(SOURCE_DB, schema)}\n"
                     f"• <b>Snapshot totali</b>: {_db_entries_approx(SOURCE_DB, schema)}\n"
@@ -1960,8 +1986,8 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                 send_telegram(h_txt, reply_markup=h_mk)
             elif text in ("/restart", "restart"):
                 send_telegram(
-                    "⚠️ <b>Vuoi riavviare tutti i servizi sulla VM?</b>\n"
-                    "• memecoin-collector\n• paper-tick-logger\n• wave2-trader\n• paper-telegram",
+                    "⚠️ <b>Vuoi riavviare tutti i 6 servizi Solana sulla VM?</b>\n"
+                    "• memecoin-collector\n• paper-tick-logger\n• alpha-listener\n• alpha-paper\n• wave2-trader\n• paper-telegram",
                     reply_markup=RESTART_CONFIRM_MARKUP,
                 )
             elif text in ("/statistiche", "statistiche", "/stats", "stats"):
@@ -1996,6 +2022,9 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
                     '<b>🔥 Frenzy v4 (SL -20% · Liq ≥ $15k · Vol5 ≥ $15k · TX5 ≥ 150 · AvgTx $30–$120 · BR 55–75% · MC ≤ $100k · Px↑ · RC ≤ 15 strict · Veritas)</b>',
                     '🎯 <b>F2 [NoAge]</b> — Age ≤ 30m | 75% + 25% MB (TR -35%@+200%, 6h)',
                     '🔱 <b>F2_V4</b> — F2 · 100% TIME_15M (no MB) · 0 &lt; Imp &lt; 4% · NO SNOW_DNG ≤ 30m',
+                    '',
+                    '<b>🌅 Wake-Up (60m · 06–12 IT · Dormancy → Wake · SL -25% · TP 3x)</b>',
+                    '🌅 <b>W1_WAKE</b> — Age 2h–12h · Liq $15k–$150k · quiet ≤18 tx · wake ≥35 tx · BuyR ≥ 58% · Imp ≤ 3% (Gate 30t)',
                     '',
                     '<b>❄️ Sn0wiper (/snow) &amp; 🟣 Veritas v3 (/veritas)</b>',
                     '❄️ <b>/snow</b> — PRO S 3.0 (S70_25 · S70_GH25_VL2 · T18_CONF) + tab Storico / Note / Archivio',
@@ -2071,7 +2100,7 @@ def poll_telegram_commands(pconn: sqlite3.Connection, schema: dict, start_ts: fl
             elif text in ("/disk", "disk", "/disco", "disco"):
                 import sys_commands
                 send_telegram(sys_commands.build_disk_message())
-            elif text in ("/status", "status", "/stato", "stato"):
+            elif text in ("/stato", "stato"):
                 import sys_commands
                 send_telegram(sys_commands.build_status_message())
             elif text in ("/health", "health", "/salute", "salute"):
