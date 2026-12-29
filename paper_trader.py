@@ -309,7 +309,7 @@ def _jup_cache_conn() -> sqlite3.Connection | None:
 
 
 def _flush_jup_metrics(conn: sqlite3.Connection | None = None, now_ts: float | None = None) -> None:
-    global _JUP_LAST_FLUSH_TS, _JUP_LAST_CLEANUP_TS
+    global _JUP_CONN, _JUP_PATH, _JUP_INODE, _JUP_LAST_FLUSH_TS, _JUP_LAST_CLEANUP_TS
     with _JUP_LOCK:
         target = conn if conn is not None else _JUP_CONN
         if target is None:

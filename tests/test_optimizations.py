@@ -195,7 +195,7 @@ class TestOptimization2JupCache(unittest.TestCase):
                 pt._jup_log_metric(c1, "hit", now_ts)
                 pt._jup_log_metric(c1, "hit", now_ts + 1)
                 self.assertEqual(c1.execute("SELECT COUNT(*) FROM quote_metrics").fetchone()[0], 0)
-                pt._flush_jup_metrics(c1, now_ts + 2)
+                pt._flush_jup_metrics(now_ts=now_ts + 2)  # also tests conn=None default global path
                 self.assertEqual(c1.execute("SELECT COUNT(*) FROM quote_metrics").fetchone()[0], 3)
 
                 # Closed/broken connection recovers cleanly
