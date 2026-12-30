@@ -4,15 +4,16 @@ set -euo pipefail
 # Off-site Telegram backup uploader for consistent backup_*.zip archives.
 # Strictly read-only on backups/; never prints or logs tokens, URLs, or chat IDs.
 
-BOT_DIR="/home/azureuser/memecoin_bot"
-BACKUP_DIR="${BOT_DIR}/backups"
-LOG_FILE="${BOT_DIR}/tg_backup.log"
-PAPER_ENV="${BOT_DIR}/paper.env"
-TG_BACKUP_ENV="/home/azureuser/.config/tg_backup.env"
-STATE_CORE="${BACKUP_DIR}/.last_tg_core_sent"
-STATE_MEME="${BACKUP_DIR}/.last_tg_memecoins_sent"
-SPLIT_THRESHOLD=$((45 * 1024 * 1024))
-INTER_PART_SLEEP=5
+BOT_DIR="${BOT_DIR:-/home/azureuser/memecoin_bot}"
+BACKUP_DIR="${BACKUP_DIR:-${BOT_DIR}/backups}"
+LOG_FILE="${LOG_FILE:-${BOT_DIR}/tg_backup.log}"
+PAPER_ENV="${PAPER_ENV:-${BOT_DIR}/paper.env}"
+TG_BACKUP_ENV="${TG_BACKUP_ENV:-/home/azureuser/.config/tg_backup.env}"
+STATE_CORE="${STATE_CORE:-${BACKUP_DIR}/.last_tg_core_sent}"
+STATE_MEME="${STATE_MEME:-${BACKUP_DIR}/.last_tg_memecoins_sent}"
+SPLIT_THRESHOLD="${SPLIT_THRESHOLD:-$((45 * 1024 * 1024))}"
+SPLIT_CHUNK_ARG="${SPLIT_CHUNK_ARG:-45M}"
+INTER_PART_SLEEP="${INTER_PART_SLEEP:-5}"
 
 FORCE_CORE=0
 FORCE_MEME=0
@@ -94,9 +95,11 @@ TMPDIR="$(mktemp -d "${BACKUP_DIR}/.tmp_tg_XXXXXX")"
 trap 'rm -rf "$TMPDIR"' EXIT
 
 START_EPOCH="$(date +%s)"
-UTC_DATE="$(date -u '+%Y-%m-%d %H:%M UTC')"
-ROME_DOW="$(TZ=Europe/Rome date '+%u')"   # 1=Mon .. 3=Wed .. 7=Sun
-ROME_DOM="$(TZ=Europe/Rome date '+%d')"   # 01..31
+IT_SHORT_DATE="$(TZ=Europe/Rome date -d "@${START_EPOCH}" '+%d/%m %H:%M IT')"
+IT_FULL_DATE="$(TZ=Europe/Rome date -d "@${START_EPOCH}" '+%d/%m/%Y %H:%M IT')"
+UTC_SHORT_TIME="$(date -u -d "@${START_EPOCH}" '+%H:%M UTC')"
+ROME_DOW="${ROME_DOW:-$(TZ=Europe/Rome date -d "@${START_EPOCH}" '+%u')}"   # 1=Mon .. 3=Wed .. 7=Sun
+ROME_DOM="${ROME_DOM:-$(TZ=Europe/Rome date -d "@${START_EPOCH}" '+%d')}"   # 01..31
 IS_MONTHLY=0
 if [ "$ROME_DOM" = "01" ]; then
     IS_MONTHLY=1
@@ -287,21 +290,39 @@ process_archive() {
         fi
     fi
 
-    local fsize sha256 size_h tag_str
+    local fsize sha256 size_h kind_tag kind_hashtags
+    local header_single header_part_base desc_html summary_label
     fsize="$(stat -c '%s' "$fpath")"
     size_h="$(fmt_mb "$fsize")"
     sha256="$(sha256sum "$fpath" | awk '{print $1}')"
-    tag_str="#${kind}"
+
+    if [ "$kind" = "CORE" ]; then
+        kind_tag="#SOL_CORE"
+        header_single="🌊 SOLANA · MEMECOINS [CORE DB + CODICE]"
+        header_part_base="🌊 SOLANA · MEMECOINS [CORE DB + CODICE]"
+        desc_html="📦 Snapshot completo bot (wallet Wave2/Alpha + ticks + script)"
+        summary_label="Core (codice + wallet DB)"
+    else
+        kind_tag="#SOL_MEMECOINS"
+        header_single="🌊 SOLANA · MEMECOINS [DATASET COLLECTOR]"
+        header_part_base="🌊 SOLANA · MEMECOINS [DATASET]"
+        desc_html="🗄️ Storico token &amp; snapshot (memecoins.db: PumpPortal + Helius)"
+        summary_label="Dataset Collector (memecoins.db)"
+    fi
+
+    kind_hashtags="#SOLANA ${kind_tag}"
     if [ "$IS_MONTHLY" -eq 1 ]; then
-        tag_str="${tag_str} #MONTHLY"
+        kind_hashtags="${kind_hashtags} #MONTHLY"
     fi
 
     local parts_count=1
     if [ "$fsize" -le "$SPLIT_THRESHOLD" ]; then
-        local cap="${tag_str} | ${UTC_DATE} | ${fname} (${size_h})"
+        local cap
+        cap="<b>${header_single}</b>"$'\n'"${desc_html}"$'\n'"🕒 ${IT_SHORT_DATE} · ${size_h}"$'\n'"${kind_hashtags}"
         if ! tg_api_call "sendDocument" \
-            -F "chat_id=${TG_BACKUP_CHAT_ID}" \
-            -F "caption=${cap}" \
+            --form-string "chat_id=${TG_BACKUP_CHAT_ID}" \
+            --form-string "parse_mode=HTML" \
+            --form-string "caption=${cap}" \
             -F "document=@${fpath}"; then
             HAD_ERROR=1
             return 1
@@ -309,7 +330,7 @@ process_archive() {
         TOTAL_BYTES_SENT=$((TOTAL_BYTES_SENT + fsize))
         TOTAL_PARTS_SENT=$((TOTAL_PARTS_SENT + 1))
     else
-        split -b 45M -d -a 2 "$fpath" "${TMPDIR}/${fname}.part"
+        split -b "$SPLIT_CHUNK_ARG" -d -a 2 "$fpath" "${TMPDIR}/${fname}.part"
         mapfile -t parts < <(ls -1 "${TMPDIR}/${fname}.part"* | sort)
         parts_count="${#parts[@]}"
         local idx=0
@@ -318,10 +339,11 @@ process_archive() {
             local psize psize_h pcap
             psize="$(stat -c '%s' "$p")"
             psize_h="$(fmt_mb "$psize")"
-            pcap="${tag_str} | part ${idx}/${parts_count} | ${UTC_DATE} | $(basename "$p") (${psize_h})"
+            pcap="<b>${header_part_base} · PARTE ${idx}/${parts_count}</b>"$'\n'"${desc_html}"$'\n'"🕒 ${IT_SHORT_DATE} · ${psize_h} / tot ${size_h}"$'\n'"${kind_hashtags}"
             if ! tg_api_call "sendDocument" \
-                -F "chat_id=${TG_BACKUP_CHAT_ID}" \
-                -F "caption=${pcap}" \
+                --form-string "chat_id=${TG_BACKUP_CHAT_ID}" \
+                --form-string "parse_mode=HTML" \
+                --form-string "caption=${pcap}" \
                 -F "document=@${p}"; then
                 HAD_ERROR=1
                 return 1
@@ -335,9 +357,14 @@ process_archive() {
         RECON_CMDS+=("cat ${fname}.part* > ${fname} && echo '${sha256}  ${fname}' | sha256sum -c -")
     fi
 
+    local part_word="parti"
+    if [ "$parts_count" -eq 1 ]; then
+        part_word="parte"
+    fi
+
     printf '%s\n' "$fname" > "$state_file"
-    SENT_TAGS+=("#${kind}")
-    SUMMARY_LINES+=("• <b>${kind}</b>: <code>$(html_escape "$fname")</code> (${size_h}, ${parts_count} part) | SHA256: <code>${sha256}</code>")
+    SENT_TAGS+=("${kind_tag}")
+    SUMMARY_LINES+=("• <b>${summary_label}:</b> <code>$(html_escape "$fname")</code> (${size_h}, ${parts_count} ${part_word})"$'\n'"  SHA256: <code>${sha256}</code>")
     log_msg "[OK] Inviato ${kind}: ${fname} (${size_h}, parts=${parts_count}, sha256=${sha256:0:12})"
     return 0
 }
@@ -348,21 +375,22 @@ process_archive "CORE" "backup_core" "$STATE_CORE" "$FORCE_CORE" || true
 process_archive "MEMECOINS" "backup_memecoins" "$STATE_MEME" "$FORCE_MEME" || true
 
 if [ "${#SUMMARY_LINES[@]}" -gt 0 ]; then
-    local_tags="${SENT_TAGS[*]}"
+    local_tags="#SOLANA ${SENT_TAGS[*]}"
     if [ "$IS_MONTHLY" -eq 1 ]; then
         local_tags="${local_tags} #MONTHLY"
     fi
-    MSG="📦 <b>BACKUP OFF-SITE COMPLETATO</b> ${local_tags}"$'\n'
-    MSG+="🕒 ${UTC_DATE}"$'\n'
+    MSG="🌊📦 <b>BACKUP SOLANA · MEMECOINS COMPLETATO</b>"$'\n'
+    MSG+="🕒 ${IT_FULL_DATE} (${UTC_SHORT_TIME})"$'\n'
     for line in "${SUMMARY_LINES[@]}"; do
         MSG+="${line}"$'\n'
     done
     if [ "${#RECON_CMDS[@]}" -gt 0 ]; then
-        MSG+=$'\n'"🔧 <b>Ricostruzione:</b>"$'\n'
+        MSG+=$'\n'"🔧 <b>Ricostruzione part:</b>"$'\n'
         for cmd in "${RECON_CMDS[@]}"; do
             MSG+="<code>$(html_escape "$cmd")</code>"$'\n'
         done
     fi
+    MSG+=$'\n'"${local_tags}"
     tg_api_call "sendMessage" \
         --data-urlencode "chat_id=${TG_BACKUP_CHAT_ID}" \
         --data-urlencode "parse_mode=HTML" \
