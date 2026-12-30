@@ -1231,8 +1231,8 @@ class TestAlphaVerified(unittest.TestCase):
         import asyncio
 
         self.conn.execute(
-            "INSERT INTO calls(call_ts, chat_id, msg_id, sender_username, mint, entry_jup_ok, entry_tok_raw, last_check_ts) "
-            "VALUES (?, -5, 1, 'someone', ?, 1, 1000, 0)",
+            "INSERT INTO calls(call_ts, chat_id, msg_id, sender_username, mint, entry_jup_ok, entry_tok_raw, "
+            "entry_px_dex, last_check_ts) VALUES (?, -5, 1, 'someone', ?, 1, 1000, 1.0, 0)",
             (time.time() - 10 * 3600, self.MINT),
         )
         self.conn.commit()
@@ -1240,7 +1240,8 @@ class TestAlphaVerified(unittest.TestCase):
         class Stop(Exception):
             pass
 
-        with mock.patch.object(self.al, "jupiter_quote", return_value={"outAmount": "43200000"}), \
+        dex_map = {self.MINT: {"symbol": "A", "dex": "pumpswap", "px": 2.0, "liq": 10000.0, "mc": 1.0, "vol5": 0.0}}
+        with mock.patch.object(self.al, "fetch_dexscreener_batch", return_value=(dex_map, {self.MINT})), \
              mock.patch.object(self.al.asyncio, "sleep", side_effect=Stop()):
             with self.assertRaises(Stop):
                 asyncio.run(self.al.tracker_loop(self.conn))
@@ -1250,25 +1251,29 @@ class TestAlphaVerified(unittest.TestCase):
     def test_tracker_rugged_pool_is_zero_not_stale_price(self) -> None:
         import asyncio
 
-        for msg_id, dex in ((1, "pumpswap"), (2, "")):
+        m1 = f"{self.MINT[:-1]}1"
+        m2 = f"{self.MINT[:-1]}2"
+        for msg_id, mint, dex in ((1, m1, "pumpswap"), (2, m2, "pumpswap")):
             self.conn.execute(
                 "INSERT INTO calls(call_ts, chat_id, msg_id, sender_username, mint, dex, entry_jup_ok, entry_tok_raw, "
                 "entry_px_dex, last_check_ts) VALUES (?, -5, ?, 'someone', ?, ?, 1, 1000, 1.0, 0)",
-                (time.time() - 600, msg_id, f"{self.MINT[:-1]}{msg_id}", dex),
+                (time.time() - 600, msg_id, mint, dex),
             )
         self.conn.commit()
 
         class Stop(Exception):
             pass
 
-        stale = {"symbol": "A", "dex": "pumpswap", "px": 0.8, "liq": 120.0, "mc": 1.0, "vol5": 0.0}
-        with mock.patch.object(self.al, "jupiter_quote", return_value=None), \
-             mock.patch.object(self.al, "fetch_dexscreener", return_value=stale), \
+        dex_map = {
+            m1: {"symbol": "A", "dex": "pumpswap", "px": 0.8, "liq": 120.0, "mc": 1.0, "vol5": 0.0},
+            m2: {"symbol": "B", "dex": "pumpswap", "px": 0.8, "liq": 5000.0, "mc": 1.0, "vol5": 0.0},
+        }
+        with mock.patch.object(self.al, "fetch_dexscreener_batch", return_value=(dex_map, {m1, m2})), \
              mock.patch.object(self.al.asyncio, "sleep", side_effect=Stop()):
             with self.assertRaises(Stop):
                 asyncio.run(self.al.tracker_loop(self.conn))
         got = dict(self.conn.execute("SELECT msg_id, last_mult FROM calls").fetchall())
-        self.assertEqual(got, {1: 0.0, 2: 0.8})  # pool call -> 0x; bonding-curve call keeps the DexScreener ratio
+        self.assertEqual(got, {1: 0.0, 2: 0.8})  # low-liq rugged pool -> 0x; liquid pool keeps DexScreener ratio
 
     def test_dexscreener_uses_pairs_of_the_mint(self) -> None:
         pairs = {"pairs": [

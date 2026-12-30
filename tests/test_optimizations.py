@@ -573,20 +573,8 @@ class TestOptimization6AlphaTrackerConcurrency(unittest.TestCase):
                 )
             conn.commit()
 
-            active = 0
-            max_active = 0
-            lock = threading.Lock()
-
-            def fake_jup(in_mint, out_mint, amt):
-                nonlocal active, max_active
-                with lock:
-                    active += 1
-                    max_active = max(max_active, active)
-                time.sleep(0.05)
-                with lock:
-                    active -= 1
-                # 2.0x return on TRADE_SIZE_USDC (21.6)
-                return {"outAmount": str(int(al.TRADE_SIZE_USDC * 2.0 * 1_000_000))}
+            def fake_dex_batch(mints):
+                return ({m: {"px": 2.0, "liq": 25000.0} for m in mints}, set(mints))
 
             class CommitCounterConn:
                 def __init__(self, inner):
@@ -601,12 +589,13 @@ class TestOptimization6AlphaTrackerConcurrency(unittest.TestCase):
                     return self._inner.commit()
 
             wrapped = CommitCounterConn(conn)
-            with mock.patch.object(al, "jupiter_quote", side_effect=fake_jup):
+            with mock.patch.object(al, "fetch_dexscreener_batch", side_effect=fake_dex_batch) as dex_m, \
+                 mock.patch.object(al, "jupiter_quote", side_effect=AssertionError("tracker must not call Jupiter")):
                 updated = asyncio.run(al._tracker_step(wrapped, now_ts=now_ts, max_concurrency=4))
 
             self.assertEqual(updated, 4)
             self.assertEqual(wrapped.commits, 1)
-            self.assertGreaterEqual(max_active, 2)
+            dex_m.assert_called_once()
             rows = conn.execute("SELECT peak_mult, last_mult, m5_mult FROM calls ORDER BY id").fetchall()
             for pk, lm, m5 in rows:
                 self.assertAlmostEqual(pk, 2.0, places=3)

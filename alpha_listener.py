@@ -782,35 +782,89 @@ async def _handle_mint(conn: sqlite3.Connection, chat_id: int, msg_id: int, send
 
 
 TRACKER_MAX_CONCURRENCY = 4
+TRACKER_DEX_CHUNK_SIZE = 25
+TRACKER_DEX_CHUNK_SLEEP = 0.25
 
 
-async def _fetch_tracker_mult(
-    sem: asyncio.Semaphore,
-    mint: str,
-    jup_ok: int,
-    tok_raw: int,
-    entry_px: float | None,
-    entry_dex: str,
-    usdc_in: float,
-) -> float | None:
-    async with sem:
-        mult = None
-        if jup_ok and tok_raw > 0:
-            q = await asyncio.to_thread(jupiter_quote, mint, USDC_MINT, int(tok_raw))
-            if q:
-                usdc_out = int(q["outAmount"]) / 1_000_000.0
-                mult = usdc_out / usdc_in
+def _parse_dex_batch_pairs(data, wanted: set[str]) -> dict[str, dict]:
+    """Extract highest-liquidity Solana pair per wanted mint from DexScreener v1 (list) or latest (dict)."""
+    pairs = data if isinstance(data, list) else ((data.get("pairs") or []) if isinstance(data, dict) else [])
+    best: dict[str, dict] = {}
+    for p in pairs:
+        if not isinstance(p, dict):
+            continue
+        chain = p.get("chainId")
+        if chain and chain != "solana":
+            continue
+        addr = (p.get("baseToken") or {}).get("address")
+        if not addr or addr not in wanted:
+            continue
+        px = float(p.get("priceUsd") or 0.0)
+        liq = float((p.get("liquidity") or {}).get("usd") or 0.0)
+        if addr not in best or liq > best[addr]["liq"]:
+            best[addr] = {"px": px, "liq": liq}
+    return best
 
-        if mult is None and entry_px and entry_px > 0:
-            dex = await asyncio.to_thread(fetch_dexscreener, mint)
-            on_curve = (entry_dex or "").lower() in ("", "bonding", "pumpfun")
-            if dex and not on_curve and dex.get("liq", 0) < 500:
-                mult = 0.0  # rugged pool: a price DexScreener still shows is stale
-            elif dex and dex.get("px", 0) > 0:
-                mult = dex["px"] / entry_px
-            elif dex and dex.get("liq", 0) < 500:
-                mult = 0.0
-        return mult
+
+def fetch_dexscreener_batch(
+    mints: list[str],
+    chunk_size: int = TRACKER_DEX_CHUNK_SIZE,
+    chunk_sleep: float = TRACKER_DEX_CHUNK_SLEEP,
+) -> tuple[dict[str, dict], set[str]]:
+    """Fetch Solana pairs in DexScreener batches (25-30 mints/req), returning (found_map, ok_mints)."""
+    unique = list(dict.fromkeys(m for m in mints if m))
+    if not unique:
+        return {}, set()
+
+    found: dict[str, dict] = {}
+    ok_mints: set[str] = set()
+    csize = max(1, min(30, int(chunk_size)))
+
+    for idx, start in enumerate(range(0, len(unique), csize)):
+        if idx > 0 and chunk_sleep > 0:
+            time.sleep(chunk_sleep)
+        chunk = unique[start : start + csize]
+        wanted = set(chunk)
+        batch = ",".join(chunk)
+        endpoints = (
+            ("v1", f"https://api.dexscreener.com/tokens/v1/solana/{batch}"),
+            ("latest", f"https://api.dexscreener.com/latest/dex/tokens/{batch}"),
+        )
+        chunk_ok = False
+        last_err = ""
+        for ep_tag, url in endpoints:
+            req = urllib.request.Request(url, headers={"User-Agent": "alpha-listener/1.3"})
+            try:
+                with http_client.open_url(req, timeout=8) as resp:
+                    data = json.loads(resp.read().decode("utf-8"))
+                if not isinstance(data, (list, dict)):
+                    last_err = f"{ep_tag} non-json-container"
+                    continue
+                found.update(_parse_dex_batch_pairs(data, wanted))
+                ok_mints.update(chunk)
+                chunk_ok = True
+                break
+            except Exception as exc:
+                last_err = f"{ep_tag} {exc}"
+                continue
+        if not chunk_ok:
+            log(f"[TRACKER DEX] chunk {idx + 1} ({len(chunk)} mint) KO: {last_err[:160]}")
+    return found, ok_mints
+
+
+def _compute_tracker_mult(entry_px: float | None, dex_info: dict | None, chunk_ok: bool) -> float | None:
+    """Compute checkpoint multiplier from DexScreener batch info with rug/dead-pool guard."""
+    if entry_px is None or float(entry_px) <= 0.0:
+        return None
+    if not chunk_ok:
+        return None
+    if not dex_info:
+        return 0.0
+    liq = float(dex_info.get("liq") or 0.0)
+    px = float(dex_info.get("px") or 0.0)
+    if liq < 500.0 or px <= 0.0:
+        return 0.0
+    return px / float(entry_px)
 
 
 async def _tracker_step(
@@ -818,7 +872,7 @@ async def _tracker_step(
     now_ts: float | None = None,
     max_concurrency: int = TRACKER_MAX_CONCURRENCY,
 ) -> int:
-    usdc_in = TRADE_SIZE_USDC
+    _ = max_concurrency  # kept for signature backward compatibility
     now_v = now_ts if now_ts is not None else time.time()
     rows = conn.execute(
         "SELECT id, call_ts, sender_username, is_top_caller, mint, symbol, "
@@ -845,25 +899,25 @@ async def _tracker_step(
     if not due:
         return 0
 
-    sem = asyncio.Semaphore(max(1, int(max_concurrency)))
-    results = await asyncio.gather(
-        *(
-            _fetch_tracker_mult(sem, r[4], r[6], r[7], r[8], r[22], usdc_in)
-            for r, _ in due
-        ),
-        return_exceptions=True,
-    )
+    unique_mints = list(dict.fromkeys(r[4] for r, _ in due if r[4]))
+    found_map, ok_mints = await asyncio.to_thread(fetch_dexscreener_batch, unique_mints)
 
     pending_alerts: list[tuple[str, str]] = []
     updated = 0
-    for (r, age_min), mult_res in zip(due, results):
+    rug0_n = 0
+    skip_n = 0
+    for r, age_min in due:
         (
             cid, call_ts, usr, is_top, mint, sym,
             jup_ok, tok_raw, entry_px, entry_mc,
             m5, m15, m30, m60, h2, h4, h12, h24,
             peak_m, peak_min, last_chk, alerted_m, entry_dex,
         ) = r
-        mult = None if isinstance(mult_res, Exception) else mult_res
+        mult = _compute_tracker_mult(entry_px, found_map.get(mint), mint in ok_mints)
+        if mult is None:
+            skip_n += 1
+        elif mult == 0.0:
+            rug0_n += 1
 
         if mult is not None:
             if mult > (peak_m or 0.0):
@@ -929,6 +983,8 @@ async def _tracker_step(
 
     if updated:
         conn.commit()
+
+    log(f"[TRACKER DEX] due={len(due)} mints={len(unique_mints)} ok={len(ok_mints)} updated={updated} rug0={rug0_n} skip={skip_n}")
 
     for alert_msg, log_line in pending_alerts:
         await notify_tg(alert_msg)

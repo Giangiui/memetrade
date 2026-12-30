@@ -349,6 +349,27 @@ def _flush_jup_metrics(conn: sqlite3.Connection | None = None, now_ts: float | N
                 _JUP_INODE = None
 
 
+JUP_429_LOG_INTERVAL_SEC = 60.0
+_JUP_429_LAST_LOG_TS = 0.0
+_JUP_429_SUPPRESSED = 0
+
+
+def _log_jup_429(endpoint: str, detail: str, now_ts: float | None = None) -> None:
+    """Emit at most one [JUP 429] log line every JUP_429_LOG_INTERVAL_SEC seconds."""
+    global _JUP_429_LAST_LOG_TS, _JUP_429_SUPPRESSED
+    ts_v = now_ts if now_ts is not None else time.time()
+    with _JUP_LOCK:
+        if _JUP_429_LAST_LOG_TS > 0.0 and (ts_v - _JUP_429_LAST_LOG_TS) < JUP_429_LOG_INTERVAL_SEC:
+            _JUP_429_SUPPRESSED += 1
+            return
+        sup = _JUP_429_SUPPRESSED
+        _JUP_429_SUPPRESSED = 0
+        _JUP_429_LAST_LOG_TS = ts_v
+    ep_host = urllib.parse.urlparse(endpoint).netloc or endpoint
+    extra = f" (+{sup} nella finestra)" if sup > 0 else ""
+    log(f"[JUP 429] endpoint={ep_host} detail={detail[:120]}{extra}")
+
+
 def _jup_log_metric(conn: sqlite3.Connection | None, event: str, now_ts: float) -> None:
     if conn is None:
         return
@@ -431,8 +452,9 @@ def jupiter_quote_ex(
             "slippageBps": "300",
         })
         ep_kinds: list[str] = []
-        for base in JUP_ENDPOINTS:
+        for ep_idx, base in enumerate(JUP_ENDPOINTS):
             ep_kind = "transient"
+            max_429_retries = 1 if ep_idx == 0 else 0
             url = f"{base}?{params}"
             hdrs = {"User-Agent": "n1t-paper-trader/1.0"}
             if JUP_API_KEY and "api.jup.ag" in base and "lite-api" not in base:
@@ -473,12 +495,15 @@ def jupiter_quote_ex(
                     except Exception:
                         pass
                     if e.code == 429:
-                        _jup_log_metric(cconn, "err_429", time.time())
+                        now_429 = time.time()
+                        _jup_log_metric(cconn, "err_429", now_429)
+                        _log_jup_429(base, body or "HTTP 429", now_ts=now_429)
                         last_kind = "transient"
                         last_detail = f"HTTP 429 {body}"
-                        if attempt + 1 < attempts:
-                            time.sleep(0.5 + random.uniform(0.05, 0.35))
+                        if attempt < max_429_retries and (attempt + 1) < attempts:
+                            time.sleep(random.uniform(1.5, 2.5))
                             continue
+                        break
                     elif e.code == 400:
                         _jup_log_metric(cconn, "err_other", time.time())
                         low = body.lower()
